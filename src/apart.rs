@@ -331,15 +331,27 @@ fn as_it_was(out: LogicalPlan, p: &LogicalPlan) -> Option<LogicalPlan> {
     let was = p.schema();
     let out = if names(out.schema()).eq(names(was)) { out } else { in_order(out, was).ok()? };
     let bare = matches!(out, LogicalPlan::Union(_)) && was.iter().any(|(table, _)| table.is_some());
-    (!bare && !any_step(&out, &mut nameless) && crate::same_values::same_values(p, &out)).then_some(out)
+    let union = any_step(&out, &mut |p| matches!(p, LogicalPlan::Union(_)));
+    (!bare && !(union && any_step(&out, &mut nameless)) && crate::same_values::same_values(p, &out)).then_some(out)
 }
 
 /// Whether `p` asks a union for a column by a table's name, which a union gives none of: one given more columns by the rule takes its
-/// first side's names, and names them all anew, without a table, as soon as one of them is dropped again.
+/// first side's names, and names them all anew, without a table, as soon as one of them is dropped again. The union is the step it
+/// reads, or is under steps that hand their rows' columns on: a join of it with a third table (12-27).
 /// (`rules_of_change::delta` names a union's columns by table in a list over it; a statement's SQL can't.)
 fn nameless(p: &LogicalPlan) -> bool {
-    let inputs = p.inputs();
-    matches!(&inputs[..], [LogicalPlan::Union(_)]) && p.expressions().iter().any(|e| e.column_refs().into_iter().any(|c| c.relation.is_some()))
+    p.expressions().iter().any(|e| e.column_refs().into_iter().any(|c| c.relation.is_some() && p.inputs().into_iter().any(|i| from_union(i, c))))
+}
+
+/// Whether `c` of `p`'s columns is a union's, through the steps that hand on what they read.
+fn from_union(p: &LogicalPlan, c: &Column) -> bool {
+    match p {
+        LogicalPlan::Union(_) => true,
+        LogicalPlan::Join(_) | LogicalPlan::Filter(_) | LogicalPlan::Sort(_) | LogicalPlan::Limit(_) | LogicalPlan::Repartition(_) | LogicalPlan::Window(_) | LogicalPlan::Distinct(_) => {
+            p.inputs().into_iter().any(|i| i.schema().has_column(c) && from_union(i, c))
+        }
+        _ => false,
+    }
 }
 
 /// A select list or a name: the rows of what it reads, each as it came.
