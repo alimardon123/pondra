@@ -1,0 +1,193 @@
+# An upsert's RETURNING gives its rows in the order they were sent, whichever of them were there (`change::as_proposed`), and in a
+# transaction its new keys are looked at as it runs (`change::may_hold_keys`). Each answer is Postgres 16's, row by row.
+
+statement ok
+CREATE TABLE ro_people (id BIGINT PRIMARY KEY, email TEXT UNIQUE, n INT)
+
+statement ok
+INSERT INTO ro_people VALUES (1, 'c', 1), (2, 'e', 1), (3, 'a', 1)
+
+query TTT
+INSERT INTO ro_people VALUES (4, 'd', 2), (5, 'e', 2), (6, 'b', 2), (7, 'a', 2), (8, 'f', 2), (9, 'c', 2) ON CONFLICT (email) DO UPDATE SET n = excluded.n RETURNING id, email, n
+----
+4 d 2
+2 e 2
+6 b 2
+3 a 2
+8 f 2
+1 c 2
+
+query TTT
+INSERT INTO ro_people (id, email, n) VALUES (9, 'z', 3), (3, 'a', 3), (7, 'y', 3), (1, 'c', 3), (2, 'e', 3) ON CONFLICT (id) DO UPDATE SET n = excluded.n RETURNING id, email, n
+----
+9 z 3
+3 a 3
+7 y 3
+1 c 3
+2 e 3
+
+# The rows a DO NOTHING or a WHERE leaves as they are answer nothing.
+query TTT
+INSERT INTO ro_people VALUES (12, 'l', 4), (1, 'c', 4), (11, 'k', 4), (10, 'j', 4) ON CONFLICT (id) DO NOTHING RETURNING id, email, n
+----
+12 l 4
+11 k 4
+10 j 4
+
+query TTT
+INSERT INTO ro_people VALUES (14, 'n', 5), (2, 'e', 5), (13, 'm', 5), (3, 'a', 5), (1, 'c', 5) ON CONFLICT (email) DO UPDATE SET n = excluded.n + 1 WHERE ro_people.id <> 2 RETURNING id, email, n
+----
+14 n 5
+13 m 5
+3 a 6
+1 c 6
+
+# NULLs conflict with nothing, and each is a row of its own.
+query TTT
+INSERT INTO ro_people VALUES (22, NULL, 6), (99, 'a', 6), (21, NULL, 6), (20, 'q', 6) ON CONFLICT (email) DO UPDATE SET n = excluded.n RETURNING id, email, n
+----
+22 NULL 6
+3 a 6
+21 NULL 6
+20 q 6
+
+# A query's rows are given in its order.
+query TTT
+INSERT INTO ro_people SELECT 100 + n, CASE WHEN n % 2 = 0 THEN 'x' || n ELSE 'c' END, n FROM generate_series(4, 1, -1) AS g(n) WHERE n <> 1 ON CONFLICT (email) DO UPDATE SET n = excluded.n RETURNING id, email, n
+----
+104 x4 4
+1 c 3
+102 x2 2
+
+statement ok
+CREATE TABLE ro_stock (shop TEXT, item INT, held INT, PRIMARY KEY (shop, item))
+
+statement ok
+INSERT INTO ro_stock VALUES ('b', 1, 10), ('a', 2, 20)
+
+query TTT
+INSERT INTO ro_stock VALUES ('b', 2, 1), ('a', 2, 1), ('a', 1, 1), ('b', 1, 1) ON CONFLICT (item, shop) DO UPDATE SET held = ro_stock.held + excluded.held RETURNING shop, item, held
+----
+b 2 1
+a 2 21
+a 1 1
+b 1 11
+
+query TTT
+WITH put AS (INSERT INTO ro_stock VALUES ('c', 1, 1), ('a', 2, 5), ('c', 2, 1) ON CONFLICT (shop, item) DO UPDATE SET held = excluded.held RETURNING shop, item, held) SELECT shop, item, held FROM put
+----
+c 1 1
+a 2 5
+c 2 1
+
+statement ok
+BEGIN
+
+query TTT
+INSERT INTO ro_stock VALUES ('d', 1, 1), ('a', 2, 6), ('b', 1, 6), ('d', 2, 1) ON CONFLICT (shop, item) DO UPDATE SET held = excluded.held RETURNING shop, item, held
+----
+d 1 1
+a 2 6
+b 1 6
+d 2 1
+
+query TTT
+INSERT INTO ro_stock VALUES ('d', 3, 1), ('d', 2, 7), ('d', 1, 7), ('d', 4, 1) ON CONFLICT (shop, item) DO UPDATE SET held = excluded.held RETURNING shop, item, held
+----
+d 3 1
+d 2 7
+d 1 7
+d 4 1
+
+statement ok
+COMMIT
+
+statement ok
+CREATE TEMP TABLE ro_t (k INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO ro_t VALUES (3, 1), (1, 1)
+
+query TT
+INSERT INTO ro_t VALUES (4, 2), (3, 2), (2, 2), (1, 2) ON CONFLICT (k) DO UPDATE SET v = excluded.v RETURNING k, v
+----
+4 2
+3 2
+2 2
+1 2
+
+# In a transaction, a row whose key another row holds is refused at the statement that brings it, though its conflict is looked for on another UNIQUE: a program goes back to its SAVEPOINT and on.
+statement ok
+CREATE TABLE ro_users (id BIGINT PRIMARY KEY, name TEXT UNIQUE, n INT)
+
+statement ok
+INSERT INTO ro_users VALUES (1, 'a', 1), (2, 'b', 1)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO ro_users VALUES (6, 'f', 1)
+
+statement ok
+SAVEPOINT s
+
+statement error 23505
+INSERT INTO ro_users VALUES (1, 'z', 9) ON CONFLICT (name) DO UPDATE SET n = excluded.n
+
+statement ok
+ROLLBACK TO s
+
+statement error 23505
+INSERT INTO ro_users VALUES (3, 'c', 9), (2, 'y', 9) ON CONFLICT (name) DO NOTHING
+
+statement ok
+ROLLBACK TO s
+
+statement error 23505
+INSERT INTO ro_users VALUES (6, 'x', 9) ON CONFLICT (name) DO NOTHING
+
+statement ok
+ROLLBACK TO s
+
+statement error 23505
+MERGE INTO ro_users USING (VALUES (1, 'm')) AS s(id, name) ON ro_users.name = s.name WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, s.name)
+
+statement ok
+ROLLBACK TO s
+
+statement error 23505
+MERGE INTO ro_users USING (VALUES (8, 'm'), (8, 'k')) AS s(id, name) ON ro_users.id = s.id WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, s.name)
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+MERGE INTO ro_users USING (VALUES (1, 'm'), (8, 'k')) AS s(id, name) ON ro_users.id = s.id WHEN MATCHED THEN UPDATE SET n = 5 WHEN NOT MATCHED THEN INSERT (id, name) VALUES (s.id, s.name)
+
+query TTT
+INSERT INTO ro_users VALUES (1, 'a', 9), (3, 'c', 9) ON CONFLICT (name) DO UPDATE SET n = excluded.n RETURNING id, name, n
+----
+1 a 9
+3 c 9
+
+statement ok
+DELETE FROM ro_users WHERE id = 2
+
+query TTT
+INSERT INTO ro_users VALUES (2, 'k', 7), (2, 'd', 7) ON CONFLICT (name) DO UPDATE SET n = excluded.n RETURNING id, name, n
+----
+8 k 7
+2 d 7
+
+statement ok
+COMMIT
+
+query TTT
+SELECT id, name, n FROM ro_users ORDER BY id
+----
+1 a 9
+2 d 7
+3 c 9
+6 f 1
+8 k 7

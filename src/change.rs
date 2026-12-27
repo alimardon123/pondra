@@ -978,20 +978,11 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
             return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {table}'s rows: change them once it is (in a moment)"))); // (it reads them as they were; 40001 as the others say it: try again)
         }
     }
-    // A plain INSERT's keys must be new (23505: `constraints.rs`), and so must the keys a MERGE inserts. One that matches on
-    // the key alone, comparing it in the key's own type, inserts only rows whose key no row holds, so nothing is looked up;
-    // a MERGE's must still differ from each other (an upsert's keep their own rule: `Upsert::merge` keeps a key's first row, or refuses 21000).
-    // A writer a filter on the table's rows holds matched only the rows it reads: its new keys are looked up in every row, so a
-    // MERGE's insert of a key a row it doesn't read holds is refused (23505), as a plain INSERT's is, and that row isn't
-    // replaced. (An upsert's such rows were skipped or refused already: `merge`'s `unseen`.)
-    let read_whole = scope.rows(&Privilege::Select, &table).is_none();
+    // (a plain INSERT's keys must be new (23505: `constraints.rs`), and so must those a MERGE inserts. Two that a MERGE of new keys alone
+    // inserts must still differ; an upsert's keep their own rule: `merge` keeps a key's first row, or refuses 21000)
     let plain = match &stmt {
         crate::write::Stmt::Insert(..) | crate::write::Stmt::InsertInto(..) => true,
-        crate::write::Stmt::Merge(m) if m.upsert.is_some() => !(read_whole && m.on_key(&meta)),
-        crate::write::Stmt::Merge(m) => match m.key_sources(&meta) {
-            Some(sources) => !(read_whole && m.on_key(&meta) && compared_as_keys(lake, &meta, &sources, m, upto, scope).await?),
-            None => true,
-        },
+        crate::write::Stmt::Merge(m) => may_hold_keys(lake, &table, &meta, m, upto, scope).await?,
         _ => false,
     };
     // (one that sets a key column moves rows to other keys, which must be new as a plain INSERT's are, its old rows' keys free:
@@ -1010,6 +1001,21 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     // (an append table's rows are nobody's to load over, but an upsert's target may be loaded as it is looked for)
     let read = (!append || matches!(&stmt, crate::write::Stmt::Merge(m) if m.upsert.is_some())).then_some(upto);
     commit(lake, seq, &table, &stored, read, (old, new), job, plain, looked, (found, made_for), by).await
+}
+
+/// May a row of the table hold a key that MERGE `m` inserts? Not where it matches on the key alone, comparing it in the key's own type: it
+/// inserts only rows whose key no row holds. A writer a filter on the table's rows holds matched only the rows it reads: its new keys are
+/// looked up in every row, so a MERGE's insert of a key a row it doesn't read holds is refused (23505), as a plain INSERT's is, and that
+/// row isn't replaced. (An upsert's such rows were skipped or refused already: `merge`'s `unseen`.)
+pub(crate) async fn may_hold_keys(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, upto: u64, scope: &crate::rights::Scope) -> Result<bool> {
+    if !m.on_key(meta) || scope.rows(&Privilege::Select, table).is_some() {
+        return Ok(true);
+    }
+    Ok(match m.key_sources(meta) {
+        _ if m.upsert.is_some() => false,
+        Some(sources) => !compared_as_keys(lake, meta, &sources, m, upto, scope).await?,
+        None => true,
+    })
 }
 
 /// What of a change's new rows was looked at before `appends`, which doesn't look again.
