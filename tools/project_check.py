@@ -26,6 +26,9 @@
 - `pondra apply --watch --applies 2`: each save applied and tested; `--watch` on prod is refused;
 - `CALL plan(…)` and `CALL apply(…)` on a project kept in the workspace; `pondra.applies`;
 - the Python and JavaScript clients' `plan` and `apply` of a folder on this machine: the same files, the same plan;
+- `pondra status` with no environment named on main: every stage of [project] release, one line each, prod's with its commit;
+  a commit more makes it behind 1; a stage never made says `not made yet` and isn't made by it; a clone never applied says
+  `never`; `--all` from a branch gives the same table (`stages_check`);
 - `pondra switch NAME`: a branch that exists is checked out with its database made; one that doesn't is refused;
 - approval (ADR-135): prod waits for an approval (exit 3, nothing made); an APPLY holder can't approve, an APPROVE holder can't
   apply; the approved plan runs and its record names the approver; a superuser without APPROVE is refused; a new change needs a
@@ -701,6 +704,23 @@ def project_check(bin, work, port, checks):
         and git_now() == "other" and "other" in db_names()
     nope = pondra("switch", "nobody-yet", ok=False)
     checks["pondra switch to a branch that doesn't exist: refused, saying pondra branch"] = "pondra branch nobody-yet" in nope and git_now() == "other"
+    # A branch only origin has (a bare clone of this project as origin): switched to, git's branch tracking origin's, its database made.
+    origin = os.path.join(work, "origin.git")
+    subprocess.run(["git", "clone", "-q", "--bare", proj, origin], cwd=work, env=env, check=True)
+    subprocess.run(["git", "remote", "add", "origin", origin], cwd=proj, env=env, check=True)
+    subprocess.run(["git", "branch", "theirs"], cwd=proj, env=env, check=True)
+    subprocess.run(["git", "push", "-q", "origin", "theirs"], cwd=proj, env=env, check=True)
+    subprocess.run(["git", "branch", "-D", "theirs"], cwd=proj, env=env, check=True)
+    subprocess.run(["git", "update-ref", "-d", "refs/remotes/origin/theirs"], cwd=proj, env=env, check=True)
+    from_origin = pondra("switch", "theirs")
+    tracking = subprocess.run(["git", "rev-parse", "--abbrev-ref", "theirs@{upstream}"], cwd=proj, env=env, capture_output=True, text=True).stdout.strip()
+    checks["pondra switch to a branch only origin has: switched to it, the first line says origin's, git tracks origin's, its database made"] = \
+        "theirs (origin's branch): switched to it" in from_origin and git_now() == "theirs" and tracking == "origin/theirs" and "theirs" in db_names()
+    if not checks["pondra switch to a branch only origin has: switched to it, the first line says origin's, git tracks origin's, its database made"]:
+        checks["(origin's branch)"] = from_origin
+    subprocess.run(["git", "switch", "-q", "main"], cwd=proj, env=env, check=True)
+    pondra("branch", "-d", "theirs")  # (cleanup: its database and git branch, then origin)
+    subprocess.run(["git", "remote", "remove", "origin"], cwd=proj, env=env, check=True)
     on_main = pondra("switch", "main")
     checks["pondra switch main: git's main line, no database made, the environments named"] = \
         git_now() == "main" and "pondra apply test or pondra apply prod" in on_main and "main" not in db_names()
@@ -716,6 +736,11 @@ def project_check(bin, work, port, checks):
     # (the folder keeps its stored name, files/.deploys/: a path the database has, not a word of the command)
     checks["each apply's files are kept, out of files()"] = call("GET", "/db/prod/files/.deploys/1/pondra.toml") is not None \
         and not any(".deploys" in r["path"] for r in q("prod", "SELECT path FROM files()"))
+    # A folder that isn't a Git folder has no commit to give: CALL apply with one is refused, naming git_checkout.
+    no_git = refused("prod", "CALL apply('projects/sales', env => 'prod', commit => 'abcdef0')")
+    checks["CALL apply with commit => 'abcdef0' on a folder that isn't a Git folder: refused, naming git_checkout"] = "git_checkout" in no_git and "isn't one" in no_git
+    if not checks["CALL apply with commit => 'abcdef0' on a folder that isn't a Git folder: refused, naming git_checkout"]:
+        checks["(commit => on a plain folder)"] = no_git
 
     # The Python and JavaScript clients' plan and apply of a project folder on this machine, as `pondra apply` does:
     # Python makes it, JavaScript finds nothing to change, then applies a view added to the folder.
@@ -988,14 +1013,31 @@ def project_check(bin, work, port, checks):
         saved = None
     checks["pondra login with no URL: signed in to the project's server"] = f"signed in to {base}" in login_out and saved == root_token
 
+    # pondra capture writes the objects' definitions into the files, so a user who may only read is refused, and nothing is
+    # written: a view made outside an apply, a SELECT-only user's capture of it, then the view dropped again.
+    q("prod", "CREATE USER IF NOT EXISTS reader_only")
+    q("prod", "GRANT SELECT ON TABLE sales.orders TO reader_only")
+    reader_tok = q("prod", "CREATE TOKEN reader_probe FOR USER reader_only")["token"]
+    q("prod", "CREATE VIEW sales.reader_probe AS SELECT count(*) AS n FROM sales.orders")
+    probe = subprocess.run([bin, "capture", "sales.reader_probe", "--env", "prod"], cwd=proj, env={**env, "PONDRA_TOKEN": reader_tok}, capture_output=True, text=True, timeout=300)
+    checks["pondra capture by a user with SELECT only: refused (permission denied), nothing written"] = probe.returncode != 0 \
+        and "permission denied" in probe.stdout + probe.stderr and not os.path.exists(os.path.join(proj, "objects/sales/reader_probe.sql"))
+    if not checks["pondra capture by a user with SELECT only: refused (permission denied), nothing written"]:
+        checks["(reader's capture)"] = probe.stdout + probe.stderr
+    q("prod", "DROP VIEW sales.reader_probe")
+
     # Approval (ADR-135): prod waits for an approval. The first apply prints the plan and exits 3 with nothing made; an APPLY
     # holder can't approve it; an APPROVE holder can't apply it; the approved plan runs as it was made, and its record names
     # the approver. Then a new change needs a new approval, and a spent plan can't be applied again.
     q("prod", "ALTER DATABASE prod SET (approval = true)")
+    # (`pondra status`'s setup, as the admin the CLI is signed in as: nobody holds APPROVE yet, so it names the GRANT)
+    waiting = pondra("status", "--all", ok=None)
     for user, right in [("reviewer", "APPROVE"), ("releaser", "APPLY"), ("onlooker", None)]:
         q("prod", f"CREATE USER IF NOT EXISTS {user}")
         if right:
             q("prod", f"GRANT {right} ON DATABASE prod TO {user}")
+    checks["pondra status --all: prod waits for an approval and nobody holds APPROVE, named with the GRANT; gone once one is granted"] = \
+        "nobody there holds APPROVE: GRANT APPROVE ON DATABASE prod TO …" in waiting and "nobody there holds APPROVE" not in pondra("status", "--all", ok=None)
     tokens = {u: q("prod", f"CREATE TOKEN approval_{u} FOR USER {u}")["token"] for u in ["reviewer", "releaser", "onlooker"]}
     write("objects/sales/waits.sql", "CREATE VIEW sales.waits AS SELECT count(*) AS n FROM sales.orders;\n")
     subprocess.run(["git", "add", "-A"], cwd=proj, env=env, check=True)
@@ -1547,6 +1589,105 @@ CREATE TABLE sales_raw.b CLONE finance.t; ALTER TABLE sales_raw.b RENAME TO c; T
             n.wait(timeout=60)
 
 
+def stages_check(bin, work, port, checks):
+    """`pondra status` with no environment named on main, and `--all` from a branch: every stage in release order, read only."""
+    lakes, proj = os.path.join(work, "stage-lakes"), os.path.join(work, "stages")
+    os.makedirs(lakes, exist_ok=True)
+    subprocess.run([bin, "sql", "--dir", os.path.join(lakes, "prod"), "CREATE SCHEMA scratch"], check=True, capture_output=True)
+    log = open(os.path.join(work, "stages-server.log"), "w")
+    subprocess.Popen([bin, "serve", "--lakes", lakes, "--addr", f"127.0.0.1:{port}", "--pg", f"127.0.0.1:{port + 1}"], stdout=log, stderr=log)
+    base = f"http://127.0.0.1:{port}"
+    env = {**os.environ, "PONDRA_HOME": os.path.join(work, "stage-home"), "GIT_CONFIG_GLOBAL": os.devnull}
+    env.pop("PONDRA_ENV", None)
+
+    def call(method, path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(base + path, data=data, method=method, headers={"content-type": "application/json"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.loads(r.read())
+
+    def db_names():
+        return [d["name"] for d in call("GET", "/databases")]
+
+    def pondra(*args, ok=True):
+        r = subprocess.run([bin, *args], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
+        if ok is not None and (r.returncode == 0) != ok:
+            raise RuntimeError(f"pondra {' '.join(args)}: exit {r.returncode}\n{r.stdout}{r.stderr}")
+        return r.stdout + r.stderr
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=proj, env=env, check=True, capture_output=True)
+
+    def commit(message):
+        git("add", "-A")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message)
+
+    deadline = time.time() + 30
+    while True:
+        try:
+            call("GET", "/databases")
+            break
+        except Exception:
+            if time.time() > deadline:
+                raise
+            time.sleep(0.3)
+
+    os.makedirs(proj)
+    git("init", "-q", "-b", "main")
+    put(proj, "pondra.toml", f'[project]\nname = "stages"\nserver = "{base}"\nrelease = ["prod", "test", "uat"]\n\n[env.prod]\n\n[env.test]\nclone = "prod"\n\n[env.uat]\nclone = "prod"\n')
+    put(proj, "objects/schemas.sql", "CREATE SCHEMA sales;\n")
+    put(proj, "objects/sales/orders.sql", "CREATE TABLE sales.orders (id BIGINT);\n")
+    commit("first")
+    pondra("apply", "prod")
+    head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=proj, env=env, capture_output=True, text=True).stdout.strip()
+
+    main_text = pondra("status")
+    lines = main_text.splitlines()[1:]
+    names = [l.split()[0] for l in lines]
+    prod, test, uat = (next((l for l in lines if l.startswith(n + " ")), "") for n in ["prod", "test", "uat"])
+    checks["pondra status on main: each stage of release once, in its order; prod's line with its commit"] = \
+        names == ["prod", "test", "uat"] and head in prod and "nothing" in prod
+    if not checks["pondra status on main: each stage of release once, in its order; prod's line with its commit"]:
+        checks["(stages)"] = main_text
+    checks["pondra status: a stage never made says not made yet, is not made by it (the names of the databases unchanged)"] = \
+        "not made yet" in test and "not made yet" in uat and "test" not in db_names() and "uat" not in db_names()
+    checks["pondra status ENV: the one environment, as before"] = pondra("status", "prod").startswith("prod:")
+
+    pondra("plan", "test")  # (makes the clone, plans, applies nothing)
+    cloned = next((l for l in pondra("status").splitlines() if l.startswith("test ")), "")
+    checks["pondra status: a clone never applied says never, and its database is the one plan made"] = "never" in cloned and "test" in db_names()
+
+    put(proj, "objects/sales/notes.sql", "CREATE TABLE sales.notes (id BIGINT);\n")
+    commit("second")
+    second = pondra("status")
+    checks["pondra status: after one commit more, prod is behind 1"] = re.search(r"^prod .*, \S+ +1 +1 to apply", second, re.M) is not None
+    if not checks["pondra status: after one commit more, prod is behind 1"]:
+        checks["(behind)"] = second
+
+    git("switch", "-q", "-c", "stages-branch")
+    branch_text = pondra("status", "--all")
+    git("switch", "-q", "main")
+    as_is = lambda text: re.sub(r"just now|\d+ minutes? ago", "ago", re.sub(" +", " ", text))  # (a minute may pass between the two)
+    checks["pondra status --all from a branch: the same table as on main"] = as_is(branch_text) == as_is(second) and "stage " in branch_text
+    # A grant edited in the files, applied with --prune: the old one's REVOKE leaves what the new one gives the same user.
+    held = []
+    for sql in ("GRANT SELECT ON sales.orders TO bi", "GRANT SELECT, INSERT ON sales.orders TO bi", "GRANT SELECT ON sales.orders TO bi"):
+        put(proj, "objects/access.sql", f"CREATE ROLE bi;\n{sql};\n")
+        pondra("apply", "prod", "--prune")
+        rows = call("POST", "/db/prod/sql", {"sql": "SELECT privilege, on_name FROM pondra.grants WHERE grantee = 'bi'"})
+        held.append(sorted((g["privilege"].lower(), g["on_name"].split(".")[-1]) for g in rows))
+    checks["a grant edited in the files, applied with --prune, leaves what the new one says"] = \
+        held == [[("select", "orders")], [("insert", "orders"), ("select", "orders")], [("select", "orders")]] or held
+    # A table and the grant on it both gone from the files: the grant goes first, so its REVOKE finds the table.
+    put(proj, "objects/sales/old.sql", "CREATE TABLE sales.old (id BIGINT);\nGRANT SELECT ON sales.old TO bi;\n")
+    pondra("apply", "prod")
+    os.remove(os.path.join(proj, "objects/sales/old.sql"))
+    checks["a table and the grant on it taken out of the files go together with --prune"] = "sales.old" in pondra("apply", "prod", "--prune") \
+        and "nothing" in pondra("plan", "prod", "--prune").lower()
+    named = subprocess.run([bin, "status", "--all", "prod"], cwd=proj, env=env, capture_output=True, text=True)
+    checks["pondra status --all with an environment: refused, as clap refuses a conflict (exit 2)"] = named.returncode == 2
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--new", default=os.path.join(HERE, "..", "target", "release", "pondra"), help="this build's binary")
@@ -1564,6 +1705,10 @@ def main():
         limited_ci_check(os.path.abspath(a.new), work, a.port + 10, checks)
     except Exception as e:
         checks.update({"limited ci ran to the end": False, "limited ci error": str(e)[:1000]})
+    try:
+        stages_check(os.path.abspath(a.new), work, a.port + 30, checks)
+    except Exception as e:
+        checks.update({"stages ran to the end": False, "stages error": str(e)[:1000]})
     try:
         fence_check(os.path.abspath(a.new), work, a.port + 20, checks)
     except Exception as e:

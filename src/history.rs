@@ -373,30 +373,13 @@ fn plan_id(plan: &Arc<dyn ExecutionPlan>) -> String {
     format!("{:016x}", crate::text::fnv(text.as_bytes()))
 }
 
-/// A statement's fingerprint and its shape. The fingerprint is the statement as the same statement asked again: its literals
-/// `?` (a list of them one `?`), its words lower-cased, its comments and spacing left out; a short hash of that. One query's
-/// runs, whatever values they were asked with (Postgres's queryid, Snowflake's query hash). The shape is the fingerprint's
-/// words before hashing with its strings kept as written (a string can name a relation: `FROM 'a.parquet'` reads that
-/// file) and each number `?` (a number names none): statements of one shape differ only in their numbers.
-fn prints(sql: &str) -> Option<(String, String)> {
-    use datafusion::sql::sqlparser::tokenizer::Token;
-    let tokens = crate::text::tokens(sql)?;
-    let (mut words, mut shape): (Vec<String>, Vec<String>) = (vec![], vec![]);
-    for t in tokens.solid_refs() {
-        let (word, written) = match t {
-            Token::Number(..) => ("?".to_string(), None),
-            Token::SingleQuotedString(_) | Token::NationalStringLiteral(_) | Token::EscapedStringLiteral(_) | Token::HexStringLiteral(_) | Token::DollarQuotedString(_) | Token::SingleQuotedByteStringLiteral(_) | Token::DoubleQuotedByteStringLiteral(_) => ("?".to_string(), Some(t.to_string())),
-            Token::Word(w) if w.quote_style.is_none() => (w.value.to_lowercase(), None),
-            t => (t.to_string(), None),
-        };
-        shape.push(written.unwrap_or_else(|| word.clone()));
-        if word == "?" && words.len() >= 2 && words[words.len() - 1] == "," && words[words.len() - 2] == "?" {
-            words.pop(); // (`IN (1, 2, 3)` and `IN (1, 2)` are one query)
-            continue;
-        }
-        words.push(word);
-    }
-    Some((format!("{:016x}", crate::text::fnv(words.join(" ").as_bytes())), shape.join(" ")))
+/// A statement's fingerprint and its shape, each a number that the same statement asked again shares (`alike`). The fingerprint's is
+/// asked with whatever values: its literals `?`, a list of them one `?` and rows of them one row, its words in any letter case, its
+/// comments and spacing left out. One query's runs (Postgres's queryid, Snowflake's query hash). The shape tells its strings too (a
+/// string can name a relation: `FROM 'a.parquet'` reads that file): statements of one shape name the same relations.
+fn prints(sql: &str) -> (String, u64) {
+    let said = crate::alike::words(sql);
+    (format!("{:016x}", crate::alike::alike(&said, true, false)), crate::alike::alike(&said, true, true))
 }
 
 fn learn() -> Duration {
@@ -495,7 +478,7 @@ fn record(app: &App, by: Option<&crate::auth::Principal>, class: &'static str, s
 pub struct History {
     writer: OnceLock<tokio::sync::mpsc::UnboundedSender<Line>>,
     second: Mutex<(u64, u64, u64)>, // (the second, rows written in it, statements skipped in it)
-    seen: Mutex<lru::LruCache<String, Option<Vec<String>>>>,
+    seen: Mutex<lru::LruCache<u64, Option<Vec<String>>>>,
 }
 
 impl crate::lake_state::LakeState for History {
@@ -528,16 +511,15 @@ impl History {
         full
     }
 
-    /// `relations`, kept by the statement's shape (`prints`): statements of one shape name the same relations (a shape
-    /// keeps every name and every string as written), so a statement run again with other numbers isn't parsed again.
-    /// Without a shape, or with a long one, parsed.
-    fn relations_by(&self, shape: Option<&str>, sql: &str) -> Option<Vec<String>> {
-        let Some(shape) = shape.filter(|s| s.len() <= 4096) else { return relations(sql) }; // (1,024 kept shapes: at most 4 MB)
-        if let Some(r) = self.seen.lock().unwrap_or_else(|e| e.into_inner()).get(shape) {
+    /// `relations`, kept by the statement's shape (`prints`), so a statement run again with other values isn't parsed again. Without a
+    /// shape, parsed.
+    fn relations_by(&self, shape: Option<u64>, sql: &str) -> Option<Vec<String>> {
+        let Some(shape) = shape else { return relations(sql) };
+        if let Some(r) = self.seen.lock().unwrap_or_else(|e| e.into_inner()).get(&shape) {
             return r.clone();
         }
         let r = relations(sql);
-        self.seen.lock().unwrap_or_else(|e| e.into_inner()).put(shape.to_string(), r.clone());
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).put(shape, r.clone());
         r
     }
 }
@@ -608,7 +590,7 @@ async fn batch_body(app: &App, lines: &[Line]) -> Result<RecordBatch> {
     let int = |f: &dyn Fn(&Line) -> Option<i64>| Arc::new(lines.iter().map(f).collect::<Int64Array>()) as ArrayRef;
     let node = app.members.me().to_string();
     let history = app.lake.state::<History>().ok();
-    let (prints, looks): (Vec<Option<(String, String)>>, Vec<(Option<Vec<String>>, Wrote)>) = lines.iter().map(|l| looked(l, history.as_deref())).unzip();
+    let (prints, looks): (Vec<Option<String>>, Vec<(Option<Vec<String>>, Wrote)>) = lines.iter().map(|l| looked(l, history.as_deref())).unzip();
     let arrays = vec![
         Arc::new(lines.iter().map(|l| Some(l.at as i64 * 1000)).collect::<TimestampMicrosecondArray>().with_timezone("UTC")) as ArrayRef,
         text(&|l| Some(l.id.clone())),
@@ -626,7 +608,7 @@ async fn batch_body(app: &App, lines: &[Line]) -> Result<RecordBatch> {
         int(&|l| l.note.nodes.map(|n| n as i64)),
         text(&|l| l.note.plan.clone()),
         text(&|l| (!l.note.trace.is_empty()).then(|| serde_json::to_string(&l.note.trace).unwrap_or_default())),
-        Arc::new(prints.iter().map(|p| p.as_ref().map(|(print, _)| print.as_str())).collect::<StringArray>()) as ArrayRef,
+        Arc::new(StringArray::from(prints)) as ArrayRef,
         text(&|l| l.note.plan_id.clone()),
         int(&|l| l.note.version.map(|v| v as i64)),
     ];
@@ -659,18 +641,15 @@ async fn batch_body(app: &App, lines: &[Line]) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new(crate::answer::schema(&columns())?, arrays)?)
 }
 
-/// A line's fingerprint and shape (`prints`), the relations it names and what it wrote (`touched`), looked at as one statement
-/// (`context::sync_scope`): its text is tokenized once, for its fingerprint and for its parse (`parsed`), where each tokenized
-/// it again (a 124 KB upsert's two tokenizes here were a twentieth of its work, 12-15). The door's parse of a write gives
-/// what it wrote (`parsed`), else it is parsed here.
-fn looked(l: &Line, history: Option<&History>) -> (Option<(String, String)>, (Option<Vec<String>>, Wrote)) {
+/// A line's fingerprint, the relations it names and what it wrote (`touched`), looked at as one statement (`context::sync_scope`): it is
+/// parsed once at most, and not at all where its door's parse gave what it wrote and one of its shape was seen (`relations_by`).
+fn looked(l: &Line, history: Option<&History>) -> (Option<String>, (Option<Vec<String>>, Wrote)) {
     crate::context::sync_scope(|| {
-        let print = (l.class != "skipped").then(|| prints(&l.sql)).flatten();
+        let (print, shape) = (l.class != "skipped").then(|| prints(&l.sql)).unzip();
         let wrote = match matches!(l.class, "write" | "ddl") {
             true => l.note.wrote.clone().unwrap_or_else(|| Wrote::of(crate::write::parse(&l.sql).as_ref())),
             false => Wrote::default(),
         };
-        let shape = print.as_ref().map(|(_, shape)| shape.as_str());
         let names = crate::text::control(&l.sql).is_none().then(|| match history { // (BEGIN, COMMIT and the like name none: no parse)
             _ if wrote.pure && only_rows(&l.sql) => Some(vec![]),
             Some(h) => h.relations_by(shape, &l.sql),
@@ -1039,27 +1018,29 @@ mod tests {
     fn a_statements_relations_are_kept_by_its_shape() {
         use crate::lake_state::LakeState as _;
         let history = History::make();
-        let relations_by = |shape: Option<&str>, sql: &str| history.relations_by(shape, sql);
-        let shape = |sql: &str| prints(sql).map(|(_, shape)| shape);
-        let fingerprint = |sql: &str| prints(sql).map(|(print, _)| print);
+        let relations_by = |shape: Option<u64>, sql: &str| history.relations_by(shape, sql);
+        let shape = |sql: &str| Some(prints(sql).1);
+        let fingerprint = |sql: &str| prints(sql).0;
         let (a, b) = ("SELECT * FROM t JOIN s.u ON t.k = u.k WHERE t.v = 1", "select * from T join s.u on t.k = u.k where t.v = 22");
         assert_eq!(shape(a), shape(b), "the same statement but for its numbers");
-        assert_eq!(relations_by(shape(a).as_deref(), a), Some(vec!["t".to_string(), "s.u".to_string()]));
-        assert_eq!(relations_by(shape(b).as_deref(), b), relations(b), "kept, and the same as parsed");
+        assert_eq!(relations_by(shape(a), a), Some(vec!["t".to_string(), "s.u".to_string()]));
+        assert_eq!(relations_by(shape(b), b), relations(b), "kept, and the same as parsed");
         assert_eq!(history.seen.lock().unwrap().len(), 1, "one shape, kept once");
         // (a string can name what's read: one fingerprint, two shapes)
         let (f, g) = ("SELECT * FROM 'a.parquet' WHERE v = 1", "SELECT * FROM 'b.parquet' WHERE v = 2");
         assert_eq!(fingerprint(f), fingerprint(g));
         assert_ne!(shape(f), shape(g));
-        assert_eq!(relations_by(shape(f).as_deref(), f), relations(f));
-        assert_eq!(relations_by(shape(g).as_deref(), g), relations(g));
+        assert_eq!(relations_by(shape(f), f), relations(f));
+        assert_eq!(relations_by(shape(g), g), relations(g));
         assert_ne!(relations(f), relations(g), "{:?}", relations(f));
         let quoted = "SELECT * FROM \"T\" WHERE v = 1";
         assert_ne!(shape(quoted), shape("SELECT * FROM t WHERE v = 1"), "a quoted name is another statement");
-        assert_eq!(relations_by(shape(quoted).as_deref(), quoted), Some(vec!["T".to_string()]));
+        assert_eq!(relations_by(shape(quoted), quoted), Some(vec!["T".to_string()]));
         assert_eq!(relations_by(None, "SELECT 1"), None);
-        // (the fingerprint is the one it was: lists of values one `?`, strings `?`)
+        // (rows of values, however many, are one statement: `alike`)
         assert_eq!(fingerprint("SELECT * FROM t WHERE k IN (1, 2, 3) AND n = 'x'"), fingerprint("select * from t where k in (4, 5) and n = 'y'"));
+        let rows = |n: usize| format!("INSERT INTO t (a, b) VALUES {}", (0..n).map(|i| format!("({i}, 'n{i}')")).collect::<Vec<_>>().join(", "));
+        assert_eq!((fingerprint(&rows(400)), shape(&rows(400))), (fingerprint(&rows(500)), shape(&rows(500))));
     }
     use datafusion::parquet::arrow::ArrowWriter;
     use datafusion::physical_plan::empty::EmptyExec;
