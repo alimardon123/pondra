@@ -13,7 +13,7 @@ const THEIR_BUG: &str = "\nThis issue was likely caused by a bug in DataFusion's
 /// `said`, an error's words, with the planner's of types that don't go together put in Postgres's, and everything else as it is.
 pub fn told(said: String) -> String {
     let said = if said.contains(THEIR_BUG) { said.replace(THEIR_BUG, "") } else { said };
-    match function(&said).or_else(|| operator(&said)).or_else(|| matched(&said)) {
+    match function(&said).or_else(|| operator(&said)).or_else(|| matched(&said)).or_else(|| other(&said)) {
         Some(told) => told,
         None => said,
     }
@@ -154,17 +154,42 @@ fn function(said: &str) -> Option<String> {
     if let (false, Some((a, b))) = (what.is_empty() || all.len() < 2, unlike(&all)) {
         return Some(format!("{what} types {a} and {b} cannot be matched"));
     }
-    if let ("nullif", [a, b]) = (f, &all[..]) {
-        return Some(format!("operator does not exist: {a} = {b}"));
+    match (f, &all[..]) {
+        ("nullif", [a, b]) => return Some(format!("operator does not exist: {a} = {b}")),
+        ("array_element", [a, _]) => return Some(format!("cannot subscript type {a}: it is no list, STRUCT or MAP")),
+        _ => {}
     }
-    let mut takes: Vec<&str> = vec![];
+    let mut takes: Vec<String> = vec![];
     for one in rest.split_once("Candidate functions:").map_or("", |(_, l)| l).lines().map(str::trim) {
+        let one = one.replace("NullAry()", "").replace("Numeric(1)", "Numeric").replace("Numeric(2)", "Numeric, Numeric");
         if one.starts_with(f) && !one.ends_with("(UserDefined)") && !takes.contains(&one) {
             takes.push(one);
         }
     }
     let takes = if takes.is_empty() { String::new() } else { format!(". It takes {}", takes.join(", ")) };
     Some(format!("function {f}({}) does not exist: no function of that name takes these types, so an argument may need a cast{takes}", all.join(", ")))
+}
+
+/// What else the planner says by its own names, or as an error of its own, of a call that is the statement's to change.
+fn other(said: &str) -> Option<String> {
+    if let Some((before, _)) = around(said, "Substring without for/from is not valid ") {
+        return Some(format!("{before}function substring takes where to begin too: substring(name, 2), or substring(name, 2, 5) for five characters"));
+    }
+    if said.contains(" to grouping function is not in grouping columns") {
+        return Some("arguments to GROUPING must be grouping expressions of the associated query level".into());
+    }
+    if let Some((before, after)) = around(said, "Cannot access field at argument 1: type ") {
+        return Some(format!("{before}column notation applied to type {}, which is not a composite type", typed(after)?.0));
+    }
+    if let Some((before, after)) = around(said, "Unexpected argument type to '") {
+        let (f, rest) = after.split_once("' at position ")?;
+        let (at, rest) = rest.split_once(", expected ")?;
+        let (wanted, got) = rest.split_once(", got ")?;
+        let not = typed(got.trim_end_matches('.')).map_or(String::new(), |(t, _)| format!(", not {t}")); // (a type written as Rust's Debug writes it says nothing)
+        return Some(format!("{before}function {f} takes {wanted} as argument {at}{not}"));
+    }
+    // (an error a function's own words call internal is about what it was given)
+    said.strip_prefix("Internal error: ").filter(|s| s.contains(" function requires ") && s.contains(" arguments, got ")).map(|s| s.trim_end_matches('.').to_string())
 }
 
 #[cfg(test)]
@@ -222,6 +247,25 @@ mod tests {
         ] {
             let e = anyhow::Error::from(datafusion::error::DataFusionError::Plan(said.clone()));
             assert_eq!((crate::codes::words(&e).as_str(), crate::codes::of(&e)), (want, code), "{said}");
+        }
+        for (said, want, code) in [
+            ("array_element does not support type Int64. No function matches the given name and argument types 'array_element(Int64, Int64)'. You might need to add explicit type casts.",
+                "cannot subscript type bigint: it is no list, STRUCT or MAP", "42804"),
+            ("Unexpected argument type to 'json_get' at position 1, expected a string, got Int64.", "function json_get takes a string as argument 1, not bigint", "42883"),
+            ("Unexpected argument type to 'json_get' at position 1, expected a string, got Map(Field { name: \"entries\" }, false).", "function json_get takes a string as argument 1", "42883"),
+            ("Substring without for/from is not valid Substring { expr: Value(1), special: false }",
+                "function substring takes where to begin too: substring(name, 2), or substring(name, 2, 5) for five characters", "42883"),
+            ("Argument Int64(0) to grouping function is not in grouping columns a, b", "arguments to GROUPING must be grouping expressions of the associated query level", "42803"),
+            ("Cannot access field at argument 1: type Int64 is not Struct, Map, or Null", "column notation applied to type bigint, which is not a composite type", "42809"),
+            ("something the planner refuses in words nobody has read yet", "something the planner refuses in words nobody has read yet", "42000"),
+        ] {
+            let e = anyhow::Error::from(datafusion::error::DataFusionError::Plan(said.to_string()).context("type_coercion"));
+            assert_eq!((crate::codes::words(&e).as_str(), crate::codes::of(&e)), (want, code), "{said}");
+        }
+        // (what a function says as it runs, and what is the engine's own)
+        for (said, code) in [("date_add function requires 2 arguments, got 3", "42883"), ("to_date function unsupported data type at index 1: Int64", "42883"), ("round_even takes a number, not Boolean", "42883"),
+            ("Spill file schema mismatch: expected 2, got 3", "XX000"), ("UnionExec requires at least one input", "XX000"), ("Unsupported TopK aggregate value type: Binary", "XX000")] {
+            assert_eq!(crate::codes::of(&datafusion::error::DataFusionError::Execution(said.to_string()).into()), code, "{said}");
         }
         // (words that hold no type Arrow writes stay as they are)
         for said in ["Cannot infer common argument type for comparison operation x = y", "no such thing", "CASE types nobody knows"] {

@@ -1,0 +1,92 @@
+# Types that don't go together are the statement's own error, in Postgres's words and by the types' names in SQL (base/src/unlike.rs).
+# Each was an internal error (XX000, HTTP 500) in the planner's words, or a trail of them.
+query error 42883 operator does not exist: bigint = bigint\[\]
+SELECT 1 = [1]
+
+query error 42883 operator does not exist: bytea = bigint
+SELECT 'ab'::BYTEA = 1
+
+query error 42883 operator does not exist: boolean IS DISTINCT FROM date
+SELECT true IS DISTINCT FROM DATE '2024-01-01'
+
+query error 42883 operator does not exist: text \+ bigint
+SELECT 'a'::TEXT + 1
+
+query error 42883 operator does not exist: date \* bigint
+SELECT DATE '2024-01-01' * 2
+
+query error 42883 operator does not exist: bigint LIKE bigint\[\]
+SELECT 1 LIKE [1]
+
+query error 42883 operator does not exist: bigint BETWEEN bigint\[\]
+SELECT 1 BETWEEN [1] AND [2]
+
+query error 42883 operator does not exist: bigint = struct\(a bigint\)
+SELECT 1 IN ({'a': 1})
+
+query error 42883 operator does not exist: bigint = bigint\[\]
+SELECT 1 IN (SELECT [1])
+
+query error 42883 operator does not exist: bigint = bigint\[\]
+SELECT CASE 1 WHEN [1] THEN 2 END
+
+query error 42883 operator does not exist: bigint = bigint\[\]
+SELECT count(*) FROM (SELECT 1 AS x) a JOIN (SELECT [1] AS x) b USING (x)
+
+query error 42804 argument of AND must be type boolean, not type bigint
+SELECT 1 AND true
+
+query error 42804 argument of NOT must be type boolean, not type bigint\[\]
+SELECT NOT [1]
+
+query error 42804 CASE types bigint and bigint\[\] cannot be matched
+SELECT CASE WHEN true THEN 1 ELSE [1] END
+
+query error 42804 COALESCE types bigint and bigint\[\] cannot be matched
+SELECT coalesce(1, [1])
+
+query error 42804 GREATEST types boolean and date cannot be matched
+SELECT greatest(true, DATE '2024-01-01')
+
+query error 42804 ARRAY types bigint and bigint\[\] cannot be matched
+SELECT [1, [1]]
+
+query error 42804 UNION types bigint and struct\(a bigint\) cannot be matched
+SELECT 1 UNION ALL SELECT {'a': 1}
+
+# (a function that takes no such type is named once, with what it takes)
+query error 42883 function sum\(text\) does not exist.* It takes sum\(Decimal\)
+SELECT sum('x'::TEXT)
+
+query error 42883 function abs\(text\) does not exist
+SELECT abs('x'::TEXT)
+
+query error 42883 function abs\(\) does not exist
+SELECT abs()
+
+query error 42804 cannot subscript type bigint
+SELECT x[1] FROM (SELECT 1 AS x) t
+
+query error 42809 column notation applied to type bigint
+SELECT (1).a
+
+query error 42883 function substring takes where to begin too
+SELECT substr('abc')
+
+query error 42803 arguments to GROUPING must be grouping expressions
+SELECT grouping(1)
+
+query error 42883 function json_get takes a string as argument 1, not bigint
+SELECT 5 -> 'a'
+
+query error 42883 unnest
+SELECT unnest(5)
+
+query error 42883 requires 2 arguments
+SELECT date_sub(1, 2, 3)
+
+# (and what goes together still does)
+query TTT
+SELECT 1 = 1.0, coalesce(NULL, 'a'), CASE WHEN false THEN 1 ELSE 2.5 END
+----
+true a 2.5

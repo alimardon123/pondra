@@ -18,7 +18,17 @@ pub fn of(e: &anyhow::Error) -> &'static str {
         return code;
     }
     // (without the lines a Python routine's error quotes, for every caller: they are its code, not what went wrong, so they never pick the code)
-    by_words(&unquoted(&words(e)))
+    match by_words(&unquoted(&words(e))) {
+        "XX000" if planned_wrong(e) => "42000", // syntax_error_or_access_rule_violation
+        code => code,
+    }
+}
+
+/// Whether the planner refused the statement (DataFusion's `Plan`, whatever stands around it) and not one of its own parts (`Internal`): nothing ran, and
+/// only another statement can do better, so its words are never an internal error, which a client may send again.
+fn planned_wrong(e: &anyhow::Error) -> bool {
+    use datafusion::error::DataFusionError as D;
+    links(e).into_iter().find_map(|c| c.downcast_ref::<D>()).is_some_and(|d| matches!(d.find_root(), D::Plan(_)))
 }
 
 /// The code of `e`, which no typed error coded, when it is the machine's or the bucket's own (the OS's, object_store's):
@@ -696,8 +706,9 @@ fn by_words(text: &str) -> &'static str {
         _ if has("ambiguous reference to unqualified field") => "42702",                        // ambiguous_column (DataFusion's words: `age` that both sides of a join have)
         _ if has("no field named") || has("not found in struct") || has("column") && has("not found") || has("no column ") || has("column \"") && has("\" of relation \"") && has("does not exist") => "42703", // undefined_column
         _ if has("constraint \"") && has("\" of relation \"") && has("does not exist") => "42704", // undefined_object (Postgres's code for a constraint that isn't there)
+        _ if has("which is not a composite type") => "42809",                                   // wrong_object_type (`(1).a`)
         _ if has("operator does not exist") || has("unary operator '") => "42883", // undefined_function (`1 = [1]`, `unlike`; `-'a'`)
-        _ if has("types ") && has("cannot be matched") || has("must be type boolean, not type") => "42804", // datatype_mismatch (a CASE, UNION or ARRAY of two such types, `unlike`)
+        _ if has("types ") && has("cannot be matched") || has("must be type boolean, not type") || has("cannot subscript type") => "42804", // datatype_mismatch (a CASE, UNION or ARRAY of two such types, `unlike`)
         _ if has("invalid function") || has("function") && (has("not found") || has("does not exist")) || has("no function ") => "42883", // undefined_function
         _ if has("table '") && has("not found") || has("no table ") || has("no table or view") || has("no view ") || has("relation") && has("does not exist") || has("invalid qualifier") => "42P01", // undefined_table
         _ if has("no schema ") || has("schema") && has("does not exist") => "3F000",            // invalid_schema_name
@@ -747,9 +758,21 @@ fn by_words(text: &str) -> &'static str {
         _ if has("cannot find column with position") => "42P10",                                // invalid_column_reference (`GROUP BY 9`)
         _ if has("was not provided a value") || has("no value found for placeholder") => "42P02", // undefined_parameter (`$1` sent with no value)
         _ if has("non-boolean predicate") || (has("argument #") && has("must be a")) => "42804", // datatype_mismatch (`WHERE 1`, `generate_series('a', 'b')`)
+        _ if has("arguments to grouping must be") => "42803",                                   // grouping_error (`GROUPING(x)` of what the GROUP BY hasn't: Postgres's words)
+        _ if given_wrong(&t) => "42883",                                                        // undefined_function (a function's own words for arguments it doesn't take)
         _ if has("unsupported function argument type") => "42883",                              // undefined_function (a table function this build doesn't have, given arguments by name)
         _ => "XX000",                                                                          // internal_error
     }
+}
+
+/// Whether lowercase `t` is what a function says of arguments it doesn't take, in the many ways DataFusion's and ours do: too many or too few, or of
+/// another type. The engine's own faults speak of a plan, a file or a task.
+fn given_wrong(t: &str) -> bool {
+    let has = |w: &str| t.contains(w);
+    let of = |said: &[&str]| said.iter().any(|w| has(w));
+    has("function") && of(&[" requires ", "unsupported data type", " expects ", " only accepts ", "unexpected scalar type"])
+        || of(&["unexpected argument type to ", "unexpected first argument type", "unsupported data type ", "unsupported type for ", " takes ", " is needed, not ", " only support unions", " expects array arguments", " must be a union", "unnest() can only be applied to "])
+        || has(" requires ") && of(&[" arguments, got ", " argument, got ", " second argument to be ", " to be a non-empty constant string"])
 }
 
 /// Whether lowercase `t` holds Arrow's words for digits (an optional sign) that overflow an integer type:
