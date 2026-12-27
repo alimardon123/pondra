@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 use crate::arrow::array_reader::{ArrayReader, read_records, skip_records};
 use crate::arrow::buffer::view_buffer::ViewBuffer;
 use crate::arrow::decoder::{DeltaByteArrayDecoder, DictIndexDecoder};
@@ -25,6 +26,7 @@ use crate::column::page::PageIterator;
 use crate::column::reader::decoder::ColumnValueDecoder;
 use crate::data_type::Int32Type;
 use crate::encodings::decoding::{Decoder, DeltaBitPackDecoder};
+use crate::encodings::rle::past_dictionary;
 use crate::errors::{ParquetError, Result};
 use crate::schema::types::ColumnDescPtr;
 use crate::util::utf8::check_valid_utf8;
@@ -514,50 +516,32 @@ impl ByteViewArrayDecoderDictionary {
         // Pre-reserve output capacity to avoid per-chunk reallocation in extend
         output.views.reserve(len);
 
-        let mut error = None;
-        let read = self.decoder.read(len, |keys| {
+        self.decoder.read(len, |keys| {
+            if past_dictionary(keys, dict.views.len()) {
+                let past = keys.iter().map(|&k| k as u32).max().unwrap_or(0);
+                return Err(general_err!("invalid key={past} for dictionary"));
+            }
+            // SAFETY: all keys checked above to be in bounds
+            let views = keys
+                .iter()
+                .map(|&k| unsafe { *dict.views.get_unchecked(k as usize) });
             if base_buffer_idx == 0 {
                 // the dictionary buffers are the last buffers in output, we can directly use the views
-                output
-                    .views
-                    .extend(keys.iter().map(|k| match dict.views.get(*k as usize) {
-                        Some(&view) => view,
-                        None => {
-                            if error.is_none() {
-                                error = Some(general_err!("invalid key={} for dictionary", *k));
-                            }
-                            0
-                        }
-                    }));
-                Ok(())
+                output.views.extend(views);
             } else {
-                output
-                    .views
-                    .extend(keys.iter().map(|k| match dict.views.get(*k as usize) {
-                        Some(&view) => {
-                            let len = view as u32;
-                            if len <= 12 {
-                                view
-                            } else {
-                                let mut view = ByteView::from(view);
-                                view.buffer_index += base_buffer_idx;
-                                view.into()
-                            }
-                        }
-                        None => {
-                            if error.is_none() {
-                                error = Some(general_err!("invalid key={} for dictionary", *k));
-                            }
-                            0
-                        }
-                    }));
-                Ok(())
+                output.views.extend(views.map(|view| {
+                    let len = view as u32;
+                    if len <= 12 {
+                        view
+                    } else {
+                        let mut view = ByteView::from(view);
+                        view.buffer_index += base_buffer_idx;
+                        view.into()
+                    }
+                }));
             }
-        })?;
-        if let Some(e) = error {
-            return Err(e);
-        }
-        Ok(read)
+            Ok(())
+        })
     }
 
     fn skip(&mut self, dict: &ViewBuffer, to_skip: usize) -> Result<usize> {

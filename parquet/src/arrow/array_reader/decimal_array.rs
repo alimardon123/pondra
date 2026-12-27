@@ -21,13 +21,14 @@
 //! read whole in its own width before, and then written again, every value of it.
 
 use crate::arrow::array_reader::{ArrayReader, read_records, skip_records};
+use crate::arrow::decoder::DictIndexDecoder;
 use crate::arrow::record_reader::GenericRecordReader;
 use crate::basic::Encoding;
 use crate::column::page::PageIterator;
 use crate::column::reader::decoder::{ColumnValueDecoder, ColumnValueDecoderImpl};
 use crate::data_type::DataType;
 use crate::encodings::decoding::{Decoder, PlainDecoder};
-use crate::encodings::rle::RleDecoder;
+use crate::encodings::rle::past_dictionary;
 use crate::errors::{ParquetError, Result};
 use crate::schema::types::ColumnDescPtr;
 use arrow_array::{ArrayRef, Decimal128Array};
@@ -129,7 +130,7 @@ struct WideDecoder<T: DataType> {
     part: Vec<T::T>,
     dictionary: Option<Vec<i128>>,
     /// The current page's places in the dictionary; None: it is one of `narrow`'s.
-    places: Option<RleDecoder>,
+    places: Option<DictIndexDecoder>,
 }
 
 /// How many values `narrow` reads at a time: they stay in the processor's cache until widened.
@@ -202,21 +203,31 @@ where
                 bit_width
             ));
         }
-        let mut places = RleDecoder::new(bit_width);
-        places.set_data(data.slice(1..))?;
-        self.places = Some(places);
+        self.places = Some(DictIndexDecoder::new(data, num_levels, num_values)?);
         Ok(())
     }
 
     fn read(&mut self, out: &mut Vec<i128>, num_values: usize) -> Result<usize> {
         let start = out.len();
-        if let (Some(places), Some(dictionary)) = (&mut self.places, &self.dictionary) {
-            out.resize(start + num_values, 0);
-            let read = places.get_batch_with_dict(dictionary, &mut out[start..], num_values)?;
-            out.truncate(start + read);
-            return Ok(read);
-        }
         out.reserve(num_values);
+        if let (Some(places), Some(dictionary)) = (&mut self.places, &self.dictionary) {
+            return places.read(num_values, |places| {
+                if past_dictionary(places, dictionary.len()) {
+                    let past = places.iter().map(|&i| i as u32).max().unwrap_or(0);
+                    return Err(general_err!(
+                        "a place past the dictionary's {} values: {past}",
+                        dictionary.len()
+                    ));
+                }
+                // SAFETY: each place was checked to be one of the dictionary's
+                out.extend(
+                    places
+                        .iter()
+                        .map(|&i| unsafe { *dictionary.get_unchecked(i as usize) }),
+                );
+                Ok(())
+            });
+        }
         while out.len() < start + num_values {
             self.part.clear();
             let asked = PART.min(start + num_values - out.len());
@@ -243,8 +254,8 @@ mod tests {
     use crate::arrow::ArrowWriter;
     use crate::arrow::arrow_reader::{ParquetRecordBatchReaderBuilder, RowSelection, RowSelector};
     use crate::file::properties::{WriterProperties, WriterVersion};
-    use arrow_array::builder::{Decimal128Builder, ListBuilder};
     use arrow_array::RecordBatch;
+    use arrow_array::builder::{Decimal128Builder, ListBuilder};
     use arrow_select::concat::concat_batches;
     use arrow_select::filter::filter_record_batch;
 
