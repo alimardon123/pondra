@@ -275,3 +275,9 @@ log takes nothing more before the new node's `replica::recover` reads it, and th
 one read it (`ReplicaLog::serve` raises the term `hold` checks, under one lock), so a change the followers' copies
 acknowledged is committed exactly once. Either guard alone holds it; the test fails without both. Test:
 `sim::tests::an_acked_replica_change_is_committed_once_through_a_lead_beside`.
+678. **A node isn't stopped for being idle while its lake has something that runs only while a node does** (ADR-200,
+   `idle::waits`): a task on a schedule, a view fed by a topic, a view its maker put on the clock (not a branch's), none of them suspended. `--idle-exit`
+   and the server of a folder of lakes (`dbserver::reap`) ask the one question (`idle::Work::left`), and that server starts such a
+   database itself (`Server::wakes`): stopped, a task never ran again until a client happened to name its database. What is added that
+   runs by the clock or from outside joins `waits`. Tests: `what_runs_only_while_a_node_does_keeps_it_up`; `harness.py server`: "a database
+   with a task on a schedule isn't stopped when idle, and starts with the server".

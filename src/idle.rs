@@ -7,9 +7,13 @@
 //! query's or a watch's for as long as it streams, and a joined page's follow of the commit stream), but not the cluster's
 //! own calls or the health checks (`node_state::still_taken`), which never end while a cluster runs; a Postgres, Kafka or
 //! Flight connection while it is open; a run of a procedure or task. What is left to do, on the node that leads: rows in
-//! the log not yet tiered, and a task on a schedule that isn't suspended, which runs only while a node does (said once,
-//! and the node stays up); on a follower, under `--ack replicated`, the copies of the leader's commits it holds that
+//! the log not yet tiered, and what of the lake runs only while a node does (`waits`: a task or a view on a schedule, a
+//! view fed by a topic; said once, and the node stays up); on a follower, under `--ack replicated`, the copies of the leader's commits it holds that
 //! aren't in the bucket yet (`replica.rs`: a start-on-request platform's disk may not outlive the process).
+//!
+//! The server of a folder of lakes asks the same of each database's node before it stops it (`dbserver.rs`, invariant 678),
+//! with one difference: a follower there stays for what the lake waits for too, so its feeds are shared out, and another
+//! server's node takes over when the leader's machine goes.
 use crate::node_state::NodeState;
 use crate::replica::ReplicaLog;
 use crate::store::Lake;
@@ -29,6 +33,52 @@ pub struct Work {
 impl Work {
     /// The work of the node whose App this is.
     pub fn of(app: &crate::app::App) -> Work { Work { lake: Arc::downgrade(&app.lake), leads: app.seq.is_some(), replica: app.replica.as_ref().map(Arc::downgrade) } }
+
+    /// What it has left to do. A lake that is gone, or a catalog that didn't answer, is something: another look next time.
+    pub(crate) async fn left(&self) -> Left {
+        let Some(lake) = self.lake.upgrade() else { return Left::Rows };
+        let held = match self.leads {
+            true => lake.backlog.rows() > 0, // (tiered first)
+            false => self.replica.as_ref().and_then(Weak::upgrade).is_some_and(|r| r.holds()), // (pruned once the leader's flush is in the bucket)
+        };
+        match held {
+            true => Left::Rows,
+            false => waits(&lake).await.map_or(Left::Rows, |w| w.map_or(Left::Nothing, Left::Waits)),
+        }
+    }
+}
+
+/// What a node has left to do (`Work::left`).
+pub(crate) enum Left {
+    Nothing,
+    /// Rows of its own to put in the bucket: it may stop soon.
+    Rows,
+    /// What of its lake runs only while a node does, by name (`waits`): it stays up.
+    Waits(String),
+}
+
+/// The first thing of `lake` that runs only while a node of it does, however quiet the lake is, by its kind and name: a task
+/// on a schedule, a view fed by a topic, a view its maker put on the clock. Not a suspended one, nor what follows a commit:
+/// with no node there is none.
+pub(crate) async fn waits(lake: &Lake) -> anyhow::Result<Option<String>> {
+    if let Some((name, _)) = crate::runs::tasks(lake).await?.iter().find(|(_, t)| !t.schedule.is_empty() && !t.suspended) {
+        return Ok(Some(format!("task {name}")));
+    }
+    if let Some((name, _)) = crate::views::FEEDS.all(&lake.cat).await?.iter().find(|(_, f)| !f.suspended) {
+        return Ok(Some(format!("materialized view {name}, fed by a topic")));
+    }
+    if crate::branch::is_clone(lake).await? {
+        return Ok(None); // (a branch's views catch up when it is next used: a hundred branches don't each hold a node for them)
+    }
+    let view = crate::views::VIEWS.all(&lake.cat).await?.into_iter().find(|(_, v)| v.rerun.as_ref().is_some_and(on_the_clock));
+    Ok(view.map(|(name, _)| format!("materialized view {name}, on a schedule")))
+}
+
+/// Does this view move by the clock, as its maker asked: at a cron schedule's ticks, or at a pace when its answer changes with
+/// no commit here (`now()`, another lake's table)? One given no pace catches up when a node next runs.
+fn on_the_clock(r: &crate::rerun::Rerun) -> bool {
+    let timed = r.full.as_ref().is_some_and(|f| f.timed);
+    !r.suspended && (r.moves.cron.is_some() || r.moves.is_empty() && r.lag_secs.is_some() && timed)
 }
 
 /// Resolves once the node has had no use for `secs` and has nothing left to do; never when `secs` is 0. Counted from the
@@ -45,31 +95,14 @@ pub async fn ended(secs: f64, node: Arc<NodeState>, work: Work) {
         if node.idle.using() > 0 || node.idle.now().saturating_sub(last) < quiet {
             continue;
         }
-        if !left(&node, &work).await {
-            return;
-        }
-    }
-}
-
-/// Has the node that serves something left to do (see the module's note)? A node whose lake is gone has: it starts again.
-async fn left(node: &NodeState, work: &Work) -> bool {
-    let Some(lake) = work.lake.upgrade() else { return true };
-    if !work.leads {
-        return work.replica.as_ref().and_then(Weak::upgrade).is_some_and(|r| r.holds()); // (pruned once the leader's flush is in the bucket)
-    }
-    if lake.backlog.rows() > 0 {
-        return true; // (tiered first: another look next time)
-    }
-    match crate::runs::tasks(&lake).await {
-        Ok(tasks) => {
-            let scheduled = tasks.iter().find(|(_, t)| !t.schedule.is_empty() && !t.suspended);
-            if let Some((name, _)) = scheduled {
+        match work.left().await {
+            Left::Rows => {}
+            Left::Waits(what) if work.leads => {
                 if !node.idle.said.swap(true, SeqCst) {
-                    eprintln!("--idle-exit: this node stays up while the lake has tasks on a schedule (task {name}), which run only while a node does: suspend them (ALTER TASK … SUSPEND), or keep a node running");
+                    eprintln!("--idle-exit: this node stays up for {what}, which runs only while a node does: suspend it or drop it, or keep a node running");
                 }
             }
-            scheduled.is_some()
+            _ => return,
         }
-        Err(_) => true, // (the catalog didn't answer: another look next time)
     }
 }

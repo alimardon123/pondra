@@ -825,7 +825,8 @@ at once with the rows there are now. After that it moves on the schedule.
 - `AFTER load_orders` moves the view once each listed task has ended well, so readers never see half a load.
   A view that follows a task is never moved by a commit alone.
 - `ALTER MATERIALIZED VIEW v SUSPEND` holds the view still until `ALTER MATERIALIZED VIEW v RESUME`. A view
-  that moves with every commit can't be suspended.
+  that moves with every commit can't be suspended. A view fed by a Kafka topic can, see
+  [Pause a feed](/pondra/guides/kafka/#pause-a-feed).
 
 ## Keeping and checking
 

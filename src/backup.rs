@@ -469,6 +469,14 @@ async fn restore_into(lake: &Lake, t: &Take) -> Result<Value> {
             *v = Bytes::from(json(&task));
         }
     }
+    // (and its topics' views: the copy would read each topic beside the database it was copied from)
+    let mut held = vec![];
+    for (k, v) in cat.iter_mut().filter(|(k, _)| k.starts_with(crate::views::FEEDS.prefix)) {
+        if let Some(kept) = crate::views::held(v).with_context(|| k.clone())? {
+            held.push(k[crate::views::FEEDS.prefix.len()..].to_string());
+            *v = Bytes::from(kept);
+        }
+    }
     let wanted = paths(&backup, &cat).await?;
     let target = lake.store.clone();
     let mut copying: Vec<(String, String, Wanted)> = wanted.into_iter().map(|(p, w)| (p.clone(), p, w)).collect();
@@ -482,10 +490,11 @@ async fn restore_into(lake: &Lake, t: &Take) -> Result<Value> {
     // which doesn't raise it, so it is at 0 here and takes the backup's mark. A leader that raised it first, `format::alone`,
     // would have its entries written as lists, `store::listed`, and a lower mark would then let a node of that format fail
     // on each table instead of refusing the lake by name)
-    if let Some(f) = backup.cat.get::<crate::format::Stamp>("format").await? {
-        if f.format > crate::format::of(&lake.cat).await?.format {
-            puts.push(("format".into(), json(&f)));
-        }
+    let f = backup.cat.get::<crate::format::Stamp>("format").await?.unwrap_or_default();
+    let least = if held.is_empty() { 0 } else { crate::format::HELD_FEEDS };
+    let at = crate::format::Stamp { format: f.format.max(least), ..f };
+    if at.format > crate::format::of(&lake.cat).await?.format {
+        puts.push(("format".into(), json(&at)));
     }
     lake.cat.start_after(run.commit).await;
     lake.cat.commit(puts, &[]).await?;
@@ -493,6 +502,13 @@ async fn restore_into(lake: &Lake, t: &Take) -> Result<Value> {
     if !suspended.is_empty() {
         out["notice"] = format!("tasks suspended, as in a backup: {} (ALTER TASK name RESUME, once this copy should run them)", suspended.join(", ")).into();
         out["suspended"] = j!(suspended);
+    }
+    if !held.is_empty() {
+        let said = format!("views of topics suspended: {} (ALTER MATERIALIZED VIEW name RESUME, once this copy should read them)", held.join(", "));
+        out["notice"] = match out["notice"].as_str() {
+            Some(tasks) => format!("{tasks}; {said}"),
+            None => said,
+        }.into();
     }
     Ok(out)
 }

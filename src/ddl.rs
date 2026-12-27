@@ -574,7 +574,12 @@ pub enum Ddl {
     Remade { views: Vec<Ddl> }, // `pondra apply`: views changed and those that follow them, made again together, all of them or none (`remake`)
     Staged { name: String, job: String, step: Step }, // CREATE OR REPLACE MATERIALIZED VIEW in steps: the new one made under `sys::next(name, job)`, then swapped in (`write::ddl_listed`)
     DetachView { name: String },                             // ALTER MATERIALIZED VIEW v DETACH: its rows stop following, and stay a table
-    SuspendView { name: String, suspended: bool },            // ALTER MATERIALIZED VIEW v SUSPEND | RESUME: one that runs its query again holds still (M17)
+    SuspendView { // ALTER MATERIALIZED VIEW v SUSPEND | RESUME [FROM …]: one that runs its query again holds still (M17), or a topic's
+        name: String,
+        suspended: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<crate::views::ReadFrom>, // (a topic's view: where it reads on from)
+    },
     KeepView { name: String, set: Vec<(String, String)>, reset: Vec<String> }, // ALTER MATERIALIZED VIEW v SET (lateness = '…') | RESET (idle): how it's kept (M5)
     About(crate::about::Change), // ALTER TABLE | [MATERIALIZED] VIEW | SCHEMA x [ALTER [COLUMN] c] SET (label = …) | RESET (…): what it means (`about.rs`)
     Question(crate::questions::Change), // ALTER SCHEMA | VIEW x ADD QUESTION … | DROP QUESTION …: its verified questions (`questions.rs`)
@@ -696,7 +701,7 @@ fn in_another<'a>(lake: &Lake, d: &'a Ddl) -> Option<(&'static str, &'a str)> {
         Ddl::CreateMaterialized { name, .. } => ("CREATE MATERIALIZED VIEW", name),
         Ddl::DropView { name, .. } => ("DROP VIEW", name),
         Ddl::DetachView { name } => ("ALTER MATERIALIZED VIEW … DETACH", name),
-        Ddl::SuspendView { name, suspended } => (if *suspended { "ALTER MATERIALIZED VIEW … SUSPEND" } else { "ALTER MATERIALIZED VIEW … RESUME" }, name),
+        Ddl::SuspendView { name, suspended, .. } => (if *suspended { "ALTER MATERIALIZED VIEW … SUSPEND" } else { "ALTER MATERIALIZED VIEW … RESUME" }, name),
         Ddl::KeepView { name, .. } => ("ALTER MATERIALIZED VIEW … SET", name),
         Ddl::CreateRoutine { name, routine, .. } => (if routine.kind == crate::expander::Kind::Procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }, name),
         Ddl::DropRoutine { name, .. } => ("DROP FUNCTION", name), // (or a procedure: the text says which, the name is the same)
@@ -778,7 +783,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             },
         },
         Ddl::DetachView { name } => Ddl::DetachView { name: here(name) },
-        Ddl::SuspendView { name, suspended } => Ddl::SuspendView { name: here(name), suspended },
+        Ddl::SuspendView { name, suspended, from } => Ddl::SuspendView { name: here(name), suspended, from },
         Ddl::KeepView { name, set, reset } => Ddl::KeepView { name: here(name), set, reset },
         Ddl::ViewFacts { view, if_exists, change } => Ddl::ViewFacts { view: here(view), if_exists, change },
         Ddl::PlaceViewColumn { view, column, place, materialized } => Ddl::PlaceViewColumn { view: here(view), column, place, materialized },
@@ -825,7 +830,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::Remade { .. } => bail!("views made again together take the lake's lock themselves"), // (`write::ddl_here`: `remake`)
         Ddl::Staged { name, job, step } => staged(lake, &name, &job, step, by).await,
         Ddl::DetachView { name } => detach_view(lake, &new_name(lake, &name).await?).await,
-        Ddl::SuspendView { name, suspended } => crate::rerun::suspend(lake, &new_name(lake, &name).await?, suspended).await,
+        Ddl::SuspendView { name, suspended, from } => suspend_view(lake, &new_name(lake, &name).await?, suspended, from).await,
         Ddl::KeepView { name, set, reset } => crate::views::keep(lake, &new_name(lake, &name).await?, &set, &reset).await,
         Ddl::About(c) => crate::about::apply(lake, c).await,
         Ddl::Question(c) => crate::questions::apply(lake, c).await,
@@ -5144,6 +5149,15 @@ pub(crate) async fn is_materialized(lake: &Lake, name: &str) -> Result<bool> {
 /// The feed of topic's view `name`, if it is one.
 async fn feed_of(lake: &Lake, name: &str) -> Result<Option<crate::views::Feed>> { lake.cat.get(&crate::views::feed_key(name)).await }
 
+/// `ALTER MATERIALIZED VIEW name SUSPEND | RESUME [FROM …]`, whichever keeps it: a topic's feed, or its query run again.
+async fn suspend_view(lake: &Lake, name: &str, suspended: bool, from: Option<crate::views::ReadFrom>) -> Result<Value> {
+    if let Some(feed) = feed_of(lake, name).await? {
+        return crate::views::hold_feed(lake, name, feed, suspended, from).await;
+    }
+    ensure!(from.is_none(), crate::codes::coded("0A000", format!("{name} reads no topic, so RESUME takes no FROM: it catches up with what its tables hold")));
+    crate::rerun::suspend(lake, name, suspended).await
+}
+
 /// Is `name` a view of any kind that DROP VIEW takes (`drop_view`)?
 pub(crate) async fn view_there(lake: &Lake, name: &str) -> Result<bool> {
     Ok(lake.cat.get::<StoredView>(&query_key(name)).await?.is_some() || feed_of(lake, name).await?.is_some() || materialized_entry(lake, name).await?.is_some())
@@ -5817,7 +5831,7 @@ impl Before {
                 if !facts.is_empty() {
                     crate::facts::keep(&mut d, &facts);
                 }
-                (vec![d], false)
+                (vec![d], f.suspended)
             }
             None => {
                 let Some((_, view)) = materialized_entry(lake, name).await? else { return Ok(None) };
@@ -5861,8 +5875,8 @@ impl Before {
                 for d in made {
                     apply(lake, d, by).await?;
                 }
-                if suspended {
-                    crate::rerun::suspend(lake, name, true).await?;
+                if suspended || feed_of(lake, name).await?.is_some_and(|f| f.suspended) { // (a feed made in a branch is; the one there may have been resumed)
+                    suspend_view(lake, name, suspended, None).await?;
                 }
                 match meant {
                     Some(meant) => crate::about::carry(lake, name, meant).await,
@@ -6072,6 +6086,11 @@ async fn materialized(lake: &Lake, name: &str, sql: String, mut options: std::co
             return Err(e);
         }
         let way = crate::explain_view::notice(name, None); // (how it is kept, in EXPLAIN's words for a topic's view, M17)
+        let held = feed_of(lake, name).await?.is_some_and(|f| f.suspended);
+        let way = match held {
+            true => format!("{way}; it is suspended, as nothing in a branch reads from outside on its own: ALTER MATERIALIZED VIEW {} RESUME starts it", crate::objects::name_sql(name)),
+            false => way,
+        };
         return Ok(j!({"view": name, "feed": true, "notice": way}));
     }
     crate::views::followable(&sql)?;

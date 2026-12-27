@@ -199,8 +199,9 @@ deleted when the 7 days are up. `DROP DATABASE dev PURGE` deletes it at once.
 
 - **Tasks start suspended** in a branch, so it never runs the lake's schedules. `ALTER TASK name RESUME`
   starts one. [Tasks](/pondra/guides/tasks/) has the rest.
-- **Secrets stay with the base.** A branch doesn't get the lake's [secrets](/pondra/guides/secrets/). A view
-  fed by a Kafka topic arrives as a plain table, see [Kafka](/pondra/guides/kafka/).
+- **Feeds start suspended** too. A view fed by a Kafka topic keeps the rows it had, and reads no more until
+  you [resume it](/pondra/guides/kafka/#pause-a-feed).
+- **Secrets stay with the base.** A branch doesn't get the lake's [secrets](/pondra/guides/secrets/).
 - **Outside systems wait.** A branch copies its base's connections, attached lakes and function addresses, and uses none
   of them until you name them again there: `CREATE OR REPLACE CONNECTION crm …`, `ATTACH … AS crm`, or
   `[branch] attach.crm` in `pondra.toml` with an apply. Until then, a query that uses one is refused and says what to

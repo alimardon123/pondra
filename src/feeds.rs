@@ -38,11 +38,15 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, topic: &str, options: &s
     let start = options.get("start").map(|s| s.to_lowercase()).unwrap_or_else(|| "earliest".into());
     ensure!(["earliest", "latest"].contains(&start.as_str()), crate::codes::coded("22023", format!("start = '{start}': earliest or latest")));
     ensure!(options.keys().all(|k| k == "start"), crate::codes::coded("22023", "a view over a topic takes one option: start = 'earliest' | 'latest'"));
-    let feed = Feed { topic: topic.into(), sql: sql.into(), latest: start == "latest" };
+    let suspended = crate::branch::is_clone(lake).await?; // (nothing in a branch reads from outside on its own: ALTER MATERIALIZED VIEW … RESUME)
+    let feed = Feed { topic: topic.into(), sql: sql.into(), latest: start == "latest", suspended, again: None };
     if let Some(had) = lake.cat.get::<Feed>(&feed_key(name)).await? {
         let same = crate::headings::same(&had.sql, &feed.sql) && (&had.topic, had.latest) == (&feed.topic, feed.latest);
         ensure!(same, crate::codes::coded("42P07", format!("view {name} already exists, with other SQL or options")));
         return Ok(());
+    }
+    if suspended {
+        crate::views::feeds_may_hold(lake).await?;
     }
     let offsets = crate::ddl::feed_offsets(lake, name).await?; // (left by another feed of this name: the new one starts over)
     // Its columns: the query planned over the topic's (no records needed).
@@ -75,11 +79,10 @@ pub(crate) const KIND: crate::jobs::Kind = crate::jobs::Kind { name: "feeds", wa
 /// feeds come and go and as nodes join and leave).
 pub(crate) async fn look(app: App) -> Result<()> {
     let feeding = app.lake.state::<Feeding>()?;
-    let feeds = app.lake.cat.scan::<Feed>("fd/", "fd0").await?;
+    let feeds = crate::views::FEEDS.all(&app.lake.cat).await?;
     let node = crate::auth::Principal::node().scope; // (whom its topics are read for)
     let mut wanted = std::collections::HashSet::new();
-    for (key, feed) in &feeds {
-        let view = key[3..].to_string();
+    for (view, feed) in feeds.iter().filter(|(_, f)| !f.suspended) {
         let url = match crate::ext_names::spec(&feed.topic) {
             Some(s) => s.urls[0].clone(),
             None => continue,
@@ -131,6 +134,9 @@ async fn partitions(lake: &Lake, url: &str, scope: &crate::rights::Scope) -> Res
 async fn shard(app: App, view: String, p: i32, scope: &crate::rights::Scope) -> Result<()> {
     let lake = app.lake.clone();
     let feed: Feed = lake.cat.get(&feed_key(&view)).await?.context("the feed is gone")?;
+    if feed.suspended {
+        return Ok(()); // (since the look that started this)
+    }
     let url = crate::ext_names::spec(&feed.topic).context("a feed's topic")?.urls[0].clone();
     let (_, topic) = crate::kafka_client::parse(&url)?;
     let client = crate::kafka_client::client(&lake, &url, scope).await?;
@@ -138,14 +144,19 @@ async fn shard(app: App, view: String, p: i32, scope: &crate::rights::Scope) -> 
     let schema = crate::answer::schema(&crate::kafka_client::columns())?;
     let mut leader = String::new();
     let mut at: Option<i64> = None; // (where this node reads next: past records that gave no rows)
+    let mut was = 0; // (what was committed when it was set)
     loop {
         if leader.is_empty() {
             leader = client.partitions(&topic).await?.into_iter().find(|(i, _)| *i == p).map(|(_, l)| l).context("the partition is gone")?;
         }
         let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
+        if done < was {
+            at = None; // (its place went back, with its rows: a branch's REFRESH)
+        }
+        was = done;
         let from = match (at, done) {
             (Some(a), d) if a as u64 >= d => a,
-            (_, 0) => client.offset(&leader, &topic, p, if feed.latest { -1 } else { -2 }).await?,
+            (_, 0) => client.offset(&leader, &topic, p, if feed.starts() == crate::views::ReadFrom::Latest { -1 } else { -2 }).await?,
             (_, d) => d as i64,
         };
         let (recs, next, _) = match client.fetch(&leader, &topic, p, from, 1000).await {
@@ -222,5 +233,59 @@ mod tests {
             assert!(crate::ddl::feed_offsets(&lake, "clicks").await.unwrap().is_empty(), "a dropped feed leaves no offsets");
         }
         .await;
+    }
+
+    /// A topic's view is held still and let go again (ADR-200): SUSPEND and RESUME keep its place in the topic, RESUME FROM lets the
+    /// place go, and only of one that isn't reading. A clone's is suspended, its place its base's, and so is one made in a branch.
+    #[tokio::test]
+    async fn a_feed_suspended_keeps_its_place_and_a_clones_waits() {
+        async {
+            let at = |n: &str| format!("memory://held-feeds-{n}-{}", uuid::Uuid::new_v4().simple());
+            let lake = Lake::open(&at("base"), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+            let topic = crate::ext_names::name(&crate::ext_names::Spec { urls: vec!["kafka://127.0.0.1:9/clicks".into()], format: "kafka".into(), options: Default::default() });
+            let run = |lake: &Arc<Lake>, sql: String| {
+                let (lake, named) = (lake.clone(), sql.replace("TOPIC", &format!("\"{topic}\"")));
+                async move {
+                    let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(&named) else { panic!("{sql}") };
+                    let mut out = serde_json::Value::Null;
+                    for d in ds {
+                        out = crate::ddl::apply(&lake, d, &crate::auth::Principal::node()).await?;
+                    }
+                    anyhow::Ok(out)
+                }
+            };
+            let feed = |lake: &Arc<Lake>, v: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<Feed>(&feed_key(v)).await.unwrap().unwrap() }
+            };
+            let place = |lake: &Arc<Lake>| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<u64>(&producer_key("feed:clicks:0")).await.unwrap() }
+            };
+            run(&lake, "CREATE MATERIALIZED VIEW clicks AS SELECT key, value FROM TOPIC".into()).await.unwrap();
+            lake.cat.commit(vec![(producer_key("feed:clicks:0"), json(&42u64))], &[]).await.unwrap();
+            assert!(!feed(&lake, "clicks").await.suspended);
+            let e = run(&lake, "ALTER MATERIALIZED VIEW clicks RESUME FROM EARLIEST".into()).await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "55000", "{e:#}: it is reading");
+            run(&lake, "ALTER MATERIALIZED VIEW clicks SUSPEND".into()).await.unwrap();
+            assert!(feed(&lake, "clicks").await.suspended && crate::format::of(&lake.cat).await.unwrap().format >= crate::format::HELD_FEEDS);
+            run(&lake, "ALTER MATERIALIZED VIEW clicks RESUME".into()).await.unwrap();
+            assert_eq!((feed(&lake, "clicks").await.suspended, place(&lake).await), (false, Some(42)), "on from where it stopped");
+
+            let clone = Lake::open(&at("clone"), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+            for (key, value) in lake.cat.scan_raw("", "~").await.unwrap() {
+                let value = if key.starts_with("fd/") { crate::views::held(&value).unwrap().unwrap() } else { value.to_vec() };
+                clone.cat.commit(vec![(key, value)], &[]).await.unwrap();
+            }
+            clone.cat.commit(vec![(crate::branch::BASES.into(), json(&crate::branch::Bases::default()))], &[]).await.unwrap();
+            assert!(feed(&clone, "clicks").await.suspended, "a clone's reads nothing");
+            run(&clone, "ALTER MATERIALIZED VIEW clicks RESUME FROM LATEST".into()).await.unwrap();
+            let f = feed(&clone, "clicks").await;
+            assert_eq!((f.suspended, f.starts(), place(&clone).await), (false, crate::views::ReadFrom::Latest, None), "its place let go: it starts at the newest record");
+            assert!(!f.latest, "its statement is as it was: a project's plan finds nothing to change");
+            let made = run(&clone, "CREATE MATERIALIZED VIEW more AS SELECT value FROM TOPIC".into()).await.unwrap();
+            assert!(feed(&clone, "more").await.suspended && made["notice"].as_str().unwrap().contains("ALTER MATERIALIZED VIEW more RESUME"), "{made}");
+        }
+        .await
     }
 }

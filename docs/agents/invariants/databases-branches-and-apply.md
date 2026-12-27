@@ -266,3 +266,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    maker's scope over whatever the request says; `run_tick` and `values` hold each run to it, its Python's token too (`Who::lend`); a plan
    makes a task again whose fence isn't what the project gives now. A node from before `format::FENCED` never opens such a lake.
    `cargo test --lib a_tasks_fence_is_kept_and_signed`; `tools/project_check.py` (`fence_check`).
+679. **Nothing in a copy of a database reads from outside until somebody resumes it there** (ADR-200). A clone, a clone of some schemas, a restored
+   backup and a feed made in a branch hold their feeds suspended, as their tasks, and say so; a suspended feed reads and commits nothing. Its place
+   in the topic goes with its rows, never without them: a view that comes withheld or with no rows leaves its offsets behind, and a branch's
+   REFRESH brings both or refuses. A feed that goes on from another place than its rows' reads records twice or misses some.
+   `cargo test --lib a_feed_suspended_keeps_its_place_and_a_clones_waits`; `harness.py server`: "a clone's feed waits, suspended, with its rows".
