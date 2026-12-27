@@ -416,7 +416,8 @@ pondra sql --dir lake "SELECT id, item, region, qty
 ### Header and delimiter of a CSV
 
 `HEADER` writes the column names as the first line, and it is on by default. `DELIMITER` is the character between the
-values, one character long.
+values, one character long. A list, a struct or a map is written as its text, as a cast to `VARCHAR` gives it: `[1, NULL, 3]`,
+`{'x': 1}`. `COPY INTO` reads a list back.
 
 **When to use it:** a spreadsheet program reads the file, and it wants `;` between the values.
 
