@@ -21041,7 +21041,7 @@ mod tests {
                 let mut w = crate::file_formats::parquet::writer(rows.schema(), &[], &[]).unwrap();
                 w.write(&rows).unwrap();
                 let bytes = w.into_inner().unwrap();
-                (d.bytes, d.sys) = (bytes.len() as u64, true);
+                (d.bytes, d.sys, d.path) = (bytes.len() as u64, true, d.path.replace(".parquet", "-old.parquet"));
                 app.lake.put(&d.path, bytes).await.unwrap();
             }
             run_sql(app, node, "INSERT INTO t VALUES (-1)").await.unwrap();
@@ -30979,13 +30979,13 @@ mod tests {
                 run_sql(app, node, "CREATE TABLE t (a BIGINT)").await.unwrap();
                 let view = async {
                     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                    run_sql(app, node, "CREATE MATERIALIZED VIEW v AS SELECT count(*) AS n FROM t").await.unwrap();
+                    run_sql(app, node, "CREATE MATERIALIZED VIEW v AS SELECT a % 10 AS last, count(*) AS n FROM t GROUP BY a % 10").await.unwrap();
                 };
                 let (first, ()) = tokio::join!(send(), view);
                 assert_eq!(first.unwrap_or_else(|e| panic!("{way}: {e:#}"))["rows"], rows, "{way}");
                 let t = app.lake.table_meta("t").await.unwrap();
                 assert!(!t.files.is_empty() && t.files.iter().all(|f| !f.sys), "{way}: its files hold no system columns");
-                assert_eq!(run_sql(app, node, "SELECT n FROM v").await.unwrap(), rows.to_string(), "{way}: the view has its rows");
+                assert_eq!(run_sql(app, node, "SELECT sum(n) FROM v").await.unwrap(), rows.to_string(), "{way}: the view has its rows");
                 let again = send().await.unwrap_or_else(|e| panic!("{way}: {e:#}"));
                 assert!(again["duplicate"] == true || again["rows"] == 0, "{way}, sent again: {again}");
                 assert_eq!(run_sql(app, node, "SELECT count(*) FROM t").await.unwrap(), rows.to_string(), "{way}, sent again");
