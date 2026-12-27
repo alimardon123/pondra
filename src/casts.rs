@@ -259,12 +259,15 @@ fn refused(c: &ArrayRef, t: &DataType, e: ArrowError) -> DataFusionError {
     }
 }
 
+/// Arrow's words, with the types' names in SQL.
+fn arrows(e: ArrowError) -> String { crate::codes::words(&anyhow::Error::from(e)) }
+
 /// The refusal of text `c` that won't cast to `t`, by its first value the safe cast turns to NULL, as Postgres reads it:
 /// a text that overflows an integer type is 22003 with its value; a number that a decimal can't hold is 22003 (its size
 /// refused it: 99.95 rounds to 100.0 in a numeric(3, 1); 1e5 and inf are numbers too, as Rust reads them); other text is
 /// 22P02 with the type's name, and Arrow's words when the type has no name here.
 fn text_refusal(c: &ArrayRef, t: &DataType, e: ArrowError) -> DataFusionError {
-    let plain = || external(e.to_string(), "22P02");
+    let plain = move || external(arrows(e), "22P02");
     let Ok(texts) = cast(c, &DataType::Utf8) else { return plain() };
     let safe = CastOptions { safe: true, ..Default::default() };
     let Ok(safe_cast) = cast_with_options(&texts, t, &safe) else { return plain() };
@@ -308,7 +311,7 @@ fn has_nan(c: &ArrayRef) -> bool {
 }
 
 /// The refusal of a number that won't go into `t`: Postgres's range words for the integer types it has (smallint, integer,
-/// bigint, NaN and the infinities too), 22003 for a decimal, and Arrow's words, as 22003, for an integer Postgres has no
+/// bigint, NaN and the infinities too), 22003 for a decimal, and `arrows`, as 22003, for an integer Postgres has no
 /// type for (Int8, the unsigned ones). Any other target keeps Arrow's error.
 pub(crate) fn number_refusal(t: &DataType, e: ArrowError) -> DataFusionError {
     match t {
@@ -316,7 +319,7 @@ pub(crate) fn number_refusal(t: &DataType, e: ArrowError) -> DataFusionError {
         DataType::Int32 => external("integer out of range", "22003"),
         DataType::Int64 => external("bigint out of range", "22003"),
         t if t.is_decimal() => external("numeric field overflow", "22003"),
-        t if t.is_integer() => external(e.to_string(), "22003"),
+        t if t.is_integer() => external(arrows(e), "22003"),
         _ => e.into(),
     }
 }
@@ -1689,7 +1692,7 @@ mod tests {
         assert_eq!(refusal(&word, &DataType::Date32), ("22P02", "invalid input syntax for type date: \"abc\"".to_string()));
         let at = DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None);
         assert_eq!(refusal(&word, &at), ("22P02", "invalid input syntax for type timestamp: \"abc\"".to_string()));
-        assert_eq!(refusal(&word, &DataType::Int8).0, "22P02", "a type with no name here keeps Arrow's words");
+        assert_eq!(refusal(&word, &DataType::Int8), ("22P02", format!("invalid input syntax for type tinyint: \"{}\"", word.as_string::<i32>().value(0))), "a type of DuckDB's");
     }
 
     /// A number that won't go into an integer type is 22003 with Postgres's range words (NaN and the infinities too);
