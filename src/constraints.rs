@@ -860,16 +860,17 @@ async fn proven(lake: &Lake, table: &str, name: &str) -> Result<()> {
 
 /// Leader, under the lake's lock: a rule on `table`'s entry (`after`; `before` it as it was, `off` takes the rule off one) kept
 /// first, and with it `also`, so every write from here on is held to it (refused, from a node that doesn't know of it yet:
-/// `log::commit`); then, once the flushes sequenced before it are in, what `look` finds among the rows there. Unless that
+/// `log::commit`); then, once the flushes sequenced before it are in, what `look` finds among the rows there, given the moment to read
+/// them at (taken here: a read point from before the rule was kept would miss a write that landed between the two). Unless that
 /// `holds`, the entry is as it was again. So it is too when whoever asked goes away meanwhile (`Unproved`).
-async fn kept_while<T>(lake: &Lake, table: &str, (before, after): (&TableMeta, &TableMeta), off: impl Fn(&mut TableMeta) + Send + Sync + 'static, also: Vec<(String, Vec<u8>)>, look: impl std::future::Future<Output = Result<T>>, holds: impl Fn(&T) -> bool) -> Result<T> {
+async fn kept_while<T>(lake: &Lake, table: &str, (before, after): (&TableMeta, &TableMeta), off: impl Fn(&mut TableMeta) + Send + Sync + 'static, also: Vec<(String, Vec<u8>)>, look: impl AsyncFnOnce(u64) -> Result<T>, holds: impl Fn(&T) -> bool) -> Result<T> {
     let entry = |m: &TableMeta| (crate::store::table_key(table), crate::store::json(m));
     // (a rule the entry had already isn't this ALTER's to take off: a SET NOT NULL of a column that is, stopped)
     let had = crate::store::json(before) == crate::store::json(after);
     let unproved = Unproved { lock: lock_of(lake).filter(|_| !had), table: table.to_string(), of: after.itself(table), off: Box::new(off) };
     let found = async {
         kept_then_settled(lake, also.into_iter().chain([entry(after)]).collect()).await?;
-        look.await
+        look(lake.visible()).await
     }
     .await;
     if !found.as_ref().is_ok_and(holds) {
@@ -1015,9 +1016,9 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 // entry has its flush refused by the leader (`log`'s step 2, `Ack::stale`), its checked append (`append`), or its
                 // transaction's COMMIT (`txn::Commit::met`), and the rows are sent again, checked.) The hold goes first: the entries
                 // are in when this runs, `kept_while`, and the count may take long.
-                let look = async {
+                let look = async |at| {
                     drop(held);
-                    Ok(violations(lake, table, &c, lake.visible()).await?.unwrap_or_default())
+                    Ok(violations(lake, table, &c, at).await?.unwrap_or_default())
                 };
                 let found = kept_while(lake, table, (&before, &m), unnamed_or(&name, back), puts, look, |n| *n == 0).await;
                 if !matches!(found, Ok(0)) {
@@ -1037,7 +1038,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 // (it goes if two rows already there share a value: every row, granted or not, `broken`)
                 let from = crate::write::sql_name(table);
                 let key = Rule::Key(c.clone());
-                let look = broken(lake, table, &from, &key, lake.visible(), &[]);
+                let look = async |at| broken(lake, table, &from, &key, at, &[]).await;
                 return match kept_while(lake, table, (&before, &m), unnamed_or(&name, back), vec![], look, Option::is_none).await? {
                     None => Ok(serde_json::json!({"table": table, "constraint": name})),
                     Some(refused) => Err(refused),
@@ -1223,17 +1224,17 @@ fn unnamed_or(name: &str, back: Option<Constraint>) -> impl Fn(&mut TableMeta) +
 /// node that checked a write's rows against the old entry has them refused by the leader (`log::Part::held`, invariant 553), and
 /// those sequenced before it are in when the count is made.
 pub(crate) async fn held_from_now(lake: &Lake, table: &str, entries: (&TableMeta, &TableMeta), off: impl Fn(&mut TableMeta) + Send + Sync + 'static, breaks: &str) -> Result<u64> {
-    planned_kept(lake, table, entries, off, breaks, counted(lake, breaks, lake.visible()), |n| *n == 0).await
+    planned_kept(lake, table, entries, off, breaks, async |at| counted(lake, breaks, at).await, |n| *n == 0).await
 }
 
 /// `held_from_now` for a rule of the table (`Rule`): the refusal it finds, None when the rows hold it.
 pub(crate) async fn held_rule(lake: &Lake, table: &str, entries: (&TableMeta, &TableMeta), off: impl Fn(&mut TableMeta) + Send + Sync + 'static, rule: &Rule) -> Result<Option<anyhow::Error>> {
     let from = crate::write::sql_name(table);
-    planned_kept(lake, table, entries, off, &asked(&from, rule), broken(lake, table, &from, rule, lake.visible(), &[]), Option::is_none).await
+    planned_kept(lake, table, entries, off, &asked(&from, rule), async |at| broken(lake, table, &from, rule, at, &[]).await, Option::is_none).await
 }
 
 /// `sql` planned in the lake first (a condition that doesn't plan is refused with nothing kept), then `kept_while` with `look`.
-async fn planned_kept<T>(lake: &Lake, table: &str, entries: (&TableMeta, &TableMeta), off: impl Fn(&mut TableMeta) + Send + Sync + 'static, sql: &str, look: impl std::future::Future<Output = Result<T>>, holds: impl Fn(&T) -> bool) -> Result<T> {
+async fn planned_kept<T>(lake: &Lake, table: &str, entries: (&TableMeta, &TableMeta), off: impl Fn(&mut TableMeta) + Send + Sync + 'static, sql: &str, look: impl AsyncFnOnce(u64) -> Result<T>, holds: impl Fn(&T) -> bool) -> Result<T> {
     planned(lake, sql).await?;
     kept_while(lake, table, entries, off, vec![], look, holds).await
 }

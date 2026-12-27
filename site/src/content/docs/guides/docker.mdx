@@ -1,0 +1,247 @@
+---
+title: Run in Docker
+description: Run the Pondra image with its data in a volume, or three nodes on one lake with Compose.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+The image holds the `pondra` program on a small base, with no shell. Run one node in a container with
+its data in a volume, or three nodes on one lake with Compose. Both start the same `pondra serve` that
+[Run a server](/pondra/guides/server/) describes.
+
+**When to use it:** you have Docker, and want Pondra running on one machine, or three, without installing it.
+
+<Aside type="caution">
+A release publishes the image to GitHub's registry only once the project turns that on. Until then,
+build it from a checkout of the repository and a Linux binary. Run
+`python3 tools/image.py --bin target/release/pondra --out ctx`, then
+`docker build -f deploy/docker/Dockerfile -t pondra ctx`.
+</Aside>
+
+## One container
+
+Start a node with its lake in a volume:
+
+```bash norun
+docker run -d --name pondra --restart unless-stopped --memory 8g \
+  -p 8080:8080 -v pondra:/data \
+  ghcr.io/alimardon123/pondra:latest
+```
+
+The console and the HTTP API are at `http://localhost:8080`. `curl localhost:8080/stats` says whether
+the node is up. A node in a container listens on the network, so with no token set it makes the lake's
+first user, `pondra`, and prints its token once. Read the token from the log with
+`docker logs pondra | grep pt_`. Make another with `docker exec pondra pondra token --dir /data/lake`.
+
+The image runs as user 65532, not as root. Its default command is `serve lake --addr 0.0.0.0:8080`,
+and its working folder is `/data`, so the lake is `/data/lake`.
+
+| Image | What it holds |
+|---|---|
+| `ghcr.io/alimardon123/pondra:<version>` and `:latest` | the `pondra` binary on a minimal base: CA certificates and no shell |
+| `ghcr.io/alimardon123/pondra:<version>-python` and `:latest-python` | the same on a Debian base with Python and pyarrow, for [Python functions and procedures](/pondra/guides/functions-and-procedures/) |
+
+Each release is tagged with its version, its `X.Y` and `latest`. A release candidate gets its version
+alone, so it never moves `latest`. Each tag has a `-python` twin. The images are for `linux/amd64` and
+`linux/arm64`.
+
+## Keep the data
+
+Everything a node keeps is under `/data`, so one volume holds all of it:
+
+| Path | What it is |
+|---|---|
+| `/data/lake` | the lake, when you name none |
+| `/data/cache` | the SSD tier and the replica files of a lake in a bucket (`PONDRA_CACHE_DIR`) |
+| `/data/.pondra` | the key that seals the lake's secrets |
+| `/data/.config` | the console's settings |
+
+`HOME` is `/data` too. A new Docker volume mounted at `/data` takes its owner from the image. A folder
+from the host keeps its own owner, so make it writable by user 65532.
+
+### A lake in a bucket
+
+Put the lake in a bucket, and the volume holds only the node's cache. Pass the bucket's credentials as
+`AWS_*` variables. [Object storage](/pondra/guides/object-storage/) has Google Cloud and Azure's, and
+`AWS_ENDPOINT` for R2 and MinIO:
+
+```bash norun
+docker run -d --name pondra --restart unless-stopped --memory 8g \
+  -p 8080:8080 -v pondra-cache:/data \
+  -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_REGION \
+  ghcr.io/alimardon123/pondra:latest \
+  serve --lake s3://my-bucket/lake --addr 0.0.0.0:8080
+```
+
+Run the same on more machines to make a cluster, giving each its own `--advertise host:port`, the
+address the other nodes reach it at. [Add nodes: a cluster](/pondra/guides/clusters/) says how they
+share the work.
+
+## Settings
+
+### Doors and options
+
+The image exposes four ports. Only HTTP is on by default. The others open when you give their flag:
+
+| Port | Door | Flag |
+|---|---|---|
+| 8080 | HTTP: the console, the API, MCP and the Iceberg REST catalog | `--addr` |
+| 5432 | Postgres | `--pg` |
+| 8815 | Arrow Flight | `--flight` |
+| 9092 | Kafka | `--kafka` |
+
+Options come after the image name. They replace the default command, so start with `serve lake` and
+`--addr` again. `--kafka-advertise` is the address Kafka clients are told to connect to:
+
+```bash norun
+# Every door open, with the tokens and the secrets key from this shell
+docker run -d --name pondra --restart unless-stopped --memory 8g -v pondra:/data \
+  -p 8080:8080 -p 5432:5432 -p 8815:8815 -p 9092:9092 \
+  -e PONDRA_SECRET_KEY -e PONDRA_ADMIN_TOKEN \
+  -e PONDRA_WRITE_TOKEN -e PONDRA_READ_TOKEN \
+  ghcr.io/alimardon123/pondra:latest serve lake --addr 0.0.0.0:8080 \
+  --pg 0.0.0.0:5432 --flight 0.0.0.0:8815 --kafka 0.0.0.0:9092 \
+  --kafka-advertise localhost:9092
+```
+
+The `-e NAME` flags pass each value from your shell. [Sign-in and TLS](/pondra/guides/security/) says what
+each token does.
+
+<Aside type="caution">
+A node asks everyone to sign in, but `-p 8080:8080` publishes the port on every network interface of the
+host, and tokens cross it in the clear without [TLS](/pondra/guides/security/#tls). While you try it out,
+publish to this machine only: `-p 127.0.0.1:8080:8080`.
+</Aside>
+
+### Memory
+
+A node's queries and caches share 72% of its memory. In a container, it reads that memory from the
+container's limit, so give the container one with `--memory`. Without a limit it sees the host's memory.
+`--memory-gb` or `PONDRA_MEMORY_GB` sets the figure yourself, as [Memory and disk](/pondra/reference/environment/#memory-and-disk)
+lists.
+
+### Network after a pause
+
+Pass `--sysctl net.ipv4.tcp_slow_start_after_idle=0` to `docker run`, or set `sysctls:` in Compose.
+[Run a server](/pondra/guides/server/#linuxs-network-after-a-pause) says why.
+
+### Python functions
+
+The `-python` image starts with `--python auto`, which lets an admin make functions and procedures that
+run code on the node. That needs an admin token. The node listens on the network, so it refuses to start
+without one:
+
+```bash norun
+docker run -d --name pondra --restart unless-stopped --memory 8g \
+  -p 8080:8080 -v pondra:/data -e PONDRA_ADMIN_TOKEN \
+  ghcr.io/alimardon123/pondra:latest-python
+```
+
+## Three nodes with Compose
+
+`deploy/compose/compose.yaml` in the repository runs three nodes on one lake. Every node takes writes and
+queries, one leads, and another takes over if it stops.
+
+```bash norun
+docker compose -f deploy/compose/compose.yaml up -d
+```
+
+Node 1 uses the ports you know. The other two are shifted, so all three fit on one machine:
+
+| Node | HTTP and console | Postgres | Flight | Kafka |
+|---|---|---|---|---|
+| `node1` | 8080 | 5432 | 8815 | 9092 |
+| `node2` | 8081 | 5433 | 8816 | 9093 |
+| `node3` | 8082 | 5434 | 8817 | 9094 |
+
+The lake is a volume the three nodes share. Each node has a volume of its own for `/data`. The key that
+seals secrets is on a shared volume too (`PONDRA_SHARED_KEY_FILE`), so every node opens a secret any of
+them made. Keep that volume with the lake: `down -v` deletes them together. The nodes find each other by
+name on Compose's network, as `--advertise node1:8080` names them.
+
+These variables, set in your shell or in a `.env` file beside the compose file, change the cluster:
+
+| Variable | Default | Does |
+|---|---|---|
+| `PONDRA_IMAGE` | `ghcr.io/alimardon123/pondra:latest` | the image every node runs |
+| `PONDRA_LAKE` | `lake` | the lake: the shared volume, or `s3://bucket/prefix` |
+| `PONDRA_ADMIN_TOKEN`, `PONDRA_WRITE_TOKEN`, `PONDRA_READ_TOKEN`, `PONDRA_SECRET_KEY` | unset | passed to the nodes when you set them |
+
+For a lake in a bucket, the file also passes on `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+`AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_ENDPOINT` (for R2 or MinIO), `AWS_ALLOW_HTTP` and
+`AWS_SSE_KMS_KEY_ID` (your own KMS key for what the lake writes):
+
+```bash norun
+# .env, beside compose.yaml: the lake first
+PONDRA_LAKE=s3://my-bucket/lake
+
+# The bucket's credentials
+AWS_ACCESS_KEY_ID=…
+AWS_SECRET_ACCESS_KEY=…
+AWS_REGION=us-east-1
+
+# The tokens
+PONDRA_ADMIN_TOKEN=…
+PONDRA_WRITE_TOKEN=…
+PONDRA_READ_TOKEN=…
+```
+
+<Aside type="caution">
+With no tokens set, the node that leads first makes the lake's first user, `pondra`, and prints its token
+once in its log: `docker compose -f deploy/compose/compose.yaml logs | grep pt_`. For a lake on the shared
+volume, `docker compose -f deploy/compose/compose.yaml exec node1 pondra token --dir /data/lake` makes
+another. Compose publishes the ports on every interface of the host.
+</Aside>
+
+Stop the node that leads, and watch another take over. Each node's `GET /stats` says its `role` and its
+`term`, and to a caller who signs in, who the `leader` is:
+
+```bash norun
+# Look at node one, then stop it
+curl -s localhost:8080/stats
+docker compose -f deploy/compose/compose.yaml stop node1
+
+# Ask the two others who leads now
+curl -s localhost:8081/stats
+curl -s localhost:8082/stats
+
+# Start node one again
+docker compose -f deploy/compose/compose.yaml start node1
+```
+
+If `node1` led, one of the other two now reports `"role":"leader"` on a later term, and `node1` comes
+back as a follower. Writes go to any node the whole time. Take the cluster down with
+`docker compose -f deploy/compose/compose.yaml down`. Add `-v` to delete the lake and the volumes too.
+
+## Stop cleanly
+
+A node stops cleanly on SIGTERM or Ctrl-C. A leader gives up its term, and another node leads within a few
+seconds. If a node is killed or its machine is lost, the others notice in about five seconds.
+[Clusters](/pondra/guides/clusters/#when-the-leader-stops) has the details. Each way of running a node stops it this
+way, and waits a while for it:
+
+| Run with | Stopped by | Waits up to |
+|---|---|---|
+| `docker run` | `docker stop pondra` | Docker's stop timeout, 10 seconds unless you give `--time`. A drain can take 30: `--time 40` |
+| Compose | `docker compose stop node1` | 60 seconds (`stop_grace_period`) |
+| Helm | a pod deleted, a rolling update, a scale-down | 60 seconds ([Run on Kubernetes](/pondra/guides/kubernetes/)) |
+| systemd | `systemctl stop pondra` | 60 seconds ([systemd](/pondra/guides/service/#systemd)) |
+| launchd | the daemon or agent stopping | 60 seconds ([macOS and Windows](/pondra/guides/service/#macos-and-windows)) |
+| Windows service | stopping the service, or the machine shutting down | 60 seconds ([macOS and Windows](/pondra/guides/service/#macos-and-windows)) |
+
+A node drains for up to 30 seconds, as `PONDRA_DRAIN_SECS` sets, before it stops. A stopped node that
+starts again follows the new leader. Compose and the chart restart a node that stops on its own, and so
+do the system managers. For `docker run`, add `--restart unless-stopped`, as the examples above do.
+
+## Good to know
+
+- The image has no shell. Run the program in the container with `docker exec pondra pondra …`.
+- The volume holds the lake. Removing it, or running `down -v`, deletes the lake with it.
+- A Python image with no admin token refuses to start, as [Python functions](#python-functions) says.
+
+## Related
+
+- [Run a server](/pondra/guides/server/): what the node does, and its doors and tokens.
+- [Run on Kubernetes](/pondra/guides/kubernetes/): the same node as a StatefulSet, with the Helm chart.
+- [Run as a system service](/pondra/guides/service/): keep a node running on a machine without Docker.
+- [Keep the lake in a bucket](/pondra/guides/object-storage/): each provider's address and keys.
