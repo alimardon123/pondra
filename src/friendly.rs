@@ -185,7 +185,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             run: Run::Parse(Parse { claims: "only", reads: &["SELECT * FROM ONLY t AS a", "UPDATE ONLY t AS a SET v = 1", "TRUNCATE ONLY (t)", "UPDATE t * SET v = 1", "DELETE FROM t * AS a WHERE a.v = 1"], hook: Hook::Statement(crate::dialect::only) }),
         },
         // (`json_extract…` is a word's start, so a mark; `).a`, `l[1].a`, Snowflake's `payload:page`)
-        Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &["]", "."], &[":"], &["//"], &[".", "*"], &["@@"]], literals: false, run: Run::Wants(wants_forms) },
+        Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &["]", "."], &["}", "."], &[":"], &["//"], &[".", "*"], &["@@"]], literals: false, run: Run::Wants(wants_forms) },
         Pass {
             name: "friendly.marked",
             order: 20,
