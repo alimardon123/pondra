@@ -1240,8 +1240,9 @@ impl TableProvider for HotFiles {
                 ctx.state_ref().write().config_mut().set_extension(c.clone()); // (its share of them, where the session says none)
             }
             let df = crate::query::files_once(&self.lake, &ctx, &special, &self.meta, &self.schema).await.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
-            // (its filters again over these rows, though they are filtered above: the files' reader passes over what no row of can pass)
-            let df = match filters.iter().cloned().reduce(Expr::and) {
+            // (its filters over these rows too, though they are filtered above: the files' reader passes over what no row of can pass. Not
+            // one with a subquery, which would run here again)
+            let df = match filters.iter().filter(|e| !crate::linked::subqueried(e).unwrap_or(true)).cloned().reduce(Expr::and) {
                 Some(filter) => df.filter(filter)?,
                 None => df,
             };

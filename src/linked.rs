@@ -176,7 +176,7 @@ fn provider(ctx: &SessionContext, name: &datafusion::common::TableReference) -> 
 fn inexact(c: &Column, plan: &LogicalPlan) -> Option<bool> { Some(plan.schema().field(plan.schema().maybe_index_of_column(c)?).data_type().is_floating()) }
 
 /// Whether `e` asks a subquery, whose outer columns `column_refs` doesn't say.
-fn subqueried(e: &Expr) -> Result<bool> {
+pub(crate) fn subqueried(e: &Expr) -> Result<bool> {
     let mut any = false;
     e.apply(|e| {
         any |= matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_));
