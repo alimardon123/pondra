@@ -1,0 +1,163 @@
+---
+title: Load a DataFrame
+description: Put pandas, Polars or Arrow data into a table with write_table, as a new table or one that is there already.
+setup: |
+  DROP TABLE IF EXISTS riders;
+  DROP TABLE IF EXISTS stations;
+  DROP TABLE IF EXISTS rides;
+  CREATE TABLE rides (city VARCHAR, km DOUBLE);
+  INSERT INTO rides VALUES ('Paris', 7.0), ('Tashkent', 12.5)
+---
+
+A DataFrame is rows your program already holds. `write_table` puts them into a table in one call: pandas, Polars and
+Arrow data all go in the same way, and so does a list of dicts. The table can be new, or one that is there already.
+
+**When to use it:** a program or a notebook has a DataFrame, and you want its rows in a table.
+
+The examples start from the rides the table holds so far:
+
+```sql
+-- The rides the table holds so far
+SELECT * FROM rides ORDER BY city;
+```
+
+```text
++-----------+------+
+| city      | km   |
++-----------+------+
+| Paris     | 7.0  |
+| Tashkent  | 12.5 |
++-----------+------+
+```
+
+## pandas
+
+Give `write_table` a name and a pandas frame. The table is made from the frame's columns, and it holds the frame's rows.
+
+```python
+import pandas as pd
+
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# A frame of stations, and a table made from it
+stations = pd.DataFrame({"name": ["Bern", "Oslo"], "bikes": [12, 5]})
+db.write_table("stations", stations)
+
+print(db.sql("SELECT name, bikes FROM stations ORDER BY name").rows())
+```
+
+```text
+[{'name': 'Bern', 'bikes': 12}, {'name': 'Oslo', 'bikes': 5}]
+```
+
+A frame that you read yourself, such as `pd.read_csv("stations.csv")`, goes in the same way, from any machine that can
+reach the node.
+
+## Polars
+
+A Polars frame works the same way. Here it is added to the table the pandas frame made.
+
+```python
+import polars as pl
+
+# A Polars frame of one more station, added to the same table
+more = pl.DataFrame({"name": ["Rome"], "bikes": [9]})
+db.write_table("stations", more, mode="append")
+
+print(db.sql("SELECT count(*) AS n FROM stations").item())
+```
+
+```text
+3
+```
+
+## Arrow
+
+An Arrow table goes in the same way. Over HTTP, Arrow data is sent as an Arrow stream
+(`application/vnd.apache.arrow.stream`).
+
+```python
+import pyarrow as pa
+
+# An Arrow table of one more station, added to the same table
+table = pa.table({"name": ["Lima"], "bikes": [4]})
+db.write_table("stations", table, mode="append")
+
+print(db.sql("SELECT name FROM stations ORDER BY name").rows())
+```
+
+```text
+[{'name': 'Bern'}, {'name': 'Lima'}, {'name': 'Oslo'}, {'name': 'Rome'}]
+```
+
+## Into a new table or an old one
+
+`mode` says what happens to the table. `create` is the default: it makes the table from the frame, and it is refused
+with `42P07` when the table is there. `append` adds the rows to a table that exists. `overwrite` puts a new table in its place.
+
+A frame can also be a query, or SQL text, so `write_table` copies a table: `db.write_table("stations_copy", db.table("stations"))`.
+
+**When to use `append`:** the rows come in again and again, into one table. Its columns go into the table's columns of
+the same names, in any order, and a column the frame leaves out takes its default.
+
+**When to use `overwrite`:** the table is rebuilt each time from the frame. The new table is made in one commit, so
+a write that fails leaves the old table as it was.
+
+```python
+import pandas as pd
+
+# A new table in place of the old one, in one commit
+db.write_table(
+    "stations",
+    pd.DataFrame({"name": ["Turin"], "bikes": [2]}),
+    mode="overwrite",
+)
+
+print(db.sql("SELECT name, bikes FROM stations").rows())
+```
+
+```text
+[{'name': 'Turin', 'bikes': 2}]
+```
+
+## Into a table of JavaScript rows
+
+In JavaScript, `writeTable` takes an array of row objects, or a frame. The keys of the objects are the columns, and
+with `mode` left out it makes a new table.
+
+```js
+import { connect } from "pondra";
+
+const db = connect("http://localhost:8080");
+
+// Two riders, as objects: the first row makes the table's columns
+await db.writeTable("riders", [
+  { name: "ann", km: 3.5 },
+  { name: "bo", km: 8.0 },
+]);
+
+console.log(await db.sql("SELECT name, km FROM riders ORDER BY name"));
+```
+
+```text
+[ { name: 'ann', km: 3.5 }, { name: 'bo', km: 8 } ]
+```
+
+## Good to know
+
+- `write_table` in `append` mode is a plain insert. Into a table with a key, a key the table holds is refused with
+  `23505`. [Append rows from your code](/pondra/guides/append/) replaces such a row instead, and it is exactly-once.
+- The client gives each write a job id of its own, so a retry it sends within about a minute is applied once. For a load
+  that a retry from another program must not repeat, [name the job](/pondra/guides/append/#load-a-batch-once-with-a-job).
+- A frame that you want as files, not a table, goes out with `write_parquet`, `write_csv` or `write_json`. The
+  [DataFrames guide](/pondra/guides/sql-and-python/#save-it) shows them.
+- A frame's column names are its table's column names, so rename a column in the frame before you write it.
+
+## Related
+
+- [Append rows from your code, once](/pondra/guides/append/): rows a program makes, in small batches, each written once.
+- [Work with frames](/pondra/guides/dataframes/): build a query with Python or JavaScript methods, and save its answer.
+- [Load CSV, JSON and Parquet files](/pondra/guides/load-data/): the same rows, from files instead of a frame.
+- [Frames](/pondra/reference/frames/): every method of a frame, and `write_table`'s modes.
