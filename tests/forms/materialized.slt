@@ -982,6 +982,39 @@ lately full
 lately_too full
 up_to full
 
+# Of each key's rows the one written last is kept, of tables in brackets too
+statement ok
+CREATE TABLE told (k INT, who INT, said TEXT)
+
+statement ok
+CREATE TABLE asked (k INT)
+
+statement ok
+CREATE TABLE people (id INT)
+
+statement ok
+INSERT INTO asked VALUES (1)
+
+statement ok
+INSERT INTO people VALUES (1)
+
+statement ok
+INSERT INTO people VALUES (2)
+
+statement ok
+INSERT INTO told VALUES (1, 2, 'first')
+
+statement ok
+INSERT INTO told VALUES (1, 1, 'last')
+
+statement ok
+CREATE MATERIALIZED VIEW last_told (PRIMARY KEY (k)) AS SELECT t.k, t.said FROM (told t JOIN asked a ON a.k = t.k) JOIN people p ON p.id = t.who
+
+query T
+SELECT said FROM last_told
+----
+last
+
 # (one with no table to follow is refused, as it always was)
 statement error 0A000
 CREATE MATERIALIZED VIEW no_table AS SELECT s FROM generate_series(1, 3) AS g(s)
