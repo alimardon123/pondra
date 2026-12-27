@@ -1307,7 +1307,6 @@ mod tests {
                 ("ALTER TABLE stock RENAME CONSTRAINT ck TO one", "42710", None),
                 (r#"ALTER TABLE stock ADD CONSTRAINT "PK_stock" CHECK (n > 1)"#, "42710", None),
                 ("CREATE TABLE bad (a INT, b INT, CONSTRAINT x PRIMARY KEY (a), CONSTRAINT x UNIQUE (b))", "42P07", None),
-                (r#"ALTER TABLE stock DROP CONSTRAINT "PK_stock""#, "0A000", None), // (Postgres drops it: here a key is how the table keeps its rows)
             ] {
                 let (its_code, said, its_about) = refused(sql).await;
                 assert_eq!((its_code.as_str(), its_about), (code, about), "{sql}: {said}");
@@ -1328,6 +1327,8 @@ mod tests {
             // (SHOW CREATE TABLE's statement makes it again by that name; a key given none has none in it, and goes by its table's)
             let shown = texts(&done("SHOW CREATE TABLE held").await, &[]).concat();
             assert!(shown.contains(r#"CONSTRAINT held_key PRIMARY KEY (id, "Bin")"#), "{shown}");
+            done("ALTER TABLE held DROP CONSTRAINT held_key").await;
+            assert_eq!(rows(app, "SELECT conname FROM pg_constraint WHERE conrelid = 'held'::regclass ORDER BY 1", &[]).await, ["any_n", "two"]);
             done("CREATE TABLE plain (id BIGINT PRIMARY KEY)").await;
             let shown = texts(&done("SHOW CREATE TABLE plain").await, &[]).concat();
             assert!(shown.contains("PRIMARY KEY (id)") && !shown.contains("CONSTRAINT"), "{shown}");

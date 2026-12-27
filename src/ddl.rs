@@ -3480,6 +3480,11 @@ pub(crate) fn view_label(r: &str) -> Option<(&'static str, &str)> {
     }
 }
 
+/// `still_used` for the constraint `name` of `table`, which FOREIGN KEYs (`keys`) rest on.
+pub(crate) fn constraint_used(name: &str, table: &str, keys: &[String]) -> anyhow::Error {
+    still_used(&link_label(name, table), "read", keys, Some(format!("ALTER TABLE {table} DROP CONSTRAINT {name} CASCADE")))
+}
+
 /// The 2BP01 refusal (dependent_objects_still_exist) for a drop that `readers` (`how`: read, followed, called) stand in the way
 /// of: the links among them are said as `referenced by`, the workspace files that list it upstream (`file_uses.rs`) as `listed
 /// in the upstream of`. `cascade` names the statement that drops them too; it is offered only when every reader is a view, a
@@ -5031,7 +5036,7 @@ async fn keep_readers_body(lake: &Lake, name: &str, column: &str, was: Vec<(Stri
                 }
                 v.sql = f;
                 if let Some(r) = v.rerun.as_mut() {
-                    r.top = None; // (what CREATE found of its old query)
+                    (r.top, r.counted) = (None, None); // (what CREATE found of its old query)
                 }
             }
             let follows = v.sessions.is_none() && v.once.is_none() && m.history.is_none() && m.finish.is_none() && crate::views::shown(v.query()) == v.query();
