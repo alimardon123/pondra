@@ -82,15 +82,21 @@ fn refusal(clause: &str, name: &str, f: &Function) -> anyhow::Error {
     coded("42809", format!("{said} specified, but {name} is not {takes}{goes}"))
 }
 
-/// Refuses a call whose FILTER the front's rewrite of it left out: `before` is the name of the call that had one, `now` what it was
-/// written as (`struct_pack(…)`, `json_extract(…)`: functions that add nothing up; a total's FILTER goes with it).
-pub(crate) fn kept(before: &str, now: &Expr) -> Result<()> {
+/// Refuses a call whose FILTER the front's rewrite of it left out: `before` is the name of the call that had one (`only`), `now` what
+/// it was written as (`struct_pack(…)`, `json_extract(…)`: functions that add nothing up). A total's FILTER goes with it, or into what
+/// a window's total takes (`arg_max(…) FILTER (WHERE …) OVER ()`, the first value of a CASE).
+pub(crate) fn kept(before: &str, only: &Expr, now: &Expr) -> Result<()> {
     let still = crate::walk::visit_expressions(now, |e| match e {
-        Expr::Function(f) if f.filter.is_some() => ControlFlow::Break(()),
+        Expr::Function(f) if f.filter.is_some() || f.over.is_some() && asks(&f.args, only) => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     });
     anyhow::ensure!(still.is_break(), coded("42809", format!("FILTER specified, but {before} is not an aggregate function")));
     Ok(())
+}
+
+/// Is `only` among a call's arguments?
+fn asks(args: &FunctionArguments, only: &Expr) -> bool {
+    crate::walk::visit_expressions(args, |e| if e == only { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
 #[cfg(test)]
@@ -136,8 +142,10 @@ mod tests {
     #[test]
     fn a_front_rewrite_keeps_a_filter_or_refuses_it() {
         let now = |sql: &str| crate::parsed::expression(sql).unwrap();
-        assert!(kept("count_if", &now("CAST(count(*) FILTER (WHERE a AND b) AS BIGINT)")).is_ok());
-        let refused = kept("struct_pack", &now("{'a': 1}")).unwrap_err().to_string();
+        assert!(kept("count_if", &now("b"), &now("CAST(count(*) FILTER (WHERE a AND b) AS BIGINT)")).is_ok());
+        assert!(kept("arg_max", &now("y > 1"), &now("first_value(CASE WHEN (y > 1) AND (x) IS NOT NULL THEN x END) OVER (ORDER BY z)")).is_ok());
+        assert!(kept("arg_max", &now("y > 1"), &now("first_value(x) OVER (ORDER BY z)")).is_err());
+        let refused = kept("struct_pack", &now("a"), &now("{'a': 1}")).unwrap_err().to_string();
         assert!(refused.contains("FILTER specified, but struct_pack is not an aggregate function"), "{refused}");
     }
 }
