@@ -44,6 +44,12 @@ What follows is what you may have to change when you come from 0.90.
 
 ## 0.90
 
+<Aside type="caution" title="One END too many can change every row in 0.90.6">
+In 0.90.6 a statement ends at an `END` that closes nothing, without a word. `DELETE FROM t END WHERE id = 1` deletes every row of `t`, and
+`UPDATE t SET x = CASE WHEN x > 0 THEN 9 END END WHERE id = 1` changes every row. 0.91 refuses both, as Postgres does. The rows are still in
+[the table's past](/pondra/guides/past/) for 7 days: `RESTORE TABLE t TO TIMESTAMP AS OF '…'` with a moment before the mistake puts them back.
+</Aside>
+
 0.90 is the release after 0.33: 0.34 and 0.80 were never published, so what they changed comes with 0.90. Its tests
 open a lake made by every release since 0.22, and upgrade a cluster of 0.33 nodes to 0.90 one node at a
 time while it takes writes. What follows is what you may have to change.
