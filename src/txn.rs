@@ -2762,7 +2762,7 @@ async fn unindexed(lake: &Lake, stmt: &Stmt) -> Result<Option<(String, Stmt)>> {
         Some(own) => Some(own),
         None => crate::constraints::index_of(lake, schema, short).await?.filter(|t| own_in(lake, t).is_none()),
     };
-    let change = crate::constraints::Change::Drop { name: short.to_string(), if_exists: false };
+    let change = crate::constraints::Change::Drop { name: short.to_string(), if_exists: false, cascade: false };
     Ok(table.map(|table| (name.clone(), Stmt::Ddl(vec![Ddl::Constraint { table, change }]))))
 }
 
