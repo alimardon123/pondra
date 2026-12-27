@@ -2326,8 +2326,8 @@ async fn collect_left_input(
         _ => None,
     };
 
-    // (what the join's other parts put their keys in too)
-    let bits = part_of.and_then(|join| join.bits(num_rows, &mut reservation));
+    // (what the join's other parts put their keys in too: asked for once this part's table has the memory it needs)
+    let bits = |reservation: &mut _| part_of.and_then(|join| join.bits(num_rows, reservation));
 
     let (join_hash_map, batch, left_values) =
         if let Some((array_map, batch, left_value)) = try_create_array_map(
@@ -2342,7 +2342,7 @@ async fn collect_left_input(
         )? {
             array_map_created_count.add(1);
             metrics.build_mem_used.add(array_map.size());
-            if let Some(bits) = &bits {
+            if let Some(bits) = bits(&mut reservation) {
                 let (keys, most) = (&left_value[0], config.execution.batch_size.get());
                 for from in (0..num_rows).step_by(most) {
                     let some = keys.slice(from, most.min(num_rows - from));
@@ -2377,6 +2377,7 @@ async fn collect_left_input(
                 Box::new(JoinHashMapU32::with_capacity(num_rows))
             };
 
+            let bits = bits(&mut reservation);
             let mut hashes_buffer = Vec::new();
             let mut offset = 0;
 
@@ -6313,8 +6314,8 @@ mod tests {
     /// row that meets one, whatever its part, few others, and says between which numbers they lie.
     #[tokio::test]
     async fn a_filter_of_all_parts_keeps_what_meets_one() -> Result<()> {
-        // (one row a number of `keys`, none of a hundredth of them: by a text and a day, or by the number)
-        let rows = |keys: Vec<i64>, by_text: bool| -> Result<RecordBatch> {
+        // (one row a number of `keys`, NULL for a hundredth of them: by a text and a day, by the text alone, or by the number)
+        let rows = |keys: Vec<i64>, by: &str| -> Result<RecordBatch> {
             let some = |n: &i64| n % 100 != 99;
             let texts: arrow::array::StringViewArray = keys
                 .iter()
@@ -6322,24 +6323,21 @@ mod tests {
                 .collect();
             let numbers: Int64Array = keys.iter().map(|n| some(n).then_some(*n)).collect();
             let days: Date32Array = keys.iter().map(|n| Some((n % 7) as i32)).collect();
-            Ok(match by_text {
-                true => RecordBatch::try_from_iter_with_nullable([
-                    ("k", Arc::new(texts) as ArrayRef, true),
-                    ("d", Arc::new(days) as ArrayRef, true),
-                ])?,
-                false => {
-                    RecordBatch::try_from_iter_with_nullable([("k", Arc::new(numbers) as ArrayRef, true)])?
-                }
-            })
+            let column = |name| match name {
+                't' => ("t", Arc::new(texts.clone()) as ArrayRef, true),
+                'd' => ("d", Arc::new(days.clone()) as ArrayRef, true),
+                _ => ("n", Arc::new(numbers.clone()) as ArrayRef, true),
+            };
+            Ok(RecordBatch::try_from_iter_with_nullable(by.chars().map(column))?)
         };
         let equalities = [NullEquality::NullEqualsNothing, NullEquality::NullEqualsNull];
-        for ((step, by_text), nulls) in [(3, true), (3, false), (1_000_003, false)]
+        for ((step, by), nulls) in [(3, "td"), (3, "t"), (3, "n"), (1_000_003, "n")]
             .into_iter()
             .flat_map(|of| equalities.map(|nulls| (of, nulls)))
         {
             let (build, probe) = (
-                rows((0..2_000).map(|n| n * step).collect(), by_text)?,
-                rows((0..8_000).map(|n| n * step / 3).collect(), by_text)?,
+                rows((0..2_000).map(|n| n * step).collect(), by)?,
+                rows((0..8_000).map(|n| n * step / 3).collect(), by)?,
             );
             let meets = |row: usize| {
                 let n = row as i64 * step / 3;
@@ -6347,7 +6345,7 @@ mod tests {
                     true => {
                         nulls == NullEquality::NullEqualsNull
                             && (0..2_000).any(|b| {
-                                b * step % 100 == 99 && (!by_text || b * step % 7 == n % 7)
+                                b * step % 100 == 99 && (by != "td" || b * step % 7 == n % 7)
                             })
                     }
                     false => n % step == 0 && n / step < 2_000,
@@ -6383,16 +6381,25 @@ mod tests {
             let joined = futures::future::try_join_all(all).await?;
             let met = (0..8_000).filter(|row| meets(*row)).count();
             let given: usize = joined.iter().flatten().map(|b| b.num_rows()).sum();
-            assert_eq!(given, met, "{step} {by_text} {nulls:?}");
+            assert_eq!(given, met, "{step} {by} {nulls:?}");
 
             let filter = filter.current()?;
             let kept = filter.evaluate(&probe)?.into_array(8_000)?;
             let kept = arrow::array::AsArray::as_boolean(&kept);
             assert!((0..8_000).all(|row| kept.value(row) || !meets(row)));
             assert!(kept.true_count() < met + 500, "{} for {met}", kept.true_count());
+            // (a NULL that equals nothing is no key of the join's, whatever its hash meets)
+            let null = |row: usize| row as i64 * step / 3 % 100 == 99;
+            let alone = nulls == NullEquality::NullEqualsNothing;
+            assert!((0..8_000).all(|row| !(alone && null(row) && kept.value(row))));
             let said = filter.to_string();
             assert!(said.contains("hash_lookup") && !said.contains("CASE"), "{said}");
-            assert!(said.contains(if by_text { "d@1 <= 1970-01-07" } else { "k@0 >= 0" }), "{said}");
+            let range = match by {
+                "td" => "d@1 <= 1970-01-07",
+                "t" => "",
+                _ => "n@0 >= 0",
+            };
+            assert!(said.contains(range), "{said}");
         }
         Ok(())
     }

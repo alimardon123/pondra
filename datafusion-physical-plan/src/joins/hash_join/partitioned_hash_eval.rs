@@ -25,11 +25,11 @@ use arrow::{
     datatypes::{DataType, Schema},
     record_batch::RecordBatch,
 };
-use datafusion_common::Result;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::{create_hashes, with_hashes};
 #[cfg(feature = "proto")]
 use datafusion_common::internal_err;
+use datafusion_common::{NullEquality, Result};
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr_common::physical_expr::{
     DynHash, PhysicalExpr, PhysicalExprRef,
@@ -37,6 +37,7 @@ use datafusion_physical_expr_common::physical_expr::{
 
 use super::key_bits::KeyBits;
 use crate::joins::Map;
+use crate::joins::utils::matchable_join_keys;
 
 /// RandomState wrapper that preserves the seed used to create it.
 ///
@@ -298,12 +299,13 @@ impl HashTableLookupExpr {
         on_columns: Vec<PhysicalExprRef>,
         random_state: SeededRandomState,
         bits: Arc<KeyBits>,
+        nulls: NullEquality,
         description: String,
     ) -> Self {
         Self {
             on_columns,
             random_state,
-            keys: Keys::Bits(bits),
+            keys: Keys::Bits(bits, nulls),
             description,
         }
     }
@@ -314,8 +316,9 @@ impl HashTableLookupExpr {
 enum Keys {
     /// One build side's (hash table or array map)
     Map(Arc<Map>),
-    /// Those of all the build sides of a partitioned join
-    Bits(Arc<KeyBits>),
+    /// Those of all the build sides of a partitioned join. A key that is NULL is in where it equals another: the bits, unlike
+    /// the tables, hold what each build side's NULLs hash to
+    Bits(Arc<KeyBits>, NullEquality),
 }
 
 impl Keys {
@@ -323,7 +326,7 @@ impl Keys {
     fn at(&self) -> *const () {
         match self {
             Keys::Map(map) => Arc::as_ptr(map).cast(),
-            Keys::Bits(bits) => Arc::as_ptr(bits).cast(),
+            Keys::Bits(bits, _) => Arc::as_ptr(bits).cast(),
         }
     }
 }
@@ -419,7 +422,13 @@ impl PhysicalExpr for HashTableLookupExpr {
                 Map::HashMap(map) => by_hash(&|hashes| map.contain_hashes(hashes))?,
                 Map::ArrayMap(map) => map.contain_keys(&join_keys)?,
             },
-            Keys::Bits(bits) => by_hash(&|hashes| bits.has(hashes))?,
+            Keys::Bits(bits, nulls) => {
+                let found = by_hash(&|hashes| bits.has(hashes))?;
+                match matchable_join_keys(&join_keys, *nulls) {
+                    Some(keys) => BooleanArray::from(found.values() & keys.inner()),
+                    None => found,
+                }
+            }
         };
         Ok(ColumnarValue::Array(Arc::new(found)))
     }
