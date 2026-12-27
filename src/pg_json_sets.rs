@@ -275,7 +275,7 @@ fn elements(doc: &str) -> Option<Vec<&str>> {
 
 /// The members of the object `doc` with each value as written. JSON keeps every member in its order, duplicates too;
 /// jsonb keeps one per key, the last of a duplicate, in its own order (by length, then bytes).
-fn members(doc: &str, jsonb: bool) -> Option<Vec<(String, &str)>> {
+pub(crate) fn members(doc: &str, jsonb: bool) -> Option<Vec<(String, &str)>> {
     let mut jiter = opened(doc, Peek::Object)?;
     let mut out = vec![];
     let mut next = jiter.known_object().ok()?.map(str::to_string);

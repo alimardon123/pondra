@@ -474,6 +474,17 @@ fn length(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
 /// reaches nothing.
 pub(crate) fn keys(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
     let of = |v: &Value| v.as_object().map_or_else(Vec::new, |m| m.keys().cloned().map(Some).collect());
+    if let [docs] = a {
+        // (from its text: a key that is there twice is told twice, as both databases do)
+        let docs = text_arg(docs)?;
+        let told = |doc: &str| -> Result<Vec<Option<String>>> {
+            match crate::pg_json_sets::members(doc, false).filter(|_| is_json(doc)) {
+                Some(members) => Ok(members.into_iter().map(|(key, _)| Some(key)).collect()),
+                None => read(doc).map(|v| of(&v)), // (no object, or no JSON: refused)
+            }
+        };
+        return texts_array(&docs.iter().map(|doc| doc.as_deref().map(told).transpose()).collect::<Result<Vec<_>>>()?).map_err(fail);
+    }
     over_paths(a, n, |a, n| texts_array(&reached(a, n, |v| v.map(of))?).map_err(fail))
 }
 

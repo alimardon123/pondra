@@ -684,6 +684,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("duplicate key") => "23505",                                                   // unique_violation
         _ if has("permission denied") || has("may not ") && (has("this user") || has("this token")) => "42501", // insufficient_privilege
         _ if has("wrong token") || has("password authentication failed") => "28P01",            // invalid_password
+        _ if has("column \"") && has("\" specified more than once") => "42701",                 // duplicate_column (a parser's hook: `CREATE TABLE t (a, a) AS …`)
         _ if has("sql error: parsererror") || has("syntax error") || has("expected: ") && has("found: ") => "42601", // syntax_error
         _ if has("inconsistent data length across values list") => "42601", // (a VALUES whose rows differ in width: Postgres says syntax_error too)
         _ if has("must appear in the group by clause") => "42803", // grouping_error (a column beside a GROUP BY: `dialect_fns::hinted`)
@@ -1118,6 +1119,7 @@ mod tests {
         assert_eq!(of("column \"d2\" of relation \"at2\" does not exist"), "42703");
         assert_eq!(of("constraint \"c\" of relation \"t\" does not exist"), "42704");
         assert_eq!(of("t already has a column w"), "42701");
+        assert_eq!(of("syntax error: column \"a\" specified more than once at Line: 1, Column: 22"), "42701");
         assert_eq!(of("key is t's key column: it stays"), "0A000");
         assert_eq!(of("CREATE TABLE … USING lance: tables kept in another format come with extensions (1.2); Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)"), "0A000");
         assert_eq!(of("CREATE TABLE … USING iceberg: tables kept as Iceberg come in 1.0; Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)"), "0A000");

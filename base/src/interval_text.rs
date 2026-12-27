@@ -430,6 +430,7 @@ fn generic(s: &str, acc: &mut Acc, bare: Unit, clock: bool) -> Result<(), Fail> 
         match tok {
             Tok::Word(w) if w == "ago" && i + 1 == toks.len() && values > 0 => acc.negate()?,
             Tok::Word(_) => return Err(Fail::Syntax),
+            Tok::Time { nanos, short: true, .. } if clock && *nanos >= 60 * HOUR => return Err(Fail::Range), // (`'100:20' MINUTE TO SECOND`)
             Tok::Time { neg, nanos, short } => add(&mut acc.nanos, if clock && *short { *nanos / 60 } else { *nanos }, *neg)?,
             Tok::YearMonth { neg, months } => add(&mut acc.months, *months, *neg)?,
             Tok::Num { neg, int, frac } => {
@@ -491,7 +492,7 @@ fn classify(chunk: &str) -> Result<Tok, Fail> {
     }
     let (neg, rest) = strip_sign(chunk);
     if rest.contains(':') {
-        Ok(Tok::Time { neg, nanos: clock_nanos(rest)?, short: rest.matches(':').count() == 1 })
+        Ok(Tok::Time { neg, nanos: clock_nanos(rest)?, short: rest.matches(':').count() == 1 && !rest.contains('.') })
     } else if rest.contains('-') {
         year_month(neg, rest)
     } else {
@@ -526,9 +527,12 @@ fn number(neg: bool, rest: &str) -> Result<Tok, Fail> {
     Ok(Tok::Num { neg, int: digits_value(int)?, frac: frac.to_string() })
 }
 
-/// Reads `H:MM` or `H:MM:SS[.frac]`, without its sign. Minutes must be below 60 and seconds at most 60.
+/// Reads `H:MM`, `H:MM:SS[.frac]` or `MM:SS.frac`, without its sign. Minutes must be below 60 and seconds at most 60.
 fn clock_nanos(text: &str) -> Result<u128, Fail> {
-    let parts: Vec<&str> = text.split(':').collect();
+    let mut parts: Vec<&str> = text.split(':').collect();
+    if parts.len() == 2 && parts[1].contains('.') {
+        parts.insert(0, "0"); // (a fraction is a second's: `04:05.5`)
+    }
     if parts.len() < 2 || parts.len() > 3 || !digits_only(parts[0]) || parts[1].len() > 2 || !digits_only(parts[1]) {
         return Err(Fail::Syntax);
     }
@@ -695,6 +699,9 @@ mod tests {
             ("3 04:05", "minute", false, None, "3 days 04:05:00"),
             ("04:05", "second", true, None, "00:04:05"),
             ("04:05", "second", false, None, "04:05:00"),
+            ("4:05.5", "second", true, None, "00:04:05.5"),
+            ("1 day 4:05.25", "second", false, None, "1 day 00:04:05.25"),
+            ("59:20", "second", true, None, "00:59:20"),
             ("3 4", "hour", false, None, "3 days 04:00:00"),
             ("1.23456", "second", false, Some(2), "00:00:01.23"),
             ("-1.235", "second", false, Some(2), "-00:00:01.24"),
@@ -709,6 +716,7 @@ mod tests {
         assert_eq!(counted("3 4", "day", false, None).unwrap_err(), "invalid input syntax for type interval: \"3 4\"");
         assert_eq!(code(&counted("99999999999", "year", false, None).unwrap_err()), "22015");
         assert!(counted("1 day", "week", false, None).is_err());
+        assert_eq!(code(&counted("60:20", "second", true, None).unwrap_err()), "22015"); // (a MINUTE TO SECOND's minutes)
     }
 
     /// Postgres 16's text of each (checked 12-06), and nanoseconds past its microseconds.

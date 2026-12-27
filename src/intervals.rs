@@ -54,8 +54,8 @@ fn null_interval(mut e: RawBinaryExpr, schema: &DFSchema) -> RawBinaryExpr {
     e
 }
 
-/// A TIME added to a TIMESTAMP or a DATE, or taken from one, is the time since midnight, as Postgres reads it. DataFusion refused
-/// one beside a TIMESTAMP, and worked in nanoseconds beside a DATE, which end in 2262.
+/// A TIME added to a TIMESTAMP or a DATE, or taken from one or from another TIME, is the time since midnight, as Postgres reads it.
+/// DataFusion refused one beside a TIMESTAMP, and worked in nanoseconds beside a DATE, which end in 2262.
 fn time_of_day(mut e: RawBinaryExpr, schema: &DFSchema) -> RawBinaryExpr {
     let is = |x: &Expr, of: fn(&DataType) -> bool| x.get_type(schema).is_ok_and(|t| of(&t));
     let day = |x: &Expr| is(x, |t| matches!(t, DataType::Date32 | DataType::Date64));
@@ -66,6 +66,8 @@ fn time_of_day(mut e: RawBinaryExpr, schema: &DFSchema) -> RawBinaryExpr {
     match e.op {
         BinaryOperator::Plus | BinaryOperator::Minus if moment(&e.left) && time(&e.right) => (e.left, e.right) = (midnight(e.left), since(e.right)),
         BinaryOperator::Plus if time(&e.left) && moment(&e.right) => (e.left, e.right) = (since(e.left), midnight(e.right)),
+        // (the time between two: DataFusion's own way there casts a TIME to a number, which a query may not, `casts::taken`)
+        BinaryOperator::Minus if time(&e.left) && time(&e.right) => (e.left, e.right) = (since(e.left), since(e.right)),
         _ => {}
     }
     e

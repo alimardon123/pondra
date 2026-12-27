@@ -107,8 +107,8 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass {
             name: "friendly.text",
             order: 40,
-            words: vec![],
-            marks: vec![&["^"], &[":"], &["#"], &["@>"], &["@("], &["u&'"], &["'\n"], &["'\r"], &["'\t"], &["' "], &["'--"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
+            words: vec!["quarters", "decades", "centuries", "millennia"],
+            marks: vec![&["interval", "("], &["^"], &[":"], &["#"], &["@>"], &["@("], &["u&'"], &["'\n"], &["'\r"], &["'\t"], &["' "], &["'--"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
             literals: false,
             run: Run::Text(text),
         },
@@ -558,7 +558,7 @@ const ALIASED: &str = r#"(?:delete\s+from|update)\s+(?:"[^"]*"|[\w.])+\s+(as\s+)
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\^|\d_\d|[\w)\]"'$]\s*#[^>\-]|\w@>|\w#[>\-]|@\(|\bu&'|'[ \t\r]*(?:--[^\n]*)?\n(?:\s|--[^\n]*\n)*'|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\binterval\s*\(|\b(?:quarters|decades|centuries|millennia)\b|\^|\d_\d|[\w)\]"'$]\s*#[^>\-]|\w@>|\w#[>\-]|@\(|\bu&'|'[ \t\r]*(?:--[^\n]*)?\n(?:\s|--[^\n]*\n)*'|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
     // (a radix number whole, its digits to a word's end: a uuid's `'0b4e…'` is none, and was tokenized for it, 12-15)
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
@@ -566,7 +566,7 @@ pub fn text(sql: &str) -> Result<Cow<'_, str>> {
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [prefix_aliases, carets, digit_groups, radix_numbers, strings, glued];
+    let passes = [prefix_aliases, carets, digit_groups, radix_numbers, units, strings, glued];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -1310,6 +1310,78 @@ fn glued(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
             _ => {}
         }
         value = w.quote_style.is_some() || w.keyword == Keyword::NoKeyword;
+    }
+    Ok(edits)
+}
+
+/// What the parser misreads of an INTERVAL: DuckDB's plurals (`INTERVAL 2 QUARTERS` was 2 seconds named "quarters"), its number in
+/// brackets (`INTERVAL (3) DAY` lost the 3), and Postgres's digits of a second before the text, `INTERVAL (2) '1.234'` (dropped).
+fn units(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    const UNITS: [&str; 20] = [
+        "year", "years", "quarter", "month", "months", "week", "weeks", "day", "days", "hour", "hours", "minute", "minutes", "second", "seconds", "millisecond", "milliseconds",
+        "microsecond", "microseconds", "decade",
+    ];
+    let word = |i: usize| match t.toks.get(i) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_lowercase()),
+        _ => None,
+    };
+    let one = |unit: &str| match unit {
+        "quarters" => Some("QUARTER"),
+        "decades" => Some("DECADE"),
+        "centuries" => Some("CENTURY"),
+        "millennia" => Some("MILLENNIUM"),
+        _ => None,
+    };
+    let is_unit = |i: usize| word(i).is_some_and(|w| UNITS.contains(&w.as_str()) || matches!(w.as_str(), "century" | "millennium") || one(&w).is_some());
+    let closed = |open: usize| {
+        let mut depth = 0;
+        (open..t.toks.len()).find(|&k| {
+            depth += i32::from(t.toks[k] == Token::LParen) - i32::from(t.toks[k] == Token::RParen);
+            depth == 0
+        })
+    };
+    let (mut edits, mut before) = (vec![], None);
+    for i in 0..t.toks.len() {
+        if matches!(t.toks[i], Token::Whitespace(_)) {
+            continue;
+        }
+        let named = before.replace(i).is_some_and(|b: usize| t.toks[b] == Token::DoubleColon || word(b).as_deref() == Some("as")); // (a type)
+        if named || word(i).as_deref() != Some("interval") {
+            continue;
+        }
+        let mut first = t.next(i);
+        if matches!(t.toks.get(first), Some(Token::Minus | Token::Plus)) {
+            first = t.next(first);
+        }
+        let mut last = match t.toks.get(first) {
+            Some(Token::LParen) => closed(first),
+            Some(Token::Word(w)) if w.keyword == Keyword::NoKeyword => Some(first),
+            Some(Token::Number(..) | Token::SingleQuotedString(_)) => Some(first),
+            _ => None,
+        };
+        // (a column with its table's name, or a call)
+        while let Some(l) = last {
+            let next = t.next(l);
+            last = match t.toks.get(next) {
+                Some(Token::Period) => Some(t.next(next)),
+                Some(Token::LParen) if matches!(t.toks[l], Token::Word(_)) => closed(next),
+                _ => break,
+            };
+        }
+        let Some(last) = last else { continue };
+        let (unit, inner) = (t.next(last), t.next(first));
+        if t.toks[first] == Token::LParen && matches!(t.toks.get(inner), Some(Token::Number(..))) && t.next(inner) == last {
+            let n = &t.sql[t.start[inner]..t.end(inner)];
+            if is_unit(unit) {
+                edits.push((t.start[first], t.end(last), format!(" {n} ")));
+            } else if matches!(t.toks.get(unit), Some(Token::SingleQuotedString(_))) && !is_unit(t.next(unit)) {
+                edits.push((t.start[first], t.end(last), " ".into()));
+                edits.push((t.end(unit), t.end(unit), format!(" SECOND({n})")));
+            }
+        }
+        if let Some(one) = word(unit).as_deref().and_then(one) {
+            edits.push((t.start[unit], t.end(unit), one.into()));
+        }
     }
     Ok(edits)
 }
@@ -2293,7 +2365,7 @@ pub(crate) fn names_twice(stmt: &Statement) -> Result<()> {
 /// Refused (42701) where `q`, which a table's or a view's columns are made of, gives a name twice.
 pub(crate) fn made_twice(q: &Query) -> Result<()> { twice_seen(q, &[]).first().map_or(Ok(()), |name| Err(given_twice(name))) }
 
-fn given_twice(name: &str) -> anyhow::Error { crate::codes::coded("42701", format!("column \"{name}\" specified more than once")).into() }
+pub(crate) fn given_twice(name: &str) -> anyhow::Error { crate::codes::coded("42701", format!("column \"{name}\" specified more than once")).into() }
 
 /// The name a SELECT's item is written with: its AS, or a bare column's name (the last part); a quoted name as written, any
 /// other in lower case.
@@ -6442,6 +6514,23 @@ mod tests {
         assert_eq!(text("SELECT list_transform(l, LAMBDA x: x + 1) FROM t").unwrap(), "SELECT list_transform(l, LAMBDA x: x + 1) FROM t");
         assert_eq!(text("SELECT 'a: b' AS s").unwrap(), "SELECT 'a: b' AS s");
         assert_eq!(text("SELECT a, :p FROM t").unwrap(), "SELECT a, :p FROM t");
+    }
+
+    /// DuckDB's units in the plural and a number in brackets; Postgres's digits of a second before the text.
+    #[test]
+    fn an_intervals_unit_brackets_and_digits() {
+        for (sql, read) in [
+            ("SELECT d + INTERVAL 2 QUARTERS FROM t", "SELECT d + INTERVAL 2 QUARTER FROM t"),
+            ("SELECT INTERVAL '2' DECADES AS d", "SELECT INTERVAL '2' DECADE AS d"),
+            ("SELECT INTERVAL (t.n + 1) centuries, INTERVAL -f(n) MILLENNIA", "SELECT INTERVAL (t.n + 1) CENTURY, INTERVAL -f(n) MILLENNIUM"),
+            ("SELECT INTERVAL (3) DAY", "SELECT INTERVAL  3  DAY"),
+            ("SELECT INTERVAL (2) '1.234'", "SELECT INTERVAL   '1.234' SECOND(2)"),
+            ("SELECT x::interval AS quarters", "SELECT x::interval AS quarters"),
+            ("SELECT CAST(x AS interval(3)) FROM t", "SELECT CAST(x AS interval(3)) FROM t"),
+            ("SELECT interval, quarters FROM t", "SELECT interval, quarters FROM t"),
+        ] {
+            assert_eq!(text(sql).unwrap(), read);
+        }
     }
 
     /// DuckDB's digit groups and GLOB's pattern as a regex (TABLESAMPLE n% is the hook `friendly.spelled`'s: `built_tests::dialect`).

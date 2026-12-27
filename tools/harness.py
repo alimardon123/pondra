@@ -10346,6 +10346,7 @@ def followers():
     until(lambda: _try(lambda: cat.load_table("default.src")) is not None, True, 30)
     cat.load_table("default.src").append(pa.table({"id": pa.array([11, 12], pa.int64()), "v": ["iceberg", "iceberg"]}))
     task = until(lambda: q("SELECT count(*) AS n, sum(id) AS s FROM dst"), [{"n": 12, "s": 78}], 20)
+    q("CHECKPOINT")  # (as above: the bulk rows still in the log are in no file, so a DELETE of one of them changes nothing and is refused nothing)
     refused = _raises_text(lambda: cat.load_table("default.src").delete("id = 1"))
     checks["a streaming task takes a bulk INSERT's rows and PyIceberg's; a change it can't follow is refused by name"] = task == [{"n": 12, "s": 78}] \
         and "task copy_src" in refused and q("SELECT count(*) AS n FROM src") == [{"n": 12}]
@@ -22208,9 +22209,9 @@ def begin():
     want_idx = lambda n: sorted([f"{n['m']}_email_idx", f"{n['m']}_named", f"{n['m']}_pkey", f"{n['p']}_a_idx"])
     def t11_ok(d):
         r, n = t11[d]["r"], t11[d]["n"]
-        return r["own_inside"] == [f"{n['m']}_pkey"] and r["other_before"] == ([], []) and r["other_after"] == (want_idx(n), sorted([n["m"], n["p"]])) \
+        return r["own_inside"] == want_idx(n) and r["other_before"] == ([], []) and r["other_after"] == (want_idx(n), sorted([n["m"], n["p"]])) \
             and r["rows"] == (["x"], [1])
-    checks["CREATE INDEX in a transaction takes effect at COMMIT (T11, leader and follower): a migration's tables and indexes (SERIAL, an unnamed and a named index, rows) are one commit: another session sees neither until COMMIT, and after it both are there, with their rows; the transaction's own catalog listing shows its index from COMMIT, as the docs say"] = \
+    checks["CREATE INDEX in a transaction takes effect at COMMIT (T11, leader and follower): a migration's tables and indexes (SERIAL, an unnamed and a named index, rows) are one commit: another session sees neither until COMMIT, and after it both are there, with their rows; the transaction's own catalog listing shows them meanwhile"] = \
         all(t11_ok(d) for d in ("leader", "follower"))
     checks["… ROLLBACK leaves no table and no index, and the lake's table count goes back"] = \
         all(t11[d]["r"]["rolled"] == ([], []) and t11[d]["r"]["rolled_count"] for d in ("leader", "follower"))
@@ -23247,6 +23248,28 @@ def waits():
     info["given"] = {" / ".join(map(str, k)): str(v) for k, v in given.items()}
     checks["a new value of a UNIQUE is waited for, on the leader and a follower, in a transaction and outside one: refused at its statement once the other commits (a savepoint takes it back and reads the row), in where that rolls back; a value that is there is refused at once"] = \
         len(given) == 16 and all(v == ("23505", True, *(("23505", [2]) if k[3] == "COMMIT" else ("ok", [4])), "ok") for k, v in given.items())
+
+    # A lock no kept row was changed under is let go of before its transaction ends, on the leader and through a follower (ADR-184): of
+    # a row that a DO NOTHING finds there, and of what was locked since a savepoint that ROLLBACK TO goes back to.
+    c1.execute("CREATE TABLE kept (id BIGINT PRIMARY KEY, v BIGINT)")
+    c1.execute("INSERT INTO kept VALUES (1, 0), (2, 0), (3, 0)")
+    locked = lambda c: [code(c, f"SELECT v FROM kept WHERE id = {i} FOR UPDATE NOWAIT") for i in (1, 2, 3)]
+    went = {}
+    for door, port, other in (("leader", pga, pgb), ("follower", pgb, pga)):
+        with pg(port) as h, pg(other) as o:
+            h.execute("BEGIN")
+            h.execute("INSERT INTO kept VALUES (1, 9) ON CONFLICT DO NOTHING")
+            h.execute("UPDATE kept SET v = v + 1 WHERE id = 2")
+            h.execute("SAVEPOINT p")
+            h.execute("UPDATE kept SET v = v + 1 WHERE id IN (2, 3)")
+            before = locked(o)
+            refused = code(h, "INSERT INTO kept VALUES (1, 9)")
+            h.execute("ROLLBACK TO p")
+            went[door] = (before, refused, locked(o))
+            h.execute("COMMIT")
+    checks["ROLLBACK TO a savepoint lets go of the rows locked since, a refused INSERT's too, and a DO NOTHING keeps no lock on a row that is there, on the leader and a follower"] = \
+        set(map(str, went.values())) == {str((["ok", "55P03", "55P03"], "23505", ["ok", "55P03", "ok"]))} and q("SELECT sum(v) AS n FROM kept")[0]["n"] == 2
+    info["let go"] = went
 
     # What a statement reads: READ COMMITTED reads what committed after BEGIN; REPEATABLE READ doesn't.
     c1.execute("BEGIN")
@@ -27775,8 +27798,8 @@ def uuids():
     INSERT … SELECT, UPDATE, POST /append, the Postgres port, `pondra sql`) refuses what isn't a uuid ('nope', a
     digit short) with 22P02, writing nothing, and takes a canonical value and reads it back. SQL reads the other
     spellings Postgres takes (upper case, braces, no hyphens) as it does: written into a uuid column, the canonical
-    form is kept, and compared with one, `id = 'A0EE…'` finds the row (a key lookup too); so does the Postgres port's
-    COPY, while POST /append, a loading door of Pondra's own, refuses them. CREATE TABLE … AS keeps a uuid column one. Casts normalize upper case and refuse 'nope' (CAST is 22P02, TRY_CAST NULL); uuidv7() is version
+    form is kept, and compared with one, `id = 'A0EE…'` finds the row (a key lookup too); so do the Postgres port's
+    COPY and POST /append. CREATE TABLE … AS keeps a uuid column one. Casts normalize upper case and refuse 'nope' (CAST is 22P02, TRY_CAST NULL); uuidv7() is version
     7, distinct and time-ordered (its first 48 bits are the Unix milliseconds); pg_typeof says 'uuid' over HTTP and
     the Postgres port. The Postgres port sends uuid columns as Postgres's uuid (oid 2950), so psycopg returns
     uuid.UUID (text, binary, RETURNING, DECLARE and named cursors) and takes them as parameters; asyncpg and
@@ -27899,17 +27922,12 @@ def uuids():
                 refused = attempt(b)
                 if not refused or snap() != before:
                     failed[f"{door} {b}"] = refused
-        for spell in SPELLED:  # (a loading door takes the column's own form only)
-            before = snap()
-            b = spell(fresh())
-            if not attempts["POST /append"](b) or snap() != before:
-                failed[f"POST /append {b}"] = False
         info["refusals that failed (door and value: refused)"] = failed
         return not failed
 
     def spelled_as_postgres():
         """Each SQL door writes another spelling as the canonical form, compares it as one, and leaves text alone."""
-        ids = {door: fresh() for door in ("INSERT", "INSERT … SELECT", "Postgres INSERT", "pondra sql INSERT", "UPDATE", "Postgres UPDATE", "pondra sql UPDATE")}
+        ids = {door: fresh() for door in ("INSERT", "INSERT … SELECT", "Postgres INSERT", "pondra sql INSERT", "UPDATE", "Postgres UPDATE", "pondra sql UPDATE", "POST /append")}
         sent = {}
         for i, (door, u) in enumerate(ids.items()):
             s = SPELLED[i % len(SPELLED)](u)
@@ -27922,6 +27940,8 @@ def uuids():
                 sent[door] = pg_write(f"INSERT INTO u (id, name) VALUES ('{s}', '{name}')") is None
             elif door == "pondra sql INSERT":
                 sent[door] = cli_ok(f"INSERT INTO u (id, name) VALUES ('{s}', '{name}')")
+            elif door == "POST /append":
+                sent[door] = err(f'{{"id": "{s}", "name": "{name}"}}\n', "/append/u")[0] == 200
             else:  # an UPDATE: a row of its own first, then its ref set the other way
                 q(f"INSERT INTO u (id, name) VALUES ('{fresh()}', '{name}')")
                 stmt = f"UPDATE u SET ref = '{s}' WHERE name = '{name}'"
@@ -28199,10 +28219,10 @@ def uuids():
         q("CREATE TABLE u (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), name VARCHAR, ref UUID)")
         check("DEFAULT gen_random_uuid() as PRIMARY KEY: two INSERTed rows get two distinct version-4 ids", default_ids)
         check("what isn't a uuid ('nope', a digit short) is refused 22P02 by every write door, and nothing is written: "
-              "INSERT, INSERT … SELECT, UPDATE, POST /append, Postgres, pondra sql; POST /append refuses the other spellings too", refused_everywhere)
+              "INSERT, INSERT … SELECT, UPDATE, POST /append, Postgres, pondra sql", refused_everywhere)
         check("every write door takes a canonical uuid and the rows read back with their ids and refs", accepted_everywhere)
-        check("SQL reads upper case, braces and no hyphens as Postgres does: written canonical by every SQL door (INSERT, "
-              "INSERT … SELECT, UPDATE, Postgres, pondra sql), found by id = 'A0EE…' (HTTP, Postgres) and by id = $1 sent so (HTTP's params; "
+        check("SQL reads upper case, braces and no hyphens as Postgres does: written canonical by every door (INSERT, "
+              "INSERT … SELECT, UPDATE, Postgres, pondra sql, POST /append), found by id = 'A0EE…' (HTTP, Postgres) and by id = $1 sent so (HTTP's params; "
               "'nope' finds no row, as written in), text left alone", spelled_as_postgres)
         check("COPY FROM STDIN reads them as Postgres's does ('nope' refused 22P02); CREATE TABLE … AS SELECT keeps its uuid columns "
               "(psycopg gets uuid.UUID, 'nope' refused, SHOW CREATE says UUID)", copy_and_ctas)

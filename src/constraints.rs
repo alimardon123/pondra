@@ -77,11 +77,47 @@ pub async fn check(lake: &Lake, table: &str, meta: &TableMeta, old: Option<&Reco
         if let Some(key) = twice(new, &c.columns, &named.key)? {
             return Err(violated(table, &c.name, &c.columns, key));
         }
+        if keeps(old, new, &c.columns)? {
+            continue;
+        }
         if let Some(key) = kept(lake, table, meta, &c.columns, old, new, plain).await? {
             return Err(violated(table, &c.name, &c.columns, key));
         }
     }
     Ok(())
+}
+
+/// May the `new` rows, in the place of the `old`, give a UNIQUE of their table (`named`: by SQL's names) a value it hadn't? `check` reads
+/// the table for a row that has it, so a COMMIT of such rows waits for those on their way to it.
+pub(crate) fn gives(named: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Result<bool> {
+    let one = |of: &[RecordBatch]| of.first().map(|b| datafusion::arrow::compute::concat_batches(&b.schema(), of)).transpose();
+    let (old, new) = (one(old)?, one(new)?);
+    let Some(new) = new.filter(|n| n.num_rows() > 0) else { return Ok(false) };
+    for c in named.constraints.iter().filter(|c| c.is_checked_unique()) {
+        if !keeps(old.as_ref(), &new, &c.columns)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Does each of the `new` rows have the value of `columns` that its own `old` version (by `_row_id`) has? It was that row's alone, so
+/// the table has no other to look for: most UPDATEs leave a UNIQUE as it is, or set it to what it was, as an ORM that writes every
+/// column does. A query a change costs more than all the rest of it.
+fn keeps(old: Option<&RecordBatch>, new: &RecordBatch, columns: &[String]) -> Result<bool> {
+    use datafusion::arrow::{array::ArrayRef, compute::cast, datatypes::DataType, row::{RowConverter, SortField}};
+    let Some(old) = old.filter(|o| o.num_rows() > 0) else { return Ok(false) };
+    // (a scan's texts may be views where a statement's are not: read as one type)
+    let one = |c: &ArrayRef| if c.data_type().is_string() { cast(c, &DataType::Utf8View).ok() } else { Some(c.clone()) };
+    let of = |b: &RecordBatch| [crate::text::ROW_ID].into_iter().chain(columns.iter().map(String::as_str)).map(|c| b.column_by_name(c).and_then(one)).collect::<Option<Vec<_>>>();
+    let (Some(had), Some(have)) = (of(old), of(new)) else { return Ok(false) };
+    if had.iter().zip(&have).any(|(a, b)| a.data_type() != b.data_type()) {
+        return Ok(false);
+    }
+    let rows = RowConverter::new(have.iter().map(|c| SortField::new(c.data_type().clone())).collect())?;
+    let (had, have) = (rows.convert_columns(&had)?, rows.convert_columns(&have)?);
+    let had: std::collections::HashSet<_> = had.iter().collect();
+    Ok(have.iter().all(|row| had.contains(&row)))
 }
 
 /// The primary key's columns in SQL's names, as `logical` gives them.
@@ -336,6 +372,9 @@ async fn kept(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], 
     let Some(now) = read_as(lake, table, stored).await? else { return Ok(None) };
     let Some(lake_cols) = lake_names(&now, stored, columns)? else { return Ok(None) };
     let meta = stored.logical_ref();
+    if let Some(found) = kept_at_hand(lake, table, &now, stored, columns, old, new, plain).await? {
+        return Ok(found);
+    }
     let on = lake_cols.iter().zip(columns).map(|(l, c)| format!("t.{} = n.{}", quoted(l), quoted(c))).collect::<Vec<_>>().join(" AND ");
     let given = columns.iter().map(|c| format!("n.{} IS NOT NULL", quoted(c))).collect::<Vec<_>>().join(" AND ");
     // (a key's new version replaces its row. A join, never a subquery's WHERE: there `t.id` would be read in the new rows alone first,
@@ -358,6 +397,48 @@ async fn kept(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], 
     }
     let found = crate::engine::sql(&ctx, &sql).await?.collect().await?;
     Ok(found.iter().find(|b| b.num_rows() > 0).map(|b| shown(b.columns(), 0)))
+}
+
+/// `kept`'s answer for the few rows most statements give, looked for in the columns this node holds in memory (`by_column::holding`): a
+/// query planned for each took longer than all else of an INSERT. `now`: the table as the lake has it. None: a query answers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn kept_at_hand(lake: &Lake, table: &str, now: &TableMeta, stored: &TableMeta, columns: &[String], old: Option<&RecordBatch>, new: &RecordBatch, plain: bool) -> Result<Option<Option<String>>> {
+    use datafusion::arrow::{array::{Array, BooleanArray}, compute::filter_record_batch};
+    // (a table whose columns were renamed, or whose rows run out or are merged, is a query's to read)
+    if !crate::serve::pointable(now) || lake_names(now, stored, columns)?.as_deref() != Some(columns) {
+        return Ok(None);
+    }
+    let (now, meta) = (now.logical_ref(), stored.logical_ref());
+    if now.key.is_empty() || now.key != meta.key {
+        return Ok(None);
+    }
+    let named = |b: &RecordBatch| RecordBatch::try_from_iter(columns.iter().map(|c| Ok((c.as_str(), b.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))?))).collect::<Result<Vec<_>>>()?).map_err(anyhow::Error::from);
+    let values = named(new)?;
+    let given: BooleanArray = (0..values.num_rows()).map(|i| Some(values.columns().iter().all(|c| c.is_valid(i)))).collect();
+    let values = filter_record_batch(&values, &given)?; // (NULLs are distinct)
+    if values.num_rows() == 0 {
+        return Ok(Some(None));
+    }
+    let stored = crate::txn::stored_as(lake, table);
+    let Some(found) = crate::serve::by_column::holding(lake, stored.as_deref().unwrap_or(table), &now, &values).await? else { return Ok(None) };
+    let texts = |b: &RecordBatch, of: &[String]| crate::txn::key_texts(b, of);
+    // (the rows the change replaces: its old ones, and those of the keys it writes, but for a plain INSERT)
+    let mut replaced = std::collections::HashSet::new();
+    for b in old.into_iter().chain((!plain).then_some(new)) {
+        replaced.extend(texts(b, &meta.key)?);
+    }
+    let held: std::collections::HashSet<String> = texts(&found, columns)?.into_iter().zip(texts(&found, &meta.key)?).filter(|(_, key)| !replaced.contains(key)).map(|(value, _)| value).collect();
+    let first = texts(&values, columns)?.iter().position(|value| held.contains(value)); // (the statement's first, as Postgres names it)
+    Ok(Some(first.map(|i| shown(values.columns(), i))))
+}
+
+/// The first value `rows` give `columns` that a row of `table` holds, looked for as `kept_at_hand` does: a transaction asks it at the
+/// statement (`txn::unique_values`). None: a query answers, as of a table that the transaction made or altered.
+pub(crate) async fn held_at_hand(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], rows: &RecordBatch) -> Result<Option<Option<String>>> {
+    match read_as(lake, table, stored).await? {
+        Some(now) if crate::txn::own_in(lake, table).is_none() => kept_at_hand(lake, table, &now, stored, columns, None, rows, true).await,
+        _ => Ok(None),
+    }
 }
 
 // ---------------------------------------------------------------- ALTER TABLE … ADD / DROP CONSTRAINT
@@ -1583,7 +1664,7 @@ async fn land_once(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: R
         batch: rows.clone(),
         ack: tokio::sync::oneshot::channel().0,
         placed: by.placed,
-        rules: by.rules.clone().map(|ids| crate::log::Against { ids, held: meta.held_to(), parents: by.parents.clone() }),
+        rules: by.rules.clone().map(|ids| crate::log::Against { ids, held: meta.held_to(), parents: by.parents.clone(), locked: None }),
         also,
         followed: None,
     };
@@ -1658,6 +1739,12 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
             return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {table}'s rows: send them again once it is (in a moment)")));
         }
     }
+    // (the changes in flight of rows whose UNIQUEs they leave as they are land before this looks: one that lands after it would bring
+    // back a value this takes away, ADR-187)
+    let _gate = match meta.enforced() && !meta.key.is_empty() {
+        true => Some(crate::locks::close(lake, &[table.to_string()]).await?),
+        false => None,
+    };
     // (a keyed table views kept from each change follow: the rows of its batch's keys, which its rows replace and the views take
     // back, `change::appends`: keyed views B3. Looked up before the lock, brought up to it from the log since: `txn::replaced_since`)
     // (and one whose enforced UNIQUE a FOREIGN KEY names: the values its rows take away are looked for below)
@@ -1846,6 +1933,34 @@ mod tests {
         assert!(crate::codes::words(&err).contains(r#""t_pkey""#), "{}", crate::codes::words(&err));
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_unique_value_that_each_row_keeps_is_looked_for_in_no_other() -> Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray, StringViewArray};
+        let rows = |of: &[(Option<i64>, Option<&str>)]| {
+            let ids = Arc::new(Int64Array::from_iter(of.iter().map(|(id, _)| *id))) as ArrayRef;
+            RecordBatch::try_from_iter_with_nullable([(crate::text::ROW_ID, ids, true), ("u", Arc::new(StringArray::from_iter(of.iter().map(|(_, u)| *u))) as ArrayRef, true)]).unwrap()
+        };
+        let old = rows(&[(Some(1), Some("a")), (Some(2), Some("b")), (Some(3), None)]);
+        let u = ["u".to_string()];
+        for (new, kept) in [
+            (vec![(Some(1), Some("a"))], true),
+            (vec![(Some(3), None), (Some(2), Some("b"))], true),
+            (vec![(Some(1), Some("b")), (Some(2), Some("a"))], false), // (they swap them)
+            (vec![(Some(1), Some("a")), (Some(2), Some("c"))], false),
+            (vec![(Some(1), Some("a")), (None, Some("a"))], false), // (a new row)
+            (vec![(Some(4), Some("a"))], false),
+        ] {
+            assert_eq!(keeps(Some(&old), &rows(&new), &u)?, kept, "{new:?}");
+        }
+        assert!(!keeps(None, &old, &u)?, "a plain INSERT's or a loader's: nothing they replace");
+        let read = RecordBatch::try_from_iter_with_nullable([
+            (crate::text::ROW_ID, old.column(0).clone(), true),
+            ("u", Arc::new(StringViewArray::from(vec![Some("a"), Some("b"), None])) as ArrayRef, true),
+        ])?;
+        assert!(keeps(Some(&read), &old, &u)?, "a scan's texts are the same texts");
         Ok(())
     }
 
