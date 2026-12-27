@@ -749,7 +749,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("queries have different number of columns") || has("requires a table name") => "42601", // syntax_error (a UNION's sides, `SHOW COLUMNS` of nothing)
         _ if has("cannot find column with position") => "42P10",                                // invalid_column_reference (`GROUP BY 9`)
         _ if has("was not provided a value") || has("no value found for placeholder") => "42P02", // undefined_parameter (`$1` sent with no value)
-        _ if has("non-boolean predicate") || (has("argument #") && has("must be a")) => "42804", // datatype_mismatch (`WHERE 1`, `generate_series('a', 'b')`)
+        _ if has("non-boolean predicate") || (has("argument #") && has("must be a")) || has("incompatible inputs for union") => "42804", // datatype_mismatch (`WHERE 1`, `generate_series('a', 'b')`, a UNION of a boolean and a text)
         _ if has("the subquery should only return one column") => "42601", // syntax_error (`(SELECT 1, 2)` as a value: Postgres's code)
         _ if has("aggregate function calls cannot be nested") => "42803",                       // grouping_error (`sum(sum(x))`)
         _ if has("unary operator 'not' requires a boolean") => "42804",                         // datatype_mismatch (`NOT id`)
