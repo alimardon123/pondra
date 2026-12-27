@@ -314,6 +314,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod time_steps;
 #[cfg(feature = "lake")] mod top;
 #[cfg(feature = "lake")] mod rules_of_change; // (how each kind of plan node takes a change, and a view's way from its plan: step 11, G1)
+#[cfg(feature = "lake")] mod by_difference; // (a GROUP BY view takes an UPDATE or a DELETE by its difference: ADR-208)
 #[cfg(feature = "lake")] mod by_key; // (a keyed table's rows parted in one pass, in key order: `tier::keyed_files`)
 #[cfg(feature = "lake")] mod versions; // (each key's versions from commits, or its first row: SCD types 2 and 0, M10b)
 #[cfg(feature = "lake")] use pondra_catalog::replica;
@@ -373,6 +374,8 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod log_rows;
 #[cfg(feature = "lake")] mod newest;
 #[cfg(feature = "lake")] mod combined;
+#[cfg(feature = "lake")] mod counted;
+#[cfg(feature = "lake")] mod goes_on;
 #[cfg(feature = "lake")] mod usage; // (`pondra.usage`: each table's and view's statements from the history, step 12)
 #[cfg(feature = "lake")] mod read_by; // (who read a column lately: Q4, a protected database's DROP or RENAME COLUMN waits for them, step 12)
 #[cfg(feature = "lake")] mod table_metrics; // (`pondra.table_metrics`: each table's versions as its files tell them, step 12)
