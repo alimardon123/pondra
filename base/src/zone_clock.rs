@@ -52,7 +52,7 @@ impl Clock {
     #[inline]
     pub fn at(&mut self, moment: i64) -> Option<i64> {
         let zone = self.zone;
-        match self.moments.get(moment >> STRETCH, |n| alike(zone, n << STRETCH, ((n + 1) << STRETCH) - 1)) {
+        match self.moments.get(moment >> STRETCH, |n| alike(zone, n)) {
             CHANGES => offset(zone, moment),
             east => Some(east),
         }
@@ -65,7 +65,7 @@ impl Clock {
         let zone = self.zone;
         // (three stretches side by side, each asked at its ends)
         let east = self.times.get(time >> STRETCH, |n| {
-            let near = [n - 1, n, n + 1].map(|n| alike(zone, n << STRETCH, ((n + 1) << STRETCH) - 1));
+            let near = [n - 1, n, n + 1].map(|n| alike(zone, n));
             if near == [near[1]; 3] { near[1] } else { CHANGES }
         });
         (east != CHANGES).then_some(east)
@@ -74,10 +74,11 @@ impl Clock {
 
 const _: () = assert!(FURTHEST < 1 << STRETCH); // (the moment a clock reads a time is in the stretch of that time or in one beside it)
 
-/// The zone's offset at both moments, where it is the same.
-fn alike(zone: Tz, from: i64, to: i64) -> i64 {
-    let at = offset(zone, from);
-    at.filter(|_| at == offset(zone, to)).unwrap_or(CHANGES)
+/// The zone's offset at both ends of the `n`th stretch, where it is the same.
+fn alike(zone: Tz, n: i64) -> i64 {
+    let (first, last) = (n << STRETCH, n << STRETCH | ((1 << STRETCH) - 1));
+    let at = offset(zone, first);
+    at.filter(|_| at == offset(zone, last)).unwrap_or(CHANGES)
 }
 
 /// The zone's offset at a moment, by its rules.
