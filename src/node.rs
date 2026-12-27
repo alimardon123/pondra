@@ -31226,6 +31226,9 @@ mod tests {
             assert!(remade(&app, &["CREATE OR REPLACE MATERIALIZED VIEW a AS SELECT g, v * 100 AS v FROM t"]).await.unwrap()["dropped_first"].is_null(), "swapped in");
             assert!(matches!(seq.submit(early).await.unwrap(), Outcome::Retry(r) if r.is_empty()), "made by the view that was swapped away");
             let early = packed("made again").await;
+            let dropping = crate::ddl::view_dropping(&app.lake, "a", crate::ddl::Removal::Replaced).await.unwrap().unwrap();
+            assert!(matches!(seq.submit(packed("while dropped").await).await.unwrap(), Outcome::Retry(r) if r.is_empty()), "its rows wait from before the drop's commit: none lands in what is made next");
+            drop(dropping);
             for sql in ["DROP MATERIALIZED VIEW a", "CREATE MATERIALIZED VIEW a AS SELECT g, v * 1000 AS v FROM t"] {
                 run_sql(&app, &node, sql).await.unwrap();
             }

@@ -46,8 +46,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    inline ones it feeds, each with its id (`Flush::made_by`, `views::fed`), and goes back to be packed again when one of them is
    another now, dropped and made again under its name or swapped. (Only those it feeds: a big flush would never land beside a job
    that makes views of other tables.) One replaced while its rows are worked out fails no write: they are worked out again
-   (`derive_hook`). `rows_made_by_a_view_replaced_since_go_back_to_be_packed_again`
-   fails without the check.
+   (`derive_hook`). And a view's DROP holds its tables' rows until it is done (`ddl::rows_held`), as a table's does: a flush on its way would land
+   past where one made next under the name starts, and count twice there. `rows_made_by_a_view_replaced_since_go_back_to_be_packed_again`
+   fails without either.
 103. **A feed's rows and its offset commit together** (`feeds::shard`: producer
    `feed:{view}:{partition}`, seq = the next offset, `prev` = the offset it read from): every
    record lands once whichever node runs the partition; a refused append starts again from what
