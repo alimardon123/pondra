@@ -281,7 +281,7 @@ export class Expr {
   min() { return new Expr(`min(${this.sql})`, this.name); }
   max() { return new Expr(`max(${this.sql})`, this.name); }
   count() { return new Expr(`count(${this.sql})`, this.name); }
-  nUnique() { return new Expr(`count(DISTINCT ${this.sql}) + max(CASE WHEN ${this.sql} IS NULL THEN 1 ELSE 0 END)`, this.name); }
+  nUnique() { return new Expr(`count(DISTINCT ${this.sql}) + coalesce(max(CASE WHEN ${this.sql} IS NULL THEN 1 ELSE 0 END), 0)`, this.name); }
   first() { return new Expr(`first_value(${this.sql})`, this.name); }
   last() { return new Expr(`last_value(${this.sql})`, this.name); }
   median() { return new Expr(`median(${this.sql})`, this.name); }
@@ -318,7 +318,10 @@ class StrNs {
   slice(offset, length = null) { return length == null ? this._f("substr", offset + 1) : this._f("substr", offset + 1, length); }
   stripChars(characters = null) { return characters == null ? this._f("trim") : new Expr(`btrim(${this.e.sql}, ${literal(characters)})`, this.e.name); }
   toDate(format = null) { return format == null ? this._f("to_date") : this._f("to_date", format); }
-  toDatetime(format = null) { return format == null ? this._f("to_timestamp") : this._f("to_timestamp", format); }
+  toDatetime(format = null) { // (a clock with no zone, as Polars' is)
+    const at = format == null ? this._f("to_timestamp") : this._f("to_timestamp", format);
+    return new Expr(`CAST(${at.sql} AS TIMESTAMP)`, this.e.name);
+  }
 
   // --- verbs from tools/frame_verbs.json (tools/frame_verbs.py --write): don't edit by hand ---
   toLowerCase() { return new Expr(`lower(${this.e.sql})`, this.e.name); }

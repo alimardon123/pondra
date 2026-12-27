@@ -32,6 +32,8 @@ pub(crate) struct Running {
     pub(crate) pg: Option<Arc<crate::pg::Door>>,
     pub(crate) kafka: Option<Arc<crate::kafka::Door>>,
     pub(crate) flight: Option<crate::flight::Gate>,
+    /// What it has left to do, asked before its host stops it for being idle (`dbserver.rs`).
+    pub(crate) work: crate::idle::Work,
 }
 
 /// A kept node's doors, there while it runs.
@@ -166,7 +168,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
                     Ok(Ok(mut node)) => {
                         // (the start beside leads or follows: the old node retires now, beside it)
                         let mut retiring = handing.take().map(|(_, r)| Box::pin(retire(r)));
-                        *running.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running { router: node.router(), pg: node.pg(), kafka: node.kafka(), flight: node.flight() });
+                        *running.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running { router: node.router(), pg: node.pg(), kafka: node.kafka(), flight: node.flight(), work: node.work() });
                         set(State::Running);
                         if let Some(f) = first.take() {
                             let _ = f.send(Ok(()));

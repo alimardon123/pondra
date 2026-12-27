@@ -309,7 +309,7 @@ class Expr:
         return Expr(f"count({self.sql})", self.name)
 
     def n_unique(self):
-        return Expr(f"count(DISTINCT {self.sql}) + max(CASE WHEN {self.sql} IS NULL THEN 1 ELSE 0 END)", self.name)
+        return Expr(f"count(DISTINCT {self.sql}) + coalesce(max(CASE WHEN {self.sql} IS NULL THEN 1 ELSE 0 END), 0)", self.name)
 
     def first(self):
         return Expr(f"first_value({self.sql})", self.name)
@@ -383,7 +383,8 @@ class _Str:
         return self._f("to_date") if format is None else self._f("to_date", format)
 
     def to_datetime(self, format=None):
-        return self._f("to_timestamp") if format is None else self._f("to_timestamp", format)
+        at = self._f("to_timestamp") if format is None else self._f("to_timestamp", format)
+        return Expr(f"CAST({at.sql} AS TIMESTAMP)", self.e.name)  # (a clock with no zone, as Polars' is)
 
     # --- verbs from tools/frame_verbs.json (tools/frame_verbs.py --write): don't edit by hand ---
     def to_lowercase(self):

@@ -26,10 +26,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 133. **A time without seconds is a timestamp** (`optimize::seconds`): the `Seconds` optimizer rule
    gives a literal DataFusion would cast its `:00` before it is folded, and `query::strict` does
    the same for rows being written. `harness.py found`.
-140. **`to_timestamp` answers a TIMESTAMP with no zone in a session in UTC, a TIMESTAMPTZ in any other**
-   (`optimize::register_zoned` re-makes DataFusion's function with `naive()` config, and again in
-   `with_updated_config`): a TIMESTAMP is the session's clock (507), and what it was given is an instant
-   (ADR-086). Text naming a zone is converted to UTC. `harness.py found`, `tests/forms/zones.slt`.
+140. **`to_timestamp` answers a TIMESTAMPTZ of microseconds in every session**, as Postgres's and DuckDB's does; `to_timestamp_seconds`,
+   `_millis`, `_micros`, `_nanos` and `from_unixtime` a TIMESTAMP with no zone in a session in UTC, a TIMESTAMPTZ in any
+   other (`optimize::register_zoned` re-makes DataFusion's functions with `naive()` config, and again in
+   `with_updated_config`): a TIMESTAMP is the session's clock (507), and what they were given is an instant
+   (ADR-086). Text naming a zone is converted to UTC. `harness.py found`, `tests/forms/zones.slt`, `to_timestamp.slt`.
 190. **Spark's functions never change DataFusion's answers by default** (`store::spark`): only
    names DataFusion doesn't have are registered. Spark's versions of shared names come only with
    `SET language = 'spark'` (`datafusion.sql_parser.dialect = 'spark' | 'databricks'` is the same setting, `set::language_named`), or under names of
@@ -318,12 +319,17 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the sorts are placed (after is too late: a top-N whose sort looked needless is a LIMIT by then). `TrueOrders` has
    them say it once more before the check, since a rule that makes such a step anew takes it back. A plan that misses a
    sort gets it at the check (`Met`), where it was refused. An operator of ours that puts out NULLs or repeats rows says
-   so in its own properties. `cargo test --lib true_orders::`, tests/forms/true_orders.slt
+   so in its own properties. And one value in each partition isn't one in all: a UNION ALL whose branches each write a
+   label says nothing of it while the sorts are placed, or a top-N by `label, x` keeps rows by `x` alone (its partitions
+   share one bound); and partitions merged by one order are in no other (`SortPreservingMergeExec`, in the copy of
+   DataFusion). `cargo test --lib true_orders::`, tests/forms/true_orders.slt; the merge's own test is
+   `test_merged_rows_have_the_order_they_are_merged_by`, in the copy's workspace
 655. **The rows of a LIMIT and an OFFSET are cut by their own order, and then sorted by another** (`cut_first.rs`).
    `EnsureRequirements` hands a sort down through every step that keeps its input's order, a limit too, which then cuts
    other rows: `SELECT * FROM (SELECT * FROM t ORDER BY a OFFSET 6) q ORDER BY b` left out the first six by `b`. `Placed`
    (522) places the sorts of a limit below an order that is asked for by itself, and hands the rule one step with nothing
-   below it. A step of ours that leaves rows out by the order they come in asks for that order (`required_input_ordering`),
+   below it; so too for a sort that has its LIMIT (`ORDER BY y LIMIT 100` below `ORDER BY y, x` merged by `y` alone, and
+   nothing sorted by `x`). A step of ours that leaves rows out by the order they come in asks for that order (`required_input_ordering`),
    or is held so too. Nor does the rule see the steps over a sort that the answer or a limit takes the rows of: `SELECT
    upper(name) FROM (SELECT * FROM t ORDER BY a) q` dealt them out to every core, and gave them as they came. A test of an
    order needs more rows than one batch, or batches of two. `cargo test --lib cut_first::`, tests/forms/cut_first.slt
