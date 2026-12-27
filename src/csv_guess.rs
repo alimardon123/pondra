@@ -32,6 +32,7 @@ const PLAIN: Kinds = 1 << 11;
 /// The first records of a CSV, read as they come (`feed`).
 pub(crate) struct Guess {
     reader: csv_core::Reader,
+    comments: bool, // (some lines may be comments, and the file's end isn't seen yet)
     null: Option<Regex>,
     any_length: bool, // (`null_padding`: a record may be shorter)
     out: Vec<u8>,
@@ -51,7 +52,7 @@ impl Guess {
         let reader = csv_core::ReaderBuilder::new().delimiter(o.delimiter).quote(o.quote).escape(o.escape).comment(o.comment).terminator(end).build();
         let null = o.null_regex.as_ref().map(|r| Regex::new(r)).transpose().ok()?;
         let any_length = o.truncated_rows.unwrap_or(false);
-        Some(Guess { reader, null, any_length, out: vec![0; 1024], ends: vec![0; 64], filled: (0, 0), names: vec![], first: vec![], rest: vec![], records: None, read: 0 })
+        Some(Guess { reader, comments: o.comment.is_some(), null, any_length, out: vec![0; 1024], ends: vec![0; 64], filled: (0, 0), names: vec![], first: vec![], rest: vec![], records: None, read: 0 })
     }
 
     /// Reads the next bytes, or the file's end, until `most` records are read, a header not counted: whether they are. None for what a
@@ -62,9 +63,13 @@ impl Guess {
             if input.is_empty() && !end {
                 return Some(false);
             }
-            let (got, read, wrote, ended) = self.reader.read_record(input, &mut self.out[self.filled.0..], &mut self.ends[self.filled.1..]);
-            input = &input[read..];
-            self.read += read as u64;
+            // (a comment that the file's end cuts is a record to csv-core, and none where its line ends)
+            let cut = input.is_empty() && self.filled == (0, 0) && std::mem::take(&mut self.comments);
+            let (got, read, wrote, ended) = self.reader.read_record(if cut { b"\n" } else { input }, &mut self.out[self.filled.0..], &mut self.ends[self.filled.1..]);
+            if !cut {
+                input = &input[read..];
+                self.read += read as u64;
+            }
             self.filled = (self.filled.0 + wrote, self.filled.1 + ended);
             match got {
                 InputEmpty => {}
@@ -282,6 +287,15 @@ mod tests {
         }
         let one = guess(&o, &[file], 1, true).unwrap();
         assert_eq!((one.plain(true), one.records(true)), (vec![DataType::Int64, DataType::Utf8], 1));
+        // (a last line that is a comment, its end missing, is no record)
+        let o = CsvOptions { comment: Some(b'#'), ..Default::default() };
+        for (file, rows) in [("a,b\n1,2\n# end", 1), ("a,b\n1,2\n#", 1), ("a,b\n1,2\n# one\n# two\n", 1), ("# first\na,b\n1,2", 1), ("a,b\n1,", 1), ("a,b\n# none", 0)] {
+            for at in 1..file.len() {
+                let (one, two) = file.as_bytes().split_at(at);
+                let got = guess(&o, &[one, two], 1000, true).unwrap_or_else(|| panic!("{file:?} cut at {at}"));
+                assert_eq!((got.names.len(), got.records(true)), (2, rows), "{file:?} cut at {at}");
+            }
+        }
         let none = guess(&o, &[file], 0, true).unwrap();
         assert_eq!((none.names.len(), none.records(true)), (2, 0));
         assert_eq!(none.columns(false, false).field(0).data_type(), &DataType::Null);
