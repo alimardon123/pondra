@@ -584,70 +584,65 @@ pub fn cant_move(name: &str, column: &str, why: &str, kind: &str) -> anyhow::Err
     crate::codes::coded("0A000", format!("{column} can't move in {name}'s query: {why}. CREATE OR REPLACE {kind} {name} AS … with its columns in the order you want{again}"))
 }
 
-/// `sql` (a query) with each table in its FROM that `is` names read as `columns`, in their order: `FROM t AS u` becomes
-/// `FROM (SELECT c1, c2, … FROM t) AS u`. Its `*`, `u.*`, EXCLUDE and COLUMNS(…) then list t's columns in that order
-/// whatever order t lists them in later, and nothing else about the query changes: its names and what it reads are the
+/// `sql` (a query) with each table it reads that `is` names, in a subquery too, read as `columns`, in their order: `FROM t
+/// AS u` becomes `FROM (SELECT c1, c2, … FROM t) AS u`. Its `*`, `u.*`, EXCLUDE and COLUMNS(…) then list t's columns in that
+/// order whatever order t lists them in later, and nothing else about the query changes: its names and what it reads are the
 /// same. What reads t by position and keeps what it read stays as it was so while t's columns move (`ddl::keep_readers`).
 /// A table read so already is left as it is. None: nothing to change, or `sql` doesn't read back.
 pub fn frozen(sql: &str, is: &dyn Fn(&str) -> bool, columns: &[String]) -> Option<String> {
+    struct Listed<'a> {
+        is: &'a dyn Fn(&str) -> bool,
+        list: String,
+        /// Whether what is walked is a table read as its columns were (`read_so`).
+        read: bool,
+        changed: bool,
+    }
+    impl Listed<'_> {
+        /// `(SELECT a, b, … FROM t) AS u`, t one `is` names: a table read as its columns were (by `frozen` before).
+        fn read_so(&self, f: &ast::TableFactor) -> bool {
+            let ast::TableFactor::Derived { subquery: q, .. } = f else { return false };
+            let ast::SetExpr::Select(s) = q.body.as_ref() else { return false };
+            let named = s.projection.iter().all(|i| matches!(i, ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(_))));
+            named && s.selection.is_none() && matches!(s.from.as_slice(), [ast::TableWithJoins { relation: ast::TableFactor::Table { name, .. }, joins }] if joins.is_empty() && (self.is)(&crate::text::object(name)))
+        }
+        /// What reads the table `f` as its columns are listed, None for anything else than such a table.
+        fn listed(&self, f: &ast::TableFactor) -> Option<ast::TableFactor> {
+            let ast::TableFactor::Table { name, alias, args: None, version: None, sample: None, .. } = f else { return None };
+            if !(self.is)(&crate::text::object(name)) {
+                return None;
+            }
+            let q = crate::parsed::query(&format!("SELECT * FROM (SELECT {} FROM {name}) AS t", self.list)).ok()?;
+            let ast::SetExpr::Select(mut s) = *q.body else { return None };
+            let mut t = s.from.pop()?;
+            // (its own alias, with any names for its columns; else the table's own name, as its columns are known by)
+            let ast::TableFactor::Derived { alias: Some(a), .. } = &mut t.relation else { return None };
+            match alias {
+                Some(was) => (a.name, a.columns) = (was.name.clone(), was.columns.clone()),
+                None => a.name = name.0.last()?.as_ident()?.clone(),
+            }
+            Some(t.relation)
+        }
+    }
+    impl ast::VisitorMut for Listed<'_> {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, f: &mut ast::TableFactor) -> ControlFlow<()> {
+            self.read |= self.read_so(f);
+            ControlFlow::Continue(())
+        }
+        // (after what is in it, so that a table put in isn't walked again)
+        fn post_visit_table_factor(&mut self, f: &mut ast::TableFactor) -> ControlFlow<()> {
+            if self.read {
+                self.read = !self.read_so(f);
+            } else if let Some(t) = self.listed(f) {
+                (*f, self.changed) = (t, true);
+            }
+            ControlFlow::Continue(())
+        }
+    }
     let mut q = crate::parsed::query(sql).ok()?;
-    let list = columns.iter().map(|c| crate::objects::ident(c)).collect::<Vec<_>>().join(", ");
-    let mut changed = false;
-    query(&mut q, is, &list, &mut changed);
-    return changed.then(|| crate::text::print(&q));
-
-    fn query(q: &mut ast::Query, is: &dyn Fn(&str) -> bool, list: &str, changed: &mut bool) {
-        for cte in q.with.iter_mut().flat_map(|w| w.cte_tables.iter_mut()) {
-            query(&mut cte.query, is, list, changed);
-        }
-        body(&mut q.body, is, list, changed);
-    }
-    fn body(b: &mut ast::SetExpr, is: &dyn Fn(&str) -> bool, list: &str, changed: &mut bool) {
-        match b {
-            ast::SetExpr::Select(s) => s.from.iter_mut().for_each(|t| joined(t, is, list, changed)),
-            ast::SetExpr::Query(q) => query(q, is, list, changed),
-            ast::SetExpr::SetOperation { left, right, .. } => {
-                body(left, is, list, changed);
-                body(right, is, list, changed);
-            }
-            _ => {}
-        }
-    }
-    fn joined(t: &mut ast::TableWithJoins, is: &dyn Fn(&str) -> bool, list: &str, changed: &mut bool) {
-        factor(&mut t.relation, is, list, changed);
-        t.joins.iter_mut().for_each(|j| factor(&mut j.relation, is, list, changed));
-    }
-    fn factor(f: &mut ast::TableFactor, is: &dyn Fn(&str) -> bool, list: &str, changed: &mut bool) {
-        match f {
-            ast::TableFactor::Table { name, alias, args: None, version: None, sample: None, .. } if is(&crate::text::object(name)) => {
-                let text = format!("SELECT * FROM (SELECT {list} FROM {name}) AS t");
-                let read = crate::parsed::query(&text);
-                let Ok(q) = read else { return };
-                let ast::SetExpr::Select(mut s) = *q.body else { return };
-                let Some(mut t) = s.from.pop() else { return };
-                // (its own alias, with any names for its columns; else the table's own name, as its columns are known by)
-                let ast::TableFactor::Derived { alias: Some(a), .. } = &mut t.relation else { return };
-                match alias {
-                    Some(was) => (a.name, a.columns) = (was.name.clone(), was.columns.clone()),
-                    None => match name.0.last().and_then(|p| p.as_ident()) {
-                        Some(last) => a.name = last.clone(),
-                        None => return,
-                    },
-                }
-                *f = t.relation;
-                *changed = true;
-            }
-            ast::TableFactor::Derived { subquery, .. } if !read_so(subquery, is) => query(subquery, is, list, changed),
-            ast::TableFactor::NestedJoin { table_with_joins, .. } => joined(table_with_joins, is, list, changed),
-            _ => {}
-        }
-    }
-    /// `SELECT a, b, … FROM t`, t one `is` names: a table read as its columns were (by `frozen` before).
-    fn read_so(q: &ast::Query, is: &dyn Fn(&str) -> bool) -> bool {
-        let ast::SetExpr::Select(s) = q.body.as_ref() else { return false };
-        let named = s.projection.iter().all(|i| matches!(i, ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(_))));
-        named && s.selection.is_none() && matches!(s.from.as_slice(), [ast::TableWithJoins { relation: ast::TableFactor::Table { name, .. }, joins }] if joins.is_empty() && is(&crate::text::object(name)))
-    }
+    let mut listed = Listed { is, list: columns.iter().map(|c| crate::objects::ident(c)).collect::<Vec<_>>().join(", "), read: false, changed: false };
+    let _ = crate::walk::visit_mut(&mut q, &mut listed);
+    listed.changed.then(|| crate::text::print(&q))
 }
 
 /// `sql` (a query) with `extra` left out of each `*` of its own select list (`* EXCLUDE (…)`, joined to one it has): the
@@ -786,6 +781,8 @@ mod tests {
         assert_eq!(f("SELECT * FROM (SELECT * FROM t) AS pv").as_deref(), Some("SELECT * FROM (SELECT * FROM (SELECT g, x, \"Y\" FROM t) AS t) AS pv")); // (a view written in)
         assert_eq!(f("WITH w AS (SELECT * EXCLUDE (x) FROM t) SELECT * FROM w UNION ALL SELECT * FROM t").as_deref(),
             Some("WITH w AS (SELECT * EXCLUDE (x) FROM (SELECT g, x, \"Y\" FROM t) AS t) SELECT * FROM w UNION ALL SELECT * FROM (SELECT g, x, \"Y\" FROM t) AS t"));
+        assert_eq!(f("SELECT g FROM u WHERE g IN (SELECT * FROM t) AND EXISTS (SELECT 1 FROM t AS w WHERE w.x = u.x)").as_deref(),
+            Some("SELECT g FROM u WHERE g IN (SELECT * FROM (SELECT g, x, \"Y\" FROM t) AS t) AND EXISTS (SELECT 1 FROM (SELECT g, x, \"Y\" FROM t) AS w WHERE w.x = u.x)"));
         let once = f("SELECT * FROM t").unwrap();
         assert_eq!(super::frozen(&once, &t, &["x".to_string(), "g".to_string()]), None); // (read so already: as it was)
         assert_eq!(f("SELECT * FROM u"), None);

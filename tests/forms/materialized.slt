@@ -1148,3 +1148,35 @@ SELECT * FROM jt_two ORDER BY id
 ----
 1 1.0 2
 2 1 1
+
+# A `*` in a subquery lists the columns its table had when the view was made, as one in FROM does: a column added is none of the view's
+statement ok
+CREATE TABLE sales_of (shop TEXT, amount INT)
+
+statement ok
+CREATE TABLE chosen_shops (shop TEXT)
+
+statement ok
+INSERT INTO sales_of VALUES ('a', 1), ('b', 2), ('c', 3)
+
+statement ok
+INSERT INTO chosen_shops VALUES ('a'), ('c')
+
+statement ok
+CREATE MATERIALIZED VIEW of_chosen AS SELECT shop, sum(amount) AS taken FROM sales_of WHERE shop IN (SELECT * FROM chosen_shops) GROUP BY shop
+
+statement ok
+ALTER TABLE chosen_shops ADD COLUMN since DATE
+
+statement ok
+INSERT INTO chosen_shops VALUES ('b', '2024-01-01')
+
+statement ok
+REFRESH MATERIALIZED VIEW of_chosen
+
+query TI
+SELECT shop, taken FROM of_chosen ORDER BY shop
+----
+a 1
+b 2
+c 3
