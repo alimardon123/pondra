@@ -2032,7 +2032,18 @@ mod tests {
         let buffers = |b: &RecordBatch| b.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().data_buffers().len();
         let long = |i: usize| (i % 5 != 0).then(|| format!("a text that is not in its view, {i}"));
         let (a, b) = (batch((0..400).map(long).collect()), batch((400..800).map(long).collect()));
-        let shared = concat_batches(&a.schema(), [&a, &b, &a, &a, &b]).unwrap();
+        // (by hand: `concat` names a buffer that two of its arrays share once)
+        let apart = |parts: &[&RecordBatch]| {
+            let (mut views, mut buffers) = (vec![], vec![]);
+            for texts in parts.iter().map(|b| b.column(0).as_string_view()) {
+                let at = (buffers.len() as u128) << 64;
+                views.extend(texts.views().iter().map(|v| if *v as u32 > 12 { v + at } else { *v }));
+                buffers.extend(texts.data_buffers().iter().cloned());
+            }
+            let nulls = parts.iter().flat_map(|b| (0..b.num_rows()).map(|i| b.column(0).is_valid(i))).collect();
+            RecordBatch::try_new(a.schema(), vec![Arc::new(StringViewArray::try_new(views.into(), buffers, Some(nulls)).unwrap())]).unwrap()
+        };
+        let shared = apart(&[&a, &b, &a, &a, &b]);
         assert_eq!(buffers(&shared), 5);
         let lean = compact(shared.clone());
         assert_eq!((buffers(&lean), &lean), (2, &shared));
@@ -2043,7 +2054,7 @@ mod tests {
         // buffers are copied into one, and long ones stay where they are.
         let named = |b: &RecordBatch| { let few = few_names(b.clone()); assert_eq!(&few, b); buffers(&few) };
         assert_eq!(named(&shared), 5);
-        assert_eq!(named(&concat_batches(&a.schema(), vec![&a; 20]).unwrap()), 1);
+        assert_eq!(named(&apart(&[&a; 20])), 1);
         let many = |wide: usize| concat_batches(&a.schema(), &(0..20).map(|i| batch(vec![Some(format!("{i:0wide$}"))])).collect::<Vec<_>>()).unwrap();
         assert_eq!((named(&many(40)), named(&many(400))), (1, 20));
         // What a slice of many put together names: its own strings' buffers, each once, none of the strings copied.

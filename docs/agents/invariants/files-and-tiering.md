@@ -238,6 +238,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    there; a file written before the index has none and is read as before. Which columns have one is read from the index objects as a
    file begins, so a missing record means no filter, never a wrong answer. `cargo test --lib an_indexed_columns_files_have_a_filter`,
    `cargo test -p pondra-catalog an_index_adds_a_bloom_filter_and_nothing_else`
+658. **A changed table's old rows are asked for in one place** (`old_rows::OldRows`, ADR-180): a read's filter (`query::current`) and a
+   purge's places (`tier::positions_of`) ask the same sorted list, by (`_row_id`, `_version`) both. A row is an old one only where both
+   are in it: an id alone names the row's new version too. The filter's function carries its own list, so two reads of one table as of
+   two moments are two functions, and its last argument names the table and the commits. A read takes the list the last ones
+   kept (`old_rows::Kept`) only for the same table (the changed one, since it has its name: a new `{t}$deleted` looks like the one
+   before a swap or a REFRESH) and purge, and where it holds no change past the read's own moment; it adds the
+   changes after the last one listed, by the commit each was made in (`_version`), wherever they lie by now, in the log or in files.
+   `cargo test --lib old_rows::`, `a_changed_tables_old_rows_are_listed_once`, `a_changed_tables_list_grows`, `harness.py changes`.
 601. **A file's word lists never leave out a row that may match** (`words::Segment::may`, `word_lists`, ADR-138): a scan reads fewer rows by them,
    and the filter stays above it. A word too long to list marks its stretch, which is always read. A list that is damaged, or whose
    rows don't add up to the file's, says nothing, and the file is read whole. What `ask` can't put as words that a row must hold (NOT, a

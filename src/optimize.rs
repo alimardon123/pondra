@@ -16,6 +16,7 @@ use datafusion::physical_optimizer::{optimizer::PhysicalOptimizer, PhysicalOptim
 use datafusion::physical_expr::expressions::{lit, Column as PhysicalColumn, DynamicFilterPhysicalExpr};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -2422,6 +2423,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(looked(Arc::new(crate::best_pages::BestPages))); // (after it: a scan it reads another way is left as it is)
     rules.push(looked(Arc::new(crate::word_lists::WordLists { step: false }))); // (after it too: a scan it reads another way is left as it is)
     rules.push(looked(Arc::new(crate::from_last::FromLast))); // (after best_pages, whose top-N looks for its scan through the steps between them: this one stands there, under the others)
+    rules.push(looked(Arc::new(crate::any_groups::AnyGroups))); // (after the rules that look for a grouping's scan right below it)
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
     #[cfg(feature = "lake")]
     rules.insert(rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len()), Arc::new(crate::slices::BySlices)); // (after the rest: the steps it runs over slices are the ones that run)
@@ -2524,7 +2526,9 @@ impl PhysicalOptimizerRule for FilterShares {
             if check_support(f.predicate(), &f.input().schema()) {
                 return Ok(Transformed::no(p)); // (DataFusion sizes it from its columns' ranges)
             }
-            let Some(kept) = input_share(f.input(), &conds(f.predicate()))? else {
+            let conds = conds(f.predicate());
+            let nearly = conds.iter().all(|c| *c == Cond::Nearly).then_some(1.0);
+            let Some(kept) = nearly.map_or_else(|| input_share(f.input(), &conds), |all| Ok(Some(all)))? else {
                 return Ok(Transformed::no(p)); // (nothing known of its columns: DataFusion's guess stands, as before)
             };
             let kept = kept.clamp(0.0, 1.0) * 100.0;
@@ -2636,11 +2640,21 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
         let within = Cond::Within(c, l.list().len());
         return if l.negated() { Cond::Not(vec![within]) } else { within };
     }
+    if stands(e) {
+        return Cond::Nearly;
+    }
     match e.downcast_ref::<NotExpr>() {
         Some(n) => Cond::Not(conds(n.arg())),
         None => Cond::Other,
     }
 }
+
+/// The function that leaves a changed table's old rows out of a read (`old_rows.rs`): a few of its rows, or a purge would
+/// have rewritten its files.
+pub(crate) const STANDS: &str = "$stands"; // (no name a statement can give a function of its own)
+
+/// Is this condition that function's?
+pub(crate) fn stands(e: &Arc<dyn PhysicalExpr>) -> bool { e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().is_some_and(|f| f.name() == STANDS) }
 
 /// A global `min` / `max` hands the scans a filter of the rows that could still change its answer
 /// (DataFusion's `a < least so far OR b > greatest so far`), and the scans skip row groups and hot
@@ -2713,8 +2727,13 @@ pub(crate) const WIDE: usize = 16;
 impl PhysicalOptimizerRule for WideTopN {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         execs_down(plan, &mut |p| {
-            if !p.downcast_ref::<SortExec>().is_some_and(|s| s.fetch().is_some()) {
-                return Ok(Transformed::no(p));
+            let Some(rows) = p.downcast_ref::<SortExec>().and_then(|s| s.fetch()) else { return Ok(Transformed::no(p)) };
+            let input = p.children()[0].clone();
+            if input.schema().fields().is_empty() {
+                // (rows of no columns are all alike, so any of them are the first: DataFusion's top-N makes no batch of such rows, and
+                // `SELECT count(*) FROM (SELECT x FROM t ORDER BY random() LIMIT 2)` failed)
+                let one: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(input));
+                return Ok(Transformed::yes(Arc::new(GlobalLimitExec::new(one, 0, Some(rows)))));
             }
             let child = late(p.children()[0].clone(), self.kept)?;
             if Arc::ptr_eq(&child, p.children()[0]) {
@@ -3967,6 +3986,7 @@ enum Cond<K> {
     Ends(K, bool, bool),    // (the column past a value not known yet, a parameter's or a subquery's: from below, from above)
     Any(Vec<Vec<Cond<K>>>), // (one of these conjunctions holds: an OR)
     Not(Vec<Cond<K>>),      // (this conjunction doesn't hold)
+    Nearly,                 // (every row but a few: `STANDS`)
     Other,
 }
 
@@ -4022,6 +4042,7 @@ fn share<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K
             // (what an estimate near the whole leaves is that estimate's error: `flag <> 'N'` of a column thought to hold one value
             // is no empty side to build every join above on)
             Cond::Not(side) => (1.0 - self::share(facts, side)).max(0.01),
+            Cond::Nearly => 1.0,
             Cond::Other => THIRD,
         };
     }
