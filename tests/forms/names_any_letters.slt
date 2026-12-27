@@ -254,3 +254,18 @@ query I
 SELECT no FROM SEEN
 ----
 4
+
+# a view of a UNION BY NAME has the columns of both sides, so a name is found there before the query around it
+statement ok
+CREATE VIEW Both AS SELECT 7 AS Aa UNION ALL BY NAME SELECT 1 AS Bb
+
+statement ok
+CREATE TABLE Outside (BB INT)
+
+statement ok
+INSERT INTO outside VALUES (1), (2)
+
+query I
+SELECT bb FROM outside WHERE bb IN (SELECT Bb FROM both)
+----
+1

@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
-use datafusion::sql::sqlparser::ast::{self, Expr, ObjectName, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, Value, WildcardAdditionalOptions};
+use datafusion::sql::sqlparser::ast::{self, Expr, ObjectName, Query, Select, SelectItem, SetExpr, SetQuantifier, Statement, TableFactor, TableWithJoins, Value, WildcardAdditionalOptions};
 
 use crate::codes::coded;
 use crate::front::{Host, Relation};
@@ -683,9 +683,20 @@ impl<'a> Trace<'a> {
                 Some(self.values_cols(v))
             }
             // (a column keeps its type only where both sides have the same one, as Postgres takes a UNION; it is no table's)
-            SetExpr::SetOperation { left, right, .. } => {
+            SetExpr::SetOperation { left, right, set_quantifier, .. } => {
                 let (l, r) = (self.body(left), self.body(right));
                 let l = l?;
+                if matches!(set_quantifier, SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName) {
+                    // (BY NAME: each of the left's beside the right's of its name, then those that the right alone has)
+                    let mut r = r?;
+                    let mut cols: Cols = vec![];
+                    for (n, a, _) in l {
+                        let there = r.iter().position(|(c, ..)| *c == n).map(|i| r.remove(i).1);
+                        cols.push((n, a.filter(|a| there.is_none_or(|b| b.as_ref() == Some(a))), None));
+                    }
+                    cols.extend(r.into_iter().map(|(n, t, _)| (n, t, None)));
+                    return Some(cols);
+                }
                 Some(match r {
                     Some(r) if r.len() == l.len() => l.into_iter().zip(r).map(|((n, a, _), (_, b, _))| (n, if a == b { a } else { None }, None)).collect(),
                     _ => l.into_iter().map(|(n, ..)| (n, None, None)).collect(),
@@ -1631,6 +1642,7 @@ mod tests {
         assert_eq!(cols("SELECT q.a FROM (SELECT id FROM t) AS q(a)"), [Some(Ty::Uuid)]);
         assert_eq!(cols("SELECT id FROM t UNION ALL SELECT ref FROM s.o"), [Some(Ty::Uuid)]);
         assert_eq!(cols("SELECT id FROM t UNION ALL SELECT name FROM t"), [None]);
+        assert_eq!(cols("SELECT id, name FROM t UNION ALL BY NAME SELECT name, id, doc FROM t"), [Some(Ty::Uuid), None, Some(Ty::Json)]); // (each beside its own name, the right's others after)
         // (a json and a jsonb side are two types: neither is kept)
         assert_eq!(cols("SELECT doc FROM t UNION ALL SELECT b FROM s.o"), [None]);
         assert_eq!(cols("SELECT coalesce(id, parent), coalesce(id, name), CASE WHEN true THEN id ELSE NULL END FROM t"), [Some(Ty::Uuid), None, Some(Ty::Uuid)]);
