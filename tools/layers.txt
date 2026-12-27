@@ -160,6 +160,7 @@ duck_dates engine
 duck_structs engine
 duck_math engine
 date_bins engine
+days engine
 duck_aggs engine
 duck_lists engine
 duck_list_aggs engine
@@ -184,6 +185,7 @@ eager engine
 another_value engine
 pivoted engine
 page_first engine
+linked engine
 from_last engine
 engine engine
 expander engine
@@ -305,6 +307,8 @@ one_row engine
 short_lists engine
 true_keys engine
 true_orders engine
+cut_first engine
+merge_joins engine
 whole_groups engine
 whole_windows engine
 whole_rows engine

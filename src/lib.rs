@@ -125,6 +125,7 @@ mod duck_dates;
 mod duck_structs;
 mod duck_math;
 mod date_bins;
+mod days;
 mod quantiles;
 mod modes; // (mode(x): each value counted once for its group, in one table of all the groups')
 mod duck_aggs;
@@ -237,6 +238,8 @@ mod first_rows; // (each group's first row held before the sort of a `row_number
 mod nans;
 mod one_report;
 mod true_orders;
+mod cut_first; // (a LIMIT's and an OFFSET's rows are cut before another order sorts them: where `true_orders` has the sorts placed)
+mod merge_joins; // (a sort-merge join's condition reads the columns it names: a query run again when memory ran out has them)
 mod struct_nulls;
 mod zeros_in;
 mod sql_order;
@@ -262,6 +265,8 @@ mod eager;
 mod pivoted; // (a pivot of CASEs summed once by what its conditions read, then turned)
 mod from_last; // (a top-N's first batch from its last row, where the newest came last)
 mod page_first; // (a page of a LEFT JOIN's rows, taken before the join)
+#[cfg(feature = "lake")]
+mod linked; // (a page's JOIN by an enforced FOREIGN KEY, as the LEFT JOIN it is)
 mod morsels;
 mod median;
 mod nested_rows; // (the side a nested loop join holds is read once, in memory or on disk)
