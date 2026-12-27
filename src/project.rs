@@ -1777,7 +1777,9 @@ fn rows_said(against: &str, rows: Result<Rows>, without: &[String], left: &[(Str
         let names: Vec<String> = without.iter().map(|t| code(t)).collect();
         out.push_str(&format!("\nNot compared, as the copy has no rows of them: {}\n", names.join(", ")));
     }
-    let all: Vec<&(String, String)> = rows.failed.iter().chain(left).collect();
+    // (none compared: the line above gave the first's reason, so only those with another are named)
+    let told = rows.failed.first().filter(|_| rows.compared == 0).map(|(_, reason)| reason);
+    let all: Vec<&(String, String)> = rows.failed.iter().filter(|(_, reason)| Some(reason) != told).chain(left).collect();
     if !all.is_empty() {
         out.push('\n');
     }
