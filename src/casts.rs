@@ -976,9 +976,9 @@ pub fn register(ctx: &SessionContext) {
 pub struct Rounds;
 
 /// Whether an expression casts to an integer, to text, to an INTERVAL, a DATE, a TIME or a timestamp, to a decimal,
-/// to a BOOLEAN or to a nested type, a constant past a float's range to it, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
+/// to a BOOLEAN, to a float or bytes or to a nested type, a constant past a float's range to it, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    crate::radix::to_number(e).is_some() || is_arrow_cast(e) || to_text(e) || map_key(e) || crate::leaves::to_spelled(e) || crate::column_sql::typed_cast(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e) || past_float(e).is_some()
+    crate::radix::to_number(e).is_some() || is_arrow_cast(e) || to_text(e) || map_key(e) || crate::leaves::to_spelled(e) || crate::column_sql::typed_cast(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e) || to_float_or_bytes(e) || past_float(e).is_some()
 }
 
 impl Looks for Rounds {
@@ -999,7 +999,7 @@ impl AnalyzerRule for Rounds {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
-            crate::optimize::named_exprs(plan, &mut |e| crate::optimize::expr_up(e, &mut |e| ranged(e)?.transform_data(called)?.transform_data(|e| rounded(e, &schema))?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| crate::leaves::spelled(e, &schema))?.transform_data(|e| crate::column_sql::read(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema))))
+            crate::optimize::named_exprs(plan, &mut |e| crate::optimize::expr_up(e, &mut |e| called(e, &schema)?.transform_data(|e| taken(e, &schema))?.transform_data(ranged)?.transform_data(|e| rounded(e, &schema))?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| crate::leaves::spelled(e, &schema))?.transform_data(|e| crate::column_sql::read(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema))))
         })
         .data()
     }
@@ -1333,16 +1333,55 @@ fn to_integer(e: &Expr) -> Option<&DataType> {
     }
 }
 
+/// Whether no value of type `from` is one of type `to`, as in Postgres and DuckDB: between a number and a DATE, a TIME or a
+/// timestamp, and from a number to bytes. Arrow's cast takes the count its own storage holds (7 is the date 1970-01-08, or 7
+/// microseconds of 1970), which no query means, and a TIME column took a count no TIME has (-5), which no query could read again.
+pub(crate) fn apart(from: &DataType, to: &DataType) -> bool {
+    let moment = |t: &DataType| matches!(t, DataType::Date32 | DataType::Date64 | DataType::Time32(_) | DataType::Time64(_) | DataType::Timestamp(..));
+    (from.is_numeric() && (moment(to) || crate::engine::bytes(to))) || (moment(from) && to.is_numeric())
+}
+
+/// What to write in place of a cast between types that are `apart`.
+pub(crate) fn instead(from: &DataType, to: &DataType) -> &'static str {
+    match to {
+        _ if !from.is_numeric() => "extract(epoch FROM x) gives its seconds, and a DATE minus a DATE the days",
+        DataType::Date32 | DataType::Date64 => "write DATE '1970-01-01' + n for a count of days",
+        DataType::Time32(_) | DataType::Time64(_) => "write make_time(hours, minutes, seconds)",
+        DataType::Timestamp(..) => "to_timestamp(n) reads a count of seconds, epoch_ms(n) one of milliseconds",
+        _ => "write it as text first: x::text::bytea",
+    }
+}
+
+/// A cast between types that are `apart` is refused as Postgres refuses it, one that coercion adds too (`ts > 5`).
+/// `arrow_cast` is Arrow's own and takes the count.
+fn taken(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    if let Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) = &e {
+        let to = field.data_type();
+        if let Some(from) = expr.get_type(schema).ok().filter(|from| apart(from, to)) {
+            return Err(crate::codes::refused("42846", format!("cannot cast type {} to {}: {}", crate::type_names::name(&from), crate::type_names::name(to), instead(&from, to))));
+        }
+    }
+    Ok(Transformed::no(e))
+}
+
+/// Is `e` a cast to a float or to bytes: what `taken` looks at beside the casts the rule's other steps read.
+fn to_float_or_bytes(e: &Expr) -> bool {
+    matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if field.data_type().is_floating() || crate::engine::bytes(field.data_type()))
+}
+
 /// Is `e` a call `arrow_cast(x, 'Int64')`?
 fn is_arrow_cast(e: &Expr) -> bool { matches!(e, Expr::ScalarFunction(f) if f.func.name() == "arrow_cast") }
 
 /// `arrow_cast(x, 'Int64')` as the cast it stands for (Pondra writes one for a bound value, and for a value an INSERT gives a
-/// DOUBLE or a DECIMAL column), so that it reads its value as any cast does. A type that isn't one is its own to refuse.
-fn called(e: Expr) -> Result<Transformed<Expr>> {
+/// DOUBLE or a DECIMAL column), so that it reads its value as any cast does. A type that isn't one is its own to refuse, and one
+/// that no cast takes its value to (`apart`) stays the call, which takes the count Arrow holds (but for a DECIMAL: that one is an
+/// INSERT's, and refused as a query's cast is).
+fn called(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     Ok(match e {
         Expr::ScalarFunction(mut f) if f.func.name() == "arrow_cast" && f.args.len() == 2 => {
             let said = if let Expr::Literal(t, _) = &f.args[1] { t.try_as_str().flatten().and_then(|t| t.parse::<DataType>().ok()) } else { None };
             match said {
+                Some(t) if f.args[0].get_type(schema).is_ok_and(|from| !t.is_decimal() && apart(&from, &t)) => Transformed::no(Expr::ScalarFunction(f)),
                 Some(t) => Transformed::yes(Expr::Cast(Cast::new(Box::new(f.args.swap_remove(0)), t))),
                 None => Transformed::no(Expr::ScalarFunction(f)),
             }

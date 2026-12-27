@@ -1,0 +1,124 @@
+# x ISNULL and x NOTNULL are x IS NULL and x IS NOT NULL, as in Postgres
+statement ok
+CREATE TABLE isn (i INT, s TEXT)
+
+statement ok
+INSERT INTO isn VALUES (1, 'a'), (2, NULL), (3, 'c')
+
+query ITTTT
+SELECT i, s ISNULL, s NOTNULL AS has, NOT s ISNULL, i = 1 ISNULL FROM isn ORDER BY i
+----
+1 false true true false
+2 true false false false
+3 false true true false
+
+query I
+SELECT i FROM isn WHERE s NOTNULL AND i > 1
+----
+3
+
+query I
+SELECT i FROM isn WHERE s isnull OR i = 1 ORDER BY i
+----
+1
+2
+
+query IT
+SELECT count(*) FILTER (WHERE s NOTNULL), CASE WHEN max(s) NOTNULL THEN 'some' END FROM isn
+----
+2 some
+
+query TI
+SELECT s AS isnull, i AS notnull FROM isn ORDER BY 2
+----
+a 1
+NULL 2
+c 3
+
+statement ok
+DROP TABLE isn
+
+# string_agg(x) joins with a comma, as DuckDB's
+statement ok
+CREATE TABLE sag AS SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, NULL), (4, 'a')) t(i, s)
+
+query TTTT
+SELECT string_agg(s ORDER BY i), string_agg(DISTINCT s ORDER BY s), string_agg(s ORDER BY i DESC) FILTER (WHERE i > 1), listagg(s ORDER BY i) FROM sag
+----
+a,b,a a,b a,b a,b,a
+
+query IT
+SELECT i, string_agg(s) OVER (ORDER BY i) FROM sag ORDER BY i
+----
+1 a
+2 a,b
+3 a,b
+4 a,b,a
+
+statement ok
+DROP TABLE sag
+
+# one field said two ways
+statement ok
+CREATE TABLE fld AS SELECT 1 AS id, {'x': 1, 'y': 'n'} AS st
+
+query TTT
+SELECT st.y, st['y'], struct_extract(st, 'y') FROM fld
+----
+n n n
+
+query TTT
+SELECT st['y'], st.y, fld.st.y FROM fld
+----
+n n n
+
+statement ok
+DROP TABLE fld
+
+# a call behind a dot of trim, substr, ceil and kin, as any other function's
+statement ok
+CREATE TABLE dcl AS SELECT * FROM (VALUES (1, ' hello ', 1.25), (2, 'world', -1.5)) t(i, s, x)
+
+query ITTTI
+SELECT i, s.trim() AS a, s.trim().substr(1, 2) AS b, dcl.s.substring(2).trim().upper() AS c, ('x' || s).trim('x').len() AS d FROM dcl ORDER BY i
+----
+1 hello he HELLO 7
+2 world wo ORLD 5
+
+query IRRT
+SELECT i, x.ceil() AS a, (x * 2).floor() AS b, 'hello'.substr(1, 2).upper() AS c FROM dcl WHERE s.trim() <> '' ORDER BY s.trim()
+----
+1 2 2 HE
+2 -1 -3 HE
+
+statement ok
+DROP TABLE dcl
+
+# x IN l, a list by its name
+statement ok
+CREATE TABLE inl AS SELECT * FROM (VALUES (1, [3, 1, 2], ['b', 'a']), (2, [], ['x']), (3, NULL, NULL), (4, [5, NULL], ['z'])) t(i, l, s)
+
+query IBBB
+SELECT i, 5 IN l AS a, i NOT IN l AS b, 'a' IN inl.s AS c FROM inl ORDER BY i
+----
+1 false false true
+2 false true false
+3 NULL NULL NULL
+4 true true false
+
+query I
+SELECT i FROM inl WHERE 1 IN l OR 'z' IN s AND i > 1 ORDER BY i
+----
+1
+4
+
+query IBT
+SELECT i, 2 IN list_sort(l) AS a, list_filter([1, 2, 3], lambda x: x IN l)::VARCHAR AS b FROM inl ORDER BY i
+----
+1 true [1, 2, 3]
+2 false []
+3 NULL []
+4 false []
+
+statement ok
+DROP TABLE inl
