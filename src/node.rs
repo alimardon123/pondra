@@ -1957,6 +1957,45 @@ mod tests {
         .await
     }
 
+    /// A write that touches several of a jsonb's values is in every group, window and joined row of them: 9 and 10 are in that order as
+    /// numbers and in the other as texts, and a view that read its table from the one to the other read none of either's rows.
+    #[tokio::test]
+    async fn a_view_reads_each_jsonb_key_that_a_write_touched() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE o (id BIGINT, k JSONB, v INT)").await;
+            run("CREATE TABLE c (k JSONB, r TEXT)").await;
+            run("INSERT INTO c SELECT n::TEXT::JSONB, 'r' || n FROM generate_series(1, 20) g(n)").await;
+            run("INSERT INTO o SELECT n, (n % 20 + 1)::TEXT::JSONB, n FROM generate_series(1, 100) g(n)").await;
+            let views = [
+                ("middle", "SELECT k, median(v) AS m, count(*) AS n FROM o GROUP BY k"),
+                ("beside", "SELECT k, id, count(*) OVER (PARTITION BY k) AS n FROM o"),
+                ("newest", "SELECT DISTINCT ON (k) k, v, id FROM o ORDER BY k, v DESC, id"),
+                ("joined", "SELECT o.k, count(*) AS n, sum(o.v) AS s, max(c.r) AS r FROM o JOIN c ON o.k = c.k GROUP BY o.k"),
+                ("padded", "SELECT c.k, count(o.id) AS n, max(o.v) AS s FROM c LEFT JOIN o ON o.k = c.k GROUP BY c.k"),
+            ];
+            for (name, sql) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+            }
+            for write in [
+                "INSERT INTO o VALUES (201, '9', 0), (202, '10', 0)",
+                "UPDATE o SET v = 1000 WHERE id IN (8, 9)",
+                "UPDATE c SET r = 'x' WHERE r IN ('r9', 'r10')",
+                "DELETE FROM o WHERE k IN ('9', '10', '1')",
+            ] {
+                run(write).await;
+                for (name, sql) in views {
+                    let of = |rows: &str| format!("SELECT * FROM {rows} ORDER BY 1, 2, 3");
+                    let want = run(&of(&format!("({sql}) AS q"))).await;
+                    tasks_until(&app, &node, &of(name), &want).await;
+                }
+            }
+        }
+        .await
+    }
+
     /// A kept view of first rows puts them in its query's order as rows are added: a jsonb by its value (100 before 18, which its
     /// text puts first), an interval by its length (36 hours past a day, which its fields put first).
     #[tokio::test]
@@ -10452,6 +10491,7 @@ mod tests {
             if run_sql(app, node, sql).await.unwrap() == want {
                 return;
             }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await; // (a run that the node began by itself is waited for)
         }
         panic!("{sql} never answered {want:?}: {:?}", run_sql(app, node, sql).await.unwrap());
     }
@@ -17920,7 +17960,7 @@ mod tests {
             run("CREATE TABLE t (g BIGINT, d DATE, x BIGINT NOT NULL)").await;
             run("INSERT INTO t SELECT CASE WHEN value % 997 = 0 THEN NULL ELSE value * 7919 % 4000 END, DATE '2026-01-01' + (value / 80)::INT, value % 100 FROM range(8000)").await;
             let views = [
-                ("adds", "SELECT g, count(*) AS n, sum(x) AS s, avg(x) AS a, sum(x::DECIMAL(12,2) + 0.5) AS dec FROM t GROUP BY g"),
+                ("adds", "SELECT g, count(*) AS n, sum(x) AS s, sum(2 * x) AS a, sum(x::DECIMAL(12,2) + 0.5) AS dec FROM t GROUP BY g"),
                 ("tops", "SELECT g, count(*) AS n, sum(x) AS s, min(x) AS a, max(x) AS dec FROM t GROUP BY g"),
                 ("days", "SELECT d AS g, count(*) AS n, sum(x) AS s, sum(g) AS a, count(g) AS dec FROM t GROUP BY d"),
                 // (keys that are no whole number, ADR-149: a text, and two columns, a NULL in either)
@@ -18021,8 +18061,9 @@ mod tests {
                 }
             }
             let told = async |sql: &str| datafusion::physical_plan::displayable(plan(sql, false).await.0.as_ref()).indent(false).to_string();
-            for (name, marked, apart) in [("adds", false, true), ("tops", true, true), ("days", true, false), ("names", true, true), ("pairs", false, true)] { // (`days` has few rows)
-                assert_eq!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().unwrap().resets, marked, "{name}");
+            // (`days` has few rows; `pairs` has an average, whose parts are DOUBLEs: it may be marked, and no group of it was worked out again)
+            for (name, may, marked, apart) in [("adds", false, false, true), ("tops", true, true, true), ("days", true, true, false), ("names", true, true, true), ("pairs", true, false, true)] {
+                assert_eq!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().unwrap().resets, may, "{name}");
                 let shown = told(&format!("SELECT sum(s) FROM {name}")).await;
                 assert!(shown.contains("newer=") == apart && shown.contains("shared=") == apart && shown.contains("past its markers") == marked, "{name}: {shown}");
             }
@@ -18103,6 +18144,72 @@ mod tests {
             let told = crate::ext::scope(true, run_sql(&app, &node, &format!("EXPLAIN ANALYZE {sql}"))).await.unwrap();
             std::fs::remove_file(at).ok();
             assert!(read.captures_iter(&told).all(|c| c[1].parse::<f64>().unwrap() * if c.get(2).is_some() { 1e3 } else { 1.0 } < 60_000.0), "{told}");
+        }
+        .await
+    }
+
+    /// Found by making every query of the forms' records a view (12-26): one whose HAVING, answers or ORDER BY ask a subquery was kept from
+    /// each change, and no read could finish it; and a sum, an average or a variance that met a NaN or an infinity stayed one when that row was
+    /// changed or deleted, in the view and in one that follows it. One that met a value beside which the others round away lost them with it.
+    /// And one whose GROUP BY names a key twice was kept a row a write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn views_beside_a_subquery_or_a_nan_answer_as_their_queries() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE t (g INT, x INT, y DOUBLE, z DOUBLE NOT NULL DEFAULT 0.75)").await;
+            run("CREATE TABLE lim (least INT)").await;
+            run("INSERT INTO lim VALUES (3)").await;
+            run("INSERT INTO t VALUES (1, 1, 1), (1, 5, 2.5), (2, 3, 'NaN'), (2, 7, 4), (3, NULL, 'inf'), (3, 2, 8), (4, 2, NULL)").await;
+            let views = [
+                ("having", "SELECT g, max(x) AS m FROM t GROUP BY g HAVING max(x) > (SELECT min(least) FROM lim)"),
+                ("among", "SELECT g, count(*) AS n FROM t GROUP BY g HAVING max(x) IN (SELECT x FROM t WHERE g = 2) OR EXISTS (SELECT 1 FROM lim WHERE least > 100)"),
+                ("beside", "SELECT g, sum(x) + (SELECT max(least) FROM lim) AS s FROM t GROUP BY g"),
+                ("floats", "SELECT g, count(*) AS n, sum(y) AS s, avg(y) AS a, stddev(y) AS d FROM t GROUP BY g"),
+                ("grown", "SELECT count(*) AS n, sum(s) AS s FROM floats"),
+                ("shown", "SELECT g, s * 2 AS twice FROM floats"),
+                ("mean", "SELECT g, count(*) AS n, avg(y) AS a FROM t GROUP BY g"),
+                ("spread", "SELECT g, count(*) AS n, var_pop(y) AS d FROM t GROUP BY g"),
+                ("total", "SELECT g, count(*) AS n, sum(z) AS s FROM t GROUP BY g"),
+            ];
+            for (name, query) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
+                filled(&app, name).await;
+            }
+            let queries = |name: &str, query: &str| match name {
+                "grown" | "shown" => query.replace("floats", &format!("({})", views[3].1)),
+                _ => query.to_string(),
+            };
+            for write in [
+                "UPDATE t SET y = 1 WHERE g = 2 AND x = 3",
+                "DELETE FROM t WHERE g = 3 AND x IS NULL",
+                "INSERT INTO t VALUES (4, 9, '-inf'), (4, 9, 'inf'), (5, 7, 'NaN')",
+                "UPDATE lim SET least = 6",
+                "DELETE FROM t WHERE g = 4 AND x = 9",
+                "INSERT INTO lim VALUES (200)",
+                "DELETE FROM t WHERE g = 5",
+                "INSERT INTO t VALUES (1, 9, 1e16, 1e16), (1, 9, 1e40, 1e40)",
+                "DELETE FROM t WHERE x = 9 AND y = 1e40",
+                "INSERT INTO t VALUES (2, 9, 1e200, 1), (2, 9, 3, 2)",
+                "DELETE FROM t WHERE x = 9",
+                "UPDATE t SET y = y + 1, x = x + 1",
+            ] {
+                run(write).await;
+                for (name, query) in views {
+                    let want = run(&format!("SELECT * FROM ({}) q ORDER BY ALL", queries(name, query))).await;
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    loop {
+                        app.run_tasks().await;
+                        let got = run(&format!("SELECT * FROM {name} ORDER BY ALL")).await;
+                        if got == want {
+                            break;
+                        }
+                        assert!(std::time::Instant::now() < until, "{name} after {write}: {got:?}, not {want:?}");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+            }
         }
         .await
     }
