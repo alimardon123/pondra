@@ -3391,9 +3391,15 @@ impl OptimizerRule for JoinOrder {
         Some(ApplyOrder::TopDown)
     }
 
-    fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+    fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         let LogicalPlan::Join(top) = &plan else { return Ok(Transformed::no(plan)) };
         let (equality, constraint) = (top.null_equality, top.join_constraint);
+        // A chain of joins is weighed once, here, and the rule goes on to its inputs: the joins under the topmost one were each
+        // taken apart and weighed as a chain of their own, TPC-DS q64's 18 tables 16 times.
+        let settled = |plan| -> Result<Transformed<LogicalPlan>> {
+            let mapped = below_joins(plan, equality, &mut |p| plans_down(p, &mut |p| self.rewrite(p, config)))?;
+            Ok(Transformed { tnr: TreeNodeRecursion::Jump, ..mapped })
+        };
         if !flat(top, equality) {
             return Ok(Transformed::no(plan));
         }
@@ -3418,30 +3424,37 @@ impl OptimizerRule for JoinOrder {
         let inputs: Vec<Weighed> = sizes.iter().map(|s| places.weighed(s)).collect();
         let on: Vec<Key> = keys.iter().map(|k| places.key(k)).collect();
         // Both costed the same way.
-        let Some((_, was)) = as_written(&plan, equality, &places, &mut inputs.iter()) else { return Ok(Transformed::no(plan)) };
-        let mut starts = asked.clone();
-        starts.sort_by_key(|&i| (sizes[i].rows, i)); // (ties: the smallest first, as before)
-        let search = |sooner: bool| {
-            starts.iter().fold(None, |best: Option<(u64, Vec<usize>)>, &first| {
-                let most = best.as_ref().map_or(u64::MAX, |(cost, _)| *cost);
-                cheapest(&inputs, &on, &sides, first, most, sooner).or(best)
-            })
-        };
-        let Some(best) = search(false) else { return Ok(Transformed::no(plan)) };
-        // (the joins on several keys sooner: TPC-DS q25 and q85; less than a tenth cheaper is no more than the estimates' own error, and
-        // q29 started from its sales' month in place of its returns' for 0.3%)
-        let several = (1..sides.len()).any(|k| sides[k].is_some_and(|(a, b)| sides[..k].iter().flatten().any(|&s| s == (a, b) || s == (b, a))));
-        let sooner = several.then(|| search(true)).flatten().filter(|(cost, _)| *cost as f64 * 1.1 <= best.0 as f64);
-        let (now, order) = sooner.unwrap_or(best);
-        if crate::env::is_set("PONDRA_DEBUG_JOIN_ORDER") {
-            let named: Vec<String> = leaves.iter().zip(&sizes).map(|(l, s)| format!("{} ({} rows{})", l.display(), s.rows, if s.learned { ", learned" } else { "" })).collect();
-            eprintln!("join order: as written {was} rows moved, {now} in the order {order:?} of {named:?}");
-        }
+        let mut steps = vec![];
+        let Some((_, was)) = as_written(&plan, equality, &places, &mut inputs.iter(), &mut steps) else { return Ok(Transformed::no(plan)) };
         // Counts are trusted more than bounds: where every input's rows are a share a run measured,
         // 1.2 times cheaper is enough (ADR-050 §3).
-        let margin = if sizes.iter().all(|s| s.learned) { (margin() as f64).min(1.2) } else { margin() as f64 };
-        if order == asked || now as f64 * margin >= was as f64 {
-            return Ok(Transformed::no(plan));
+        let margin = |among: &[usize]| if among.iter().all(|&i| sizes[i].learned) { (margin() as f64).min(1.2) } else { margin() as f64 };
+        let several = (1..sides.len()).any(|k| sides[k].is_some_and(|(a, b)| sides[..k].iter().flatten().any(|&s| s == (a, b) || s == (b, a))));
+        let cheaper = |among: &[usize], was: u64| best_order(&inputs, &on, &sides, among, several, (was as f64 / margin(among)).ceil() as u64);
+        let found = cheaper(&asked, was);
+        if crate::env::is_set("PONDRA_DEBUG_JOIN_ORDER") {
+            let named: Vec<String> = leaves.iter().zip(&sizes).map(|(l, s)| format!("{} ({} rows{})", l.display(), s.rows, if s.learned { ", learned" } else { "" })).collect();
+            let now = match &found {
+                Some(order) => format!("{} in the order {:?}", order.last().map_or(0, |s| s.1), order.iter().map(|s| s.0).collect::<Vec<_>>()),
+                None => "none much cheaper".to_string(),
+            };
+            eprintln!("join order: as written {was} rows moved, {now} of {named:?}");
+        }
+        let deep = left_deep(&plan, equality);
+        let Some(mut order) = found.or_else(|| deep.then(|| asked.iter().copied().zip(std::iter::once(0).chain(steps)).collect())) else {
+            return Ok(Transformed::no(plan)); // (as written, and a tree of its own: the joins in it are weighed by themselves)
+        };
+        // The first inputs of a chain may have a much better order among themselves than the best of the whole starts with: that
+        // one was picked by its sum, most of which can be the last input's rows.
+        for n in (3..order.len()).rev() {
+            let among: Vec<usize> = order[..n].iter().map(|s| s.0).collect();
+            if let Some(better) = cheaper(&among, order[n - 1].1) {
+                order.splice(..n, better);
+            }
+        }
+        let order: Vec<usize> = order.into_iter().map(|s| s.0).collect();
+        if deep && order == asked {
+            return settled(plan);
         }
         // Rebuilt left-deep in that order: each join takes the keys that connect its input to what
         // is built, and every condition that can be evaluated by then.
@@ -3467,14 +3480,16 @@ impl OptimizerRule for JoinOrder {
         // so nothing is ever dropped; the next pass pushes it back down. An implied one no join
         // took is already said by the written ones.
         filters.extend(keys.iter().zip(&used).take(written).filter(|(_, &u)| !u).map(|((l, r), _)| l.clone().eq(r.clone())));
+        let mut left = settled(left)?;
         let schema = Arc::clone(plan.schema());
-        if left.schema() != &schema {
-            left = LogicalPlan::Projection(Projection::new_from_schema(Arc::new(left), schema)); // (the columns as the query had them)
+        if left.data.schema() != &schema {
+            left.data = LogicalPlan::Projection(Projection::new_from_schema(Arc::new(left.data), schema)); // (the columns as the query had them)
         }
         if let Some(rest) = conjunction(filters) {
-            left = LogicalPlan::Filter(Filter::try_new(rest, Arc::new(left))?);
+            left.data = LogicalPlan::Filter(Filter::try_new(rest, Arc::new(left.data))?);
+            left.tnr = TreeNodeRecursion::Continue; // (a subquery in it is still to be looked at)
         }
-        Ok(Transformed::yes(left))
+        Ok(Transformed { transformed: true, ..left })
     }
 }
 
@@ -3495,6 +3510,23 @@ pub(crate) fn flatten(plan: &LogicalPlan, equality: NullEquality, leaves: &mut V
             flatten(&j.right, equality, leaves, keys, filters);
         }
         _ => leaves.push(plan.clone()),
+    }
+}
+
+/// The inputs `flatten` finds in `plan`, each given to `f`, and so is each subquery in the joins' own expressions.
+fn below_joins(plan: LogicalPlan, equality: NullEquality, f: &mut PlanStep) -> Result<Transformed<LogicalPlan>> {
+    match &plan {
+        LogicalPlan::Join(j) if flat(j, equality) => subqueries_mapped(plan, f)?.transform_sibling(|p| inputs_mapped(p, &mut |p| below_joins(p, equality, f))),
+        _ => f(plan),
+    }
+}
+
+/// Whether each join `flatten` takes apart has one input on its right, not a join of several: the inputs' order says the whole tree.
+fn left_deep(plan: &LogicalPlan, equality: NullEquality) -> bool {
+    let joins = |p: &LogicalPlan| matches!(p, LogicalPlan::Join(j) if flat(j, equality));
+    match plan {
+        LogicalPlan::Join(j) if joins(plan) => !joins(&j.right) && left_deep(&j.left, equality),
+        _ => true,
     }
 }
 
@@ -3787,11 +3819,18 @@ fn key_values(a: &Weighed, b: &Weighed, (l, r): Key) -> (f64, f64) {
 /// go together (lineitem's part and supplier are partsupp's key), and multiplied they made TPC-H q9
 /// start by joining partsupp to all of lineitem, as if 2,400 rows came out (6 million do).
 fn join_rows(a: &Weighed, b: &Weighed, on: &[Key]) -> u64 {
+    rows_met(a, b, on.iter().fold(1.0, |most, &key| most_values(most, a, b, key))) // (a cross join's: as if on one value)
+}
+
+/// The more of `most` and the values either side of a join key counts.
+fn most_values(most: f64, a: &Weighed, b: &Weighed, key: Key) -> f64 {
+    let (da, db) = key_values(a, b, key);
+    most.max(da).max(db)
+}
+
+/// How many rows a join of `a` and `b` leaves whose widest key has so many values.
+fn rows_met(a: &Weighed, b: &Weighed, widest: f64) -> u64 {
     let (ra, rb) = (a.rows.max(1) as f64, b.rows.max(1) as f64);
-    if on.is_empty() {
-        return (ra * rb).min(u64::MAX as f64) as u64; // a cross join
-    }
-    let widest = on.iter().map(|&key| key_values(a, b, key)).fold(1.0, |most: f64, (da, db)| most.max(da).max(db));
     (ra * rb / widest).max(1.0).min(u64::MAX as f64) as u64
 }
 
@@ -3814,64 +3853,92 @@ fn reads(leaves: &[LogicalPlan], keys: &[(Expr, Expr)], all: &DFSchema) -> Optio
     Some(keys.iter().map(|(l, r)| Some((side(l)?, side(r)?)).filter(|_| l.get_type(all).is_ok_and(|t| can_hash(&t)))).collect())
 }
 
-/// The keys that join input `i` to the inputs in `built`, each written (built side, `i`'s side), as
+/// The keys that join one more input to the inputs in `built`: which input that is, and the key written (built side, its side), as
 /// `connect` finds them in the schemas.
-fn joining(keys: &[Key], sides: &[Option<(u64, u64)>], built: u64, i: usize) -> Vec<Key> {
-    let key = |(&(l, r), side): (&Key, &Option<(u64, u64)>)| match *side {
-        Some((a, b)) if a & !built == 0 && b == 1 << i => Some((l, r)),
-        Some((a, b)) if b & !built == 0 && a == 1 << i => Some((r, l)),
+fn joining<'a>(keys: &'a [Key], sides: &'a [Option<(u64, u64)>], built: u64) -> impl Iterator<Item = (usize, Key)> + 'a {
+    let one = move |side: u64| (side & built == 0 && side.is_power_of_two()).then(|| side.trailing_zeros() as usize);
+    keys.iter().zip(sides).filter_map(move |(&(l, r), side)| match (*side)? {
+        (a, b) if a & !built == 0 => one(b).map(|i| (i, (l, r))),
+        (a, b) if b & !built == 0 => one(a).map(|i| (i, (r, l))),
         _ => None,
-    };
-    keys.iter().zip(sides).filter_map(key).collect()
+    })
 }
 
-/// The rows a join on `on` that is thought to leave `rows` of `built` ones is weighed by beside the other steps. One on several
+/// The rows a join on so many `keys` that is thought to leave `rows` of `built` ones is weighed by beside the other steps. One on several
 /// keys is counted by the widest of them (`join_rows`), which is the most it can leave: a sale's returns share its ticket and
 /// its item, so of 260,000 sales 9,500 had one, where the tickets alone say 310,000. So where it looks like twice the rows
 /// or fewer it counts as one that leaves them as they are, and goes before those that do: joined first, the names of the sales' items
 /// went through the returns' join with every sale (TPC-DS q25).
-fn at_most(rows: u64, built: u64, on: &[Key]) -> u64 {
-    if on.len() > 1 && rows / 2 <= built { rows.min(built) } else { rows }
+fn at_most(rows: u64, built: u64, keys: usize) -> u64 {
+    if keys > 1 && rows / 2 <= built { rows.min(built) } else { rows }
 }
 
-/// The order to join the inputs in, starting from `first`, each time the input that leaves the
-/// fewest rows, and what it costs: the rows every step leaves, added up. None where a step has
-/// nothing to join on (a cross join the query asked for: not an order worth trusting), or once it
-/// costs `most` or more. With `sooner`, a join on several keys is weighed by what it surely leaves (`at_most`).
-fn cheapest(inputs: &[Weighed], keys: &[Key], sides: &[Option<(u64, u64)>], first: usize, most: u64, sooner: bool) -> Option<(u64, Vec<usize>)> {
-    let mut todo: Vec<usize> = (0..inputs.len()).filter(|&i| i != first).collect();
-    todo.sort_by_key(|&i| (inputs[i].rows, i));
-    let (mut order, mut built, mut mask, mut cost) = (vec![first], inputs[first].clone(), 1u64 << first, 0u64);
+/// An order to join some inputs in, each with what the steps down to it cost: the rows every one of them leaves, added up.
+type Steps = Vec<(usize, u64)>;
+
+/// The cheapest order of the inputs `among` that `cheapest` finds, begun from each of them in turn; None where none costs less than `under`.
+fn best_order(inputs: &[Weighed], keys: &[Key], sides: &[Option<(u64, u64)>], among: &[usize], several: bool, under: u64) -> Option<Steps> {
+    let mut starts = among.to_vec();
+    starts.sort_by_key(|&i| (inputs[i].rows, i)); // (ties: the smallest first)
+    let cost = |order: &Steps| order.last().map_or(0, |s| s.1);
+    let search = |sooner: bool| {
+        starts.iter().fold(None, |best: Option<Steps>, &first| {
+            let most = best.as_ref().map_or(under, cost);
+            cheapest(inputs, keys, sides, (first, &starts), most, sooner).or(best)
+        })
+    };
+    let best = search(false);
+    // (the joins on several keys sooner: TPC-DS q25 and q85; less than a tenth cheaper is no more than the estimates' own error, and
+    // q29 started from its sales' month in place of its returns' for 0.3%)
+    let most = best.as_ref().map_or(under, cost) as f64;
+    several.then(|| search(true)).flatten().filter(|s| cost(s) as f64 * 1.1 <= most).or(best)
+}
+
+/// The order to join the inputs in, starting from `first`, each time the one of the others that leaves the
+/// fewest rows. None where a step has nothing to join on (a cross join the query asked for: not an order worth
+/// trusting), or once it costs `most` or more. With `sooner`, a join on several keys is weighed by what it surely leaves (`at_most`).
+fn cheapest(inputs: &[Weighed], keys: &[Key], sides: &[Option<(u64, u64)>], (first, others): (usize, &[usize]), most: u64, sooner: bool) -> Option<Steps> {
+    let mut todo: Vec<usize> = others.iter().copied().filter(|&i| i != first).collect();
+    let (mut order, mut built, mut mask, mut cost) = (vec![(first, 0)], inputs[first].clone(), 1u64 << first, 0u64);
+    let mut met = vec![(0usize, 1f64); inputs.len()];
     while !todo.is_empty() {
-        let steps = todo.iter().enumerate().map(|(at, &i)| (at, joining(keys, sides, mask, i))).filter(|(_, on)| !on.is_empty());
-        let weight = |rows: u64, on: &[Key]| if sooner { (at_most(rows, built.rows, on), on.len() == 1) } else { (rows, false) };
-        let (rows, at, on) = steps.map(|(at, on)| (join_rows(&built, &inputs[todo[at]], &on), at, on)).min_by_key(|(rows, at, on)| (weight(*rows, on), *at))?;
+        // (one pass over the keys for every input still to come: how many join it to what is built, and the values of the widest)
+        met.fill((0, 1.0));
+        for (i, key) in joining(keys, sides, mask) {
+            met[i] = (met[i].0 + 1, most_values(met[i].1, &built, &inputs[i], key));
+        }
+        let weight = |rows: u64, keys: usize| if sooner { (at_most(rows, built.rows, keys), keys == 1) } else { (rows, false) };
+        let steps = todo.iter().enumerate().filter(|(_, &i)| met[i].0 > 0).map(|(at, &i)| (at, rows_met(&built, &inputs[i], met[i].1), met[i].0));
+        let (_, at, rows) = steps.map(|(at, rows, keys)| (weight(rows, keys), at, rows)).min()?;
         cost = cost.saturating_add(rows);
         if cost >= most {
             return None;
         }
         let i = todo.remove(at);
+        let on: Vec<Key> = joining(keys, sides, mask).filter(|(j, _)| *j == i).map(|(_, key)| key).collect();
         (built, mask) = (joined(built, &inputs[i], &on, rows), mask | 1 << i);
-        order.push(i);
+        order.push((i, cost));
     }
-    Some((cost, order))
+    Some(order)
 }
 
 /// What the tree as the query wrote it costs, and how big its result is — the shape it has, which
 /// may be deeper than left-deep. The order this rule picks has to beat this to be worth it. (`inputs`:
-/// in the order `flatten` finds them.)
-fn as_written(plan: &LogicalPlan, equality: NullEquality, places: &Places, inputs: &mut std::slice::Iter<Weighed>) -> Option<(Weighed, u64)> {
+/// in the order `flatten` finds them. `steps`: each join's cost with those under it, the lowest first.)
+fn as_written(plan: &LogicalPlan, equality: NullEquality, places: &Places, inputs: &mut std::slice::Iter<Weighed>, steps: &mut Vec<u64>) -> Option<(Weighed, u64)> {
     let j = match plan {
         LogicalPlan::Join(j) if flat(j, equality) => j,
         _ => return inputs.next().map(|s| (s.clone(), 0)),
     };
-    let ((l, cl), (r, cr)) = (as_written(&j.left, equality, places, inputs)?, as_written(&j.right, equality, places, inputs)?);
+    let ((l, cl), (r, cr)) = (as_written(&j.left, equality, places, inputs, steps)?, as_written(&j.right, equality, places, inputs, steps)?);
     let on: Vec<Key> = equalities(j).0.iter().map(|k| places.key(k)).collect();
     if on.is_empty() {
         return None;
     }
     let rows = join_rows(&l, &r, &on);
-    Some((joined(l, &r, &on, rows), cl.saturating_add(cr).saturating_add(rows)))
+    let cost = cl.saturating_add(cr).saturating_add(rows);
+    steps.push(cost);
+    Some((joined(l, &r, &on, rows), cost))
 }
 
 /// The keys that join `right` to what is built, each written (built side, right side) and with
@@ -5101,29 +5168,75 @@ mod tests {
         }
     }
 
+    /// A `Counted` of so many rows, each column's name, distinct values and greatest value given.
+    fn counted(rows: usize, columns: &[(&str, usize, i64)]) -> Arc<Counted> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::{stats::Precision, ColumnStatistics, ScalarValue, Statistics};
+        let schema = Arc::new(Schema::new(columns.iter().map(|c| Field::new(c.0, DataType::Int64, false)).collect::<Vec<_>>()));
+        let column = |&(_, distinct, most): &(&str, usize, i64)| ColumnStatistics {
+            distinct_count: Precision::Inexact(distinct),
+            min_value: Precision::Inexact(ScalarValue::Int64(Some(0))),
+            max_value: Precision::Inexact(ScalarValue::Int64(Some(most))),
+            ..ColumnStatistics::new_unknown()
+        };
+        let stats = Statistics { num_rows: Precision::Inexact(rows), total_byte_size: Precision::Absent, column_statistics: columns.iter().map(column).collect() };
+        Arc::new(Counted(schema, stats))
+    }
+
+    /// `sql`'s joins as `JoinOrder` leaves them: its tables in their order, whether it changed anything, and the step it gives back.
+    async fn ordered(ctx: &datafusion::prelude::SessionContext, sql: &str) -> Result<(Vec<String>, bool, LogicalPlan)> {
+        let mut plan = ctx.state().create_logical_plan(sql).await?;
+        while !matches!(plan, LogicalPlan::Join(_)) {
+            plan = plan.inputs()[0].clone();
+        }
+        let out = JoinOrder.rewrite(plan, &datafusion::optimizer::OptimizerContext::new())?;
+        assert_eq!(out.tnr, TreeNodeRecursion::Jump, "it has gone to the inputs itself: {}", out.data);
+        let tables = out.data.display_indent().to_string().lines().filter_map(|l| l.trim().strip_prefix("TableScan: ").map(str::to_string)).collect();
+        Ok((tables, out.transformed, out.data))
+    }
+
+    /// A chain of joins is put in its order once, and the rule goes on to its inputs by itself: a chain in one of them is ordered
+    /// too. One in that order already is left as it is, the same way.
+    #[tokio::test]
+    async fn a_chain_of_joins_is_ordered_once_and_so_is_one_below_it() -> Result<()> {
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.register_table("big", counted(1_000_000, &[("a", 1_000, 1_000), ("b", 1_000_000, 1_000_000)]))?;
+        ctx.register_table("mid", counted(100_000, &[("a", 1_000, 1_000)]))?;
+        ctx.register_table("small", counted(10, &[("b", 10, 10)]))?;
+        let below = "SELECT x.b FROM big x JOIN mid y ON x.a = y.a JOIN small z ON x.b = z.b GROUP BY x.b";
+        let sql = format!("SELECT * FROM big JOIN mid ON big.a = mid.a JOIN small ON big.b = small.b JOIN ({below}) g ON g.b = big.b");
+        let (order, changed, plan) = ordered(&ctx, &sql).await?;
+        assert!(changed && order == ["small", "big", "small", "big", "mid", "mid"], "{plan}");
+        let joins = plan.inputs()[0].clone();
+        let again = JoinOrder.rewrite(joins, &datafusion::optimizer::OptimizerContext::new())?;
+        assert_eq!((again.transformed, again.tnr), (false, TreeNodeRecursion::Jump), "{}", again.data);
+        Ok(())
+    }
+
+    /// The first inputs of a chain are ordered among themselves where the whole of it is not worth another order: the last join's
+    /// rows, the same in each, are most of what any of them costs.
+    #[tokio::test]
+    async fn the_first_joins_of_a_chain_are_ordered_whatever_the_last_one_costs() -> Result<()> {
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.register_table("t0", counted(4_163, &[("a", 954, 1_000)]))?;
+        ctx.register_table("t1", counted(530_387, &[("a", 848, 1_000), ("b", 8_275, 10_000), ("c", 2_031, 3_000)]))?;
+        ctx.register_table("t2", counted(11, &[("b", 6, 10_000)]))?;
+        ctx.register_table("t3", counted(388_700, &[("c", 58, 3_000)]))?;
+        let (order, changed, plan) = ordered(&ctx, "SELECT * FROM t0 JOIN t1 ON t0.a = t1.a JOIN t2 ON t1.b = t2.b JOIN t3 ON t1.c = t3.c").await?;
+        assert!(changed && order == ["t2", "t1", "t0", "t3"], "{plan}");
+        Ok(())
+    }
+
     /// TPC-DS q64's `cs_ui`, its catalog sales grouped by item, joined to the 72 items of a price and colour: the items'
     /// keys (`GroupOnlyJoined`) go down through the grouping's projection and join to the sales table, which they cut to
     /// fewer rows than the returns joined to it (`SemiJoinDown`'s `cuts`), not over the join of all 1.4 million returns.
     /// Keys that keep many items stay over the join, as before, and those of most items are left out.
     #[tokio::test]
     async fn a_few_keys_cut_a_big_table_before_its_join() -> Result<()> {
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::common::{stats::Precision, ColumnStatistics, ScalarValue, Statistics};
-        let table = |rows: usize, columns: &[(&str, usize, i64)]| {
-            let schema = Arc::new(Schema::new(columns.iter().map(|c| Field::new(c.0, DataType::Int64, false)).collect::<Vec<_>>()));
-            let column = |&(_, distinct, most): &(&str, usize, i64)| ColumnStatistics {
-                distinct_count: Precision::Inexact(distinct),
-                min_value: Precision::Inexact(ScalarValue::Int64(Some(0))),
-                max_value: Precision::Inexact(ScalarValue::Int64(Some(most))),
-                ..ColumnStatistics::new_unknown()
-            };
-            let stats = Statistics { num_rows: Precision::Inexact(rows), total_byte_size: Precision::Absent, column_statistics: columns.iter().map(column).collect() };
-            Arc::new(Counted(schema, stats))
-        };
         let ctx = session();
-        ctx.register_table("sales", table(14_400_000, &[("s_item", 102_000, 102_000), ("s_order", 1_600_000, 1_600_000), ("s_price", 1_000, 1_000)]))?;
-        ctx.register_table("returns", table(1_440_000, &[("r_item", 102_000, 102_000), ("r_order", 1_440_000, 1_600_000), ("r_cash", 1_000, 1_000)]))?;
-        ctx.register_table("items", table(102_000, &[("i_item", 102_000, 102_000), ("i_price", 100, 99)]))?;
+        ctx.register_table("sales", counted(14_400_000, &[("s_item", 102_000, 102_000), ("s_order", 1_600_000, 1_600_000), ("s_price", 1_000, 1_000)]))?;
+        ctx.register_table("returns", counted(1_440_000, &[("r_item", 102_000, 102_000), ("r_order", 1_440_000, 1_600_000), ("r_cash", 1_000, 1_000)]))?;
+        ctx.register_table("items", counted(102_000, &[("i_item", 102_000, 102_000), ("i_price", 100, 99)]))?;
         // (the table the items' keys probe: the input of the semi join that reads them)
         let probed = |plan: &LogicalPlan| {
             let mut probed = None;
@@ -5163,7 +5276,7 @@ mod tests {
         assert!(probed(&more).is_none(), "{}", more.display_indent());
         // (TPC-DS q14's `cross_items`: of a DISTINCT that shows only items, a year's orders cut the sales before the join with every
         // item, which then only asks which items were sold)
-        ctx.register_table("orders", table(1_600_000, &[("o_order", 1_600_000, 1_600_000), ("o_year", 5, 5)]))?;
+        ctx.register_table("orders", counted(1_600_000, &[("o_order", 1_600_000, 1_600_000), ("o_year", 5, 5)]))?;
         let sold = ctx.sql("SELECT DISTINCT i_price FROM sales, items, orders WHERE s_item = i_item AND s_order = o_order AND o_year = 3").await?.into_optimized_plan()?;
         let text = sold.display_indent().to_string();
         assert!(!text.contains("Inner Join") && text.matches("Semi Join").count() == 2, "{text}");
