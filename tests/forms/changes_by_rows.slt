@@ -26,7 +26,7 @@ statement ok
 UPDATE cb SET q = c.n * 5 FROM (SELECT g AS n FROM generate_series(1, 2) AS g) AS c WHERE cb.id = c.n
 
 query TTTT
-SELECT * FROM cb ORDER BY id
+SELECT id, q, s, at::TEXT FROM cb ORDER BY id
 ----
 1 5 a 2026-01-01 00:00:00
 2 10 b 2026-01-01 00:00:00
@@ -48,7 +48,7 @@ statement ok
 UPDATE cb SET q = DEFAULT, s = upper(cb.s || v.s) FROM (VALUES (5, 'x'), (6, 'y')) AS v (id, s) WHERE cb.id = v.id
 
 query TTTT
-SELECT * FROM cb ORDER BY id
+SELECT id, q, s, at::TEXT FROM cb ORDER BY id
 ----
 1 5 a 2026-01-01 00:00:00
 2 0 b 2026-01-01 00:00:00
