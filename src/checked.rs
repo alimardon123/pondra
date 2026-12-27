@@ -1470,6 +1470,7 @@ pub(crate) mod tests {
             (format!("SELECT x - 1, i - 1, k * 3 FROM {big}"), "9223372036854775806,2147483646,3"),
             ("SELECT CASE WHEN k > 1 THEN 9223372036854775807 + 1 ELSE 0 END FROM (VALUES (1)) v(k)".to_string(), "0"),
             ("SELECT 1 + 2, sum(x), sum(x + 1) FROM (VALUES (1), (2)) v(x)".to_string(), "3,3,5"),
+            ("SELECT sum(d + 0.5), sum(d + 1.5) FROM (VALUES (CAST(10.50 AS DECIMAL(15, 2))), (2.25)) v(d)".to_string(), "13.75,15.75"),
             ("SELECT sum(DISTINCT x), count(DISTINCT k) FROM (VALUES (1, 1), (1, 2), (2, 2)) v(x, k)".to_string(), "3,2"),
             // (a sum past BIGINT's range on its way that ends in it answers, in any order: only the answer is checked)
             ("SELECT sum(x) FROM (VALUES (9223372036854775807), (1), (-5)) v(x)".to_string(), "9223372036854775803"),
