@@ -249,7 +249,7 @@ async fn answers(lake: &Arc<Lake>, n: &Named, kind: Kind, keys: &[Option<String>
 }
 
 /// Takes `key` at `level` for session `n`. A lock the session has is counted again at once; else it is asked of the lake's
-/// leader (`locks::take_at`), with the owner of its own, which is kept as the lock's place (`One`) before the wait, so one that
+/// leader (`locks::ask_at`), with the owner of its own, which is kept as the lock's place (`One`) before the wait, so one that
 /// fails or is cancelled lets go.
 async fn take(lake: &Arc<Lake>, n: &Named, key: &str, level: Level, wait: Option<Duration>) -> Result<()> {
     let (name, asking) = n.at.with(&n.name, false, |x| Ok(x.advisory.party()))?; // (makes the session where it wasn't kept yet)
@@ -265,7 +265,7 @@ async fn take(lake: &Arc<Lake>, n: &Named, key: &str, level: Level, wait: Option
         let owner = format!("{party}/{}", uuid::Uuid::new_v4().simple());
         let mut one = One { place: Some((Arc::downgrade(lake), leader.clone(), owner.clone())), session: 0, txn: false }; // (before the wait: one that fails or is cancelled lets go)
         // (`rests`: a wait keeps none of the node's query turns, or sixteen waiters would keep the holder's own unlock out)
-        crate::app::rests(crate::locks::take_at(lake, leader.as_ref().map(|(a, _)| a.as_str()), &owner, &[key.to_string()], wait, None)).await?;
+        crate::app::rests(crate::locks::ask_at(lake, leader.as_ref().map(|(a, _)| a.as_str()), crate::locks::Req::take(&owner, &[key.to_string()], wait, None))).await?;
         one.more(level);
         n.at.advisory(&n.name, |x| x.locks.insert(key.to_string(), one)).context("the session ended while it waited for the lock")?; // (ended: `one` goes with the closure)
     }
