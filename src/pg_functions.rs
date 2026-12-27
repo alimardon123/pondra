@@ -640,7 +640,8 @@ fn moments(value: &ColumnarValue, want: &DataType) -> Result<Option<ColumnarValu
     }
     const Y2000: i64 = 946_684_800;
     let far = |s: &dyn std::fmt::Display| refused("22008", format!("timestamp out of range: {s} seconds after 1970 are past the years a timestamp has"));
-    let held = |micros: &i64| chrono::DateTime::from_timestamp_micros(*micros).is_some();
+    let years = chrono::DateTime::<chrono::Utc>::MIN_UTC.timestamp_micros()..=chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_micros();
+    let held = |micros: &i64| years.contains(micros);
     let numbers = value.to_array(1)?;
     let moments = match number.is_integer() {
         true => cast(&numbers, &DataType::Int64)?.as_primitive::<Int64Type>().try_unary::<_, TimestampMicrosecondType, _>(|s| s.checked_mul(1_000_000).filter(held).ok_or_else(|| far(&s)))?,
