@@ -1812,6 +1812,57 @@ mod tests {
         assert_eq!(read("t".into()).await, is(9, 9), "another table by its name");
     }
 
+    /// A read lists the changes since the last list alone, wherever they lie by now (invariant 658): over changes in any order, with
+    /// their log folded into files, purged, or read first as of a moment past, each read gives the rows a map of them holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_changed_tables_list_grows_with_its_changes() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        let run = |sql: String| { let (app, node) = (&app, &node); async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) } };
+        let is = |rows: &std::collections::BTreeMap<i64, i64>| format!("{} {} {}", rows.len(), rows.values().sum::<i64>(), rows.iter().map(|(id, n)| id * n % 97).sum::<i64>());
+        let read = |of: String| run(format!("SELECT count(*), sum(n), sum(id * n % 97) FROM {of}"));
+        run("CREATE TABLE t (id BIGINT, n BIGINT)".into()).await;
+        run("INSERT INTO t SELECT i, i FROM generate_series(1, 500) g(i)".into()).await;
+        let mut rows: std::collections::BTreeMap<i64, i64> = (1..=500).map(|i| (i, i)).collect();
+        let (mut past, mut next, mut seed) = (vec![], 501, 5u64);
+        let mut draw = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) % n) as i64
+        };
+        for round in 0..70 {
+            let (of, is_, by) = (2 + draw(40), draw(2), 1 + draw(9));
+            let hit = |id: &i64| id % of == is_;
+            match draw(9) {
+                0..4 => {
+                    run(format!("UPDATE t SET n = n + {by} WHERE id % {of} = {is_}")).await;
+                    rows.iter_mut().filter(|(id, _)| hit(id)).for_each(|(_, n)| *n += by);
+                }
+                4 => {
+                    let (of, is_) = (of * 5, is_ * 3);
+                    run(format!("DELETE FROM t WHERE id % {of} = {is_}")).await;
+                    rows.retain(|id, _| id % of != is_);
+                }
+                5 => {
+                    run(format!("INSERT INTO t SELECT i, {by} FROM generate_series({next}, {}) g(i)", next + 19)).await;
+                    rows.extend((next..next + 20).map(|i| (i, by)));
+                    next += 20;
+                }
+                6 | 7 => drop(app.tier_all(0).await.unwrap()),
+                _ => drop(run("CHECKPOINT".into()).await),
+            }
+            past.push((app.lake.visible(), is(&rows)));
+            if draw(3) == 0 {
+                let (at, was) = &past[past.len() - 1 - draw(past.len().min(6) as u64) as usize];
+                assert_eq!(&read(format!("t AT (VERSION => {at})")).await, was, "round {round}, as of {at}");
+            }
+            if draw(4) > 0 {
+                assert_eq!(read("t".into()).await, is(&rows), "round {round}");
+            }
+        }
+        assert_eq!(read("t".into()).await, is(&rows));
+        assert!(app.lake.state::<crate::old_rows::Kept>().unwrap().newest(&crate::sys::deleted("t")).is_some());
+    }
+
     /// A statement of several DDLs, sent again with its job, is done once, whether what it dropped is still gone or was made
     /// again. `DROP TABLE a, b` is one commit (`txn::kept_whole`), under the job's one mark. `DROP VIEW v, w` can't be kept until a
     /// commit, so each of its DDLs leaves its own mark, and neither answers the other; so do an ALTER's actions where one of them

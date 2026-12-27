@@ -833,7 +833,7 @@ async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
 }
 
 /// A changed table's old rows (`_row_id`, `_version`) from the changes after its last purge up to commit `at` (`{t}$deleted`'s
-/// files may be newer than the query's snapshot): the list its last read made, where nothing has come since (`old_rows::Kept`).
+/// files may be newer than the query's snapshot): those its last reads listed (`old_rows::Kept`), and what has come since.
 async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, at: u64, deleted: &TableMeta, scope: &crate::rights::Scope) -> Result<Arc<crate::old_rows::OldRows>> {
     use crate::sys::with_sys;
     use crate::text::{ROW_ID, VERSION};
@@ -843,39 +843,38 @@ async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, a
         return Ok(Default::default()); // (an empty one: none kept)
     }
     let (after, table) = (meta.purged(), crate::sys::deleted(name));
-    let within = col(VERSION).gt(lit(after as i64)).and(col(VERSION).lt_eq(lit(at as i64)));
+    let (kept, itself) = (lake.state::<crate::old_rows::Kept>()?, deleted.itself(&table));
+    let (listed, old) = kept.upto(&table, &itself, after, at).unwrap_or((after, Default::default()));
+    let within = col(VERSION).gt(lit(listed as i64)).and(col(VERSION).lt_eq(lit(at as i64)));
     let dmeta = with_sys(deleted);
     let files = crate::manifest::pruned(lake, &dmeta, None, &[within.clone()], &dmeta.schema()?).await?;
     let dmeta = { let mut entry = dmeta; entry.files = files; entry.sealed = None; entry };
-    let (form, keyed, sys) = log_form(&dmeta)?;
-    let log = tail_bounded(lake, &table, &dmeta, Some(at), keyed, sys, &form, None, true).await?.map(|(rows, ..)| rows).unwrap_or_default();
-    let of = crate::old_rows::Of {
-        table: deleted.itself(&table),
-        changes: after..at.min(dmeta.tiered),
-        files: dmeta.files.iter().map(|f| f.path.clone()).collect(),
-        rows: log.iter().map(|b| b.num_rows()).sum(),
+    let mut runs = match dmeta.files.is_empty() {
+        true => vec![],
+        false => raw(lake, ctx, &table, &dmeta, Some(dmeta.tiered), true, scope).await?.filter(within)?.select_columns(&[ROW_ID, "_old_version", VERSION])?.collect().await?,
     };
-    let kept = lake.state::<crate::old_rows::Kept>()?;
-    if let Some(old) = kept.get(&table, &of) {
-        return Ok(old);
-    }
-    let mut runs = log; // (as they lie: a plan of a few rows took longer than reading them)
-    if !dmeta.files.is_empty() {
-        runs.extend(raw(lake, ctx, &table, &dmeta, Some(dmeta.tiered), true, scope).await?.filter(within)?.select_columns(&[ROW_ID, "_old_version", VERSION])?.collect().await?);
-    }
-    let mut out = Vec::with_capacity(runs.iter().map(|b| b.num_rows()).sum());
+    let (form, keyed, sys) = log_form(&dmeta)?;
+    runs.extend(tail_bounded(lake, &table, &dmeta, Some(at), keyed, sys, &form, None, true).await?.map(|(rows, ..)| rows).unwrap_or_default()); // (as they lie: a plan of a few rows took longer than reading them)
+    let (mut more, mut to) = (vec![], listed as i64);
     for b in &runs {
         let column = |c: &str| anyhow::Ok(b.column_by_name(c).with_context(|| format!("{table} has no {c}"))?.as_primitive::<Int64Type>());
-        let (ids, versions, since) = (column(ROW_ID)?, column("_old_version")?, column(VERSION)?);
-        let ours = |v: i64| v > after as i64 && v <= at as i64;
-        match ids.null_count() + versions.null_count() == 0 && since.values().iter().all(|v| ours(*v)) {
-            true => out.extend(ids.values().iter().copied().zip(versions.values().iter().copied())),
-            false => out.extend(ids.iter().zip(versions).zip(since).filter_map(|((i, v), s)| Some((i?, v?)).filter(|_| s.is_some_and(ours)))),
+        let since = column(VERSION)?;
+        if since.null_count() == 0 && since.values().last().is_none_or(|last| *last <= listed as i64) {
+            continue; // (the log's rows lie by commit: all of these are listed)
         }
+        let (ids, versions) = (column(ROW_ID)?, column("_old_version")?);
+        let ours = |v: i64| v > listed as i64 && v <= at as i64;
+        match ids.null_count() + versions.null_count() == 0 && since.values().iter().all(|v| ours(*v)) {
+            true => more.extend(ids.values().iter().copied().zip(versions.values().iter().copied())),
+            false => more.extend(ids.iter().zip(versions).zip(since).filter_map(|((i, v), s)| Some((i?, v?)).filter(|_| s.is_some_and(ours)))),
+        }
+        to = to.max(since.iter().flatten().filter(|v| ours(*v)).max().unwrap_or(to));
     }
-    out.sort(); // (runs in order already, one a change: `sort` joins them)
-    let old = Arc::new(crate::old_rows::OldRows::of(out));
-    kept.put(&table, of, &old);
+    if more.is_empty() {
+        return Ok(old);
+    }
+    let old = Arc::new(old.and(&more));
+    kept.put(&table, itself, after, to as u64, &old);
     Ok(old)
 }
 

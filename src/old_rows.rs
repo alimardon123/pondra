@@ -17,34 +17,41 @@ pub(crate) struct OldRows {
     may: Vec<u64>, // (32 bits or more a row, each id's set: a row whose bit isn't is none of them)
 }
 
-/// What a list was made from. `{t}$deleted` only grows, its files are never written again, and the first `rows` of its log past
-/// them stay the same rows: a list of the same is the same.
-#[derive(PartialEq)]
-pub(crate) struct Of {
-    pub table: crate::store::Itself, // (`{t}$deleted`'s own: the name may be another table's by now)
-    pub changes: std::ops::Range<u64>, // (after the table's last purge, and up to the commit its files are read to)
-    pub files: Vec<String>,
-    pub rows: usize,
+/// A changed table's list as its reads keep it: every old row of the changes after commit `after` (the table's last purge) up to `to`,
+/// the last one it holds. A commit's rows are all there once the next one's are, so a later read adds what came past `to`.
+struct Listed {
+    table: crate::store::Itself, // (`{t}$deleted`'s own: the name may be another table's by now)
+    after: u64,
+    to: u64,
+    old: Arc<OldRows>,
 }
 
-/// The newest list each changed table's reads made, by the table's name: made anew for every read, it cost a table of a
-/// thousand rows longer than its own rows did. Charged to the lake, as its tails are (`query::TailsCell`).
-pub struct Kept(Mutex<ByteLru<String, (Of, Arc<OldRows>)>>);
+/// The newest list each changed table's reads made, by the name of its `{t}$deleted`: made anew for every read, it cost a table of
+/// a thousand rows longer than its own rows did. Charged to the lake, as its tails are (`query::TailsCell`).
+pub struct Kept(Mutex<ByteLru<String, Listed>>);
 
 impl Kept {
-    /// Table `name`'s list, where it was made from `of`.
-    pub(crate) fn get(&self, name: &str, of: &Of) -> Option<Arc<OldRows>> { self.0.lock().unwrap().get(name).filter(|(kept, _)| kept == of).map(|(_, old)| old.clone()) }
+    /// `table`'s list of the changes after `after`, with the last one it holds, where a read as of commit `at` may take it.
+    pub(crate) fn upto(&self, name: &str, table: &crate::store::Itself, after: u64, at: u64) -> Option<(u64, Arc<OldRows>)> {
+        let mut kept = self.0.lock().unwrap();
+        kept.get(name).filter(|k| k.table == *table && k.after == after && k.to <= at).map(|k| (k.to, k.old.clone()))
+    }
 
-    /// Keeps `old`, made from `of`, as table `name`'s.
-    pub(crate) fn put(&self, name: &str, of: Of, old: &Arc<OldRows>) {
-        let bytes = old.rows.len() * size_of::<(i64, i64)>() + old.may.len() * size_of::<u64>() + of.files.iter().map(|f| f.len() + size_of::<String>()).sum::<usize>() + name.len() + size_of::<(Of, OldRows)>();
-        let gone = self.0.lock().unwrap().put(name.to_string(), (of, old.clone()), bytes);
+    /// Keeps `old`, `table`'s of the changes after `after` up to `to`, unless what is kept is newer (a read of an earlier moment).
+    pub(crate) fn put(&self, name: &str, table: crate::store::Itself, after: u64, to: u64, old: &Arc<OldRows>) {
+        let bytes = old.rows.len() * size_of::<(i64, i64)>() + old.may.len() * size_of::<u64>() + name.len() + size_of::<(Listed, OldRows)>();
+        let mut kept = self.0.lock().unwrap();
+        if kept.peek(name).is_some_and(|k| k.table == table && (k.after, k.to) > (after, to)) {
+            return;
+        }
+        let gone = kept.put(name.to_string(), Listed { table, after, to, old: old.clone() }, bytes);
+        drop(kept);
         drop(gone); // (past the lock)
     }
 
-    /// Table `name`'s list, whatever it was made from.
+    /// The list kept under `name`, whatever it holds.
     #[cfg(test)]
-    pub(crate) fn newest(&self, name: &str) -> Option<Arc<OldRows>> { self.0.lock().unwrap().peek(name).map(|(_, old)| old.clone()) }
+    pub(crate) fn newest(&self, name: &str) -> Option<Arc<OldRows>> { self.0.lock().unwrap().peek(name).map(|k| k.old.clone()) }
 }
 
 impl crate::lake_state::LakeState for Kept {
@@ -66,11 +73,22 @@ impl OldRows {
     /// Of `rows`, sorted.
     pub(crate) fn of(rows: Vec<(i64, i64)>) -> OldRows {
         debug_assert!(rows.is_sorted());
-        let mut may = vec![0u64; rows.len().div_ceil(2).next_power_of_two()];
-        for (id, _) in &rows {
-            let (word, bit) = place(*id, may.len());
-            may[word] |= bit;
+        let mut may = vec![0u64; words(rows.len())];
+        mark(&mut may, &rows);
+        OldRows { rows, may }
+    }
+
+    /// These and `more`, in any order. Those here stay as they lie, so a few more cost a copy of the list, not one made anew.
+    pub(crate) fn and(&self, more: &[(i64, i64)]) -> OldRows {
+        let mut rows = Vec::with_capacity(self.rows.len() + more.len());
+        rows.extend_from_slice(&self.rows);
+        rows.extend_from_slice(more);
+        rows.sort(); // (runs in order already, one a change: `sort` joins them)
+        if words(rows.len()) != self.may.len() {
+            return OldRows::of(rows);
         }
+        let mut may = self.may.clone();
+        mark(&mut may, more);
         OldRows { rows, may }
     }
 
@@ -122,6 +140,17 @@ impl OldRows {
             }
         }
         low + rows[low..high].partition_point(|r| *r < row)
+    }
+}
+
+/// The words that hold `rows` ids' bits: a power of two (`place`).
+fn words(rows: usize) -> usize { rows.div_ceil(2).next_power_of_two() }
+
+/// Sets the bit of each of these rows' ids.
+fn mark(may: &mut [u64], rows: &[(i64, i64)]) {
+    for (id, _) in rows {
+        let (word, bit) = place(*id, may.len());
+        may[word] |= bit;
     }
 }
 
@@ -222,6 +251,28 @@ mod tests {
             assert_eq!(found, held, "round {round}");
             let some = first + draw(span as u64) as i64..first + draw(span as u64) as i64;
             assert_eq!(old.of_ids(some.clone()).collect::<Vec<_>>(), old.rows.iter().copied().filter(|(id, _)| some.contains(id)).collect::<Vec<_>>());
+        }
+    }
+
+    /// A list added to, a few rows or many at a time and in any order, is the one made of all of them at once.
+    #[test]
+    fn a_list_added_to_is_the_list_of_all() {
+        let mut seed = 11u64;
+        let mut draw = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        for round in 0..100 {
+            let (mut list, mut all) = (OldRows::default(), vec![]);
+            for _ in 0..1 + draw(12) {
+                let most = [1, 5, 900][draw(3) as usize];
+                let more: Vec<(i64, i64)> = (0..1 + draw(most)).map(|_| (((1 + draw(3) as i64) << 32) + draw(4_000) as i64, draw(9) as i64)).collect();
+                all.extend_from_slice(&more);
+                list = list.and(&more);
+            }
+            all.sort();
+            let whole = OldRows::of(all);
+            assert!(list.rows == whole.rows && list.may == whole.may, "round {round}");
         }
     }
 }

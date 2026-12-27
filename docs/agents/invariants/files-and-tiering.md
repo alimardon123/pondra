@@ -241,9 +241,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 658. **A changed table's old rows are asked for in one place** (`old_rows::OldRows`, ADR-180): a read's filter (`query::current`) and a
    purge's places (`tier::positions_of`) ask the same sorted list, by (`_row_id`, `_version`) both. A row is an old one only where both
    are in it: an id alone names the row's new version too. The filter's function carries its own list, so two reads of one table as of
-   two moments are two functions, and its last argument names the table and the commits. A read takes the list the last one made only
-   where it was made from the same (`old_rows::Of`: which table, its last purge, the files of its `$deleted`, and how many rows of the
-   log past them). `cargo test --lib old_rows::`, `a_changed_tables_old_rows_are_listed_once`, `harness.py changes`.
+   two moments are two functions, and its last argument names the table and the commits. A read takes the list the last ones
+   kept (`old_rows::Kept`) only for the same table and purge, and where it holds no change past the read's own moment; it adds the
+   changes after the last one listed, by the commit each was made in (`_version`), wherever they lie by now, in the log or in files.
+   `cargo test --lib old_rows::`, `a_changed_tables_old_rows_are_listed_once`, `a_changed_tables_list_grows`, `harness.py changes`.
 601. **A file's word lists never leave out a row that may match** (`words::Segment::may`, `word_lists`, ADR-138): a scan reads fewer rows by them,
    and the filter stays above it. A word too long to list marks its stretch, which is always read. A list that is damaged, or whose
    rows don't add up to the file's, says nothing, and the file is read whole. What `ask` can't put as words that a row must hold (NOT, a
