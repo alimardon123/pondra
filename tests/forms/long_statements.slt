@@ -136,6 +136,15 @@ SELECT count(DISTINCT x), min(x), max(x) FROM (SELECT coalesce(nullif(round(rand
 ----
 2 1 5
 
+# … and only for a row that has none of the values before it: two numbers are drawn here
+statement ok
+CREATE SEQUENCE drawn
+
+query I
+SELECT max(coalesce(v, nextval('drawn'), 0)) FROM (VALUES (-1::BIGINT), (NULL), (-2), (NULL)) AS t(v)
+----
+2
+
 # A list of lists is said once for each list put beside it
 query I
 EXECUTE IMMEDIATE (SELECT 'SELECT len(ARRAY[[1, 2]]' || repeat(' || ARRAY[3, 4]', 40) || ')')

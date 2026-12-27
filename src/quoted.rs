@@ -239,9 +239,20 @@ impl ScalarUDFImpl for Beside {
     }
     /// The function itself, now that its arguments are of one type: DataFusion's rules know their own `make_array`.
     fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
-        let args = if self.name() == "coalesce" { in_one(args)? } else { args };
-        if self.name() == "coalesce" && args.split_last().is_some_and(|(_, said_twice)| said_twice.iter().any(Expr::is_volatile)) {
-            return Ok(ExprSimplifyResult::Original(args)); // (`random()` said twice is two numbers: `first_there`)
+        let mut args = args;
+        if self.name() == "coalesce" {
+            args = in_one(args)?;
+            // (`random()` said twice is two numbers: from it on, the function itself, `first_there`, asked only of a row that has none of
+            // the values before it: `coalesce(v, nextval('s'), 0)` draws no number for a row with a `v`)
+            match args.split_last().and_then(|(_, said_twice)| said_twice.iter().position(Expr::is_volatile)) {
+                Some(0) => return Ok(ExprSimplifyResult::Original(args)),
+                Some(at) => {
+                    let this = Beside { inner: self.inner.clone(), signature: self.signature.clone() };
+                    let rest = args.split_off(at);
+                    args.push(Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(ScalarUDF::new_from_impl(this)), rest)));
+                }
+                None => {}
+            }
         }
         Ok(match self.inner.simplify(args, info)? {
             ExprSimplifyResult::Original(args) => ExprSimplifyResult::Simplified(self.inner.call(args)),
@@ -307,7 +318,7 @@ fn in_one(args: Vec<Expr>) -> Result<Vec<Expr>> {
 }
 
 /// Whether a CASE is one that a `coalesce` runs as.
-fn coalesced(c: &Case) -> bool { c.expr.is_none() && c.else_expr.is_some() && c.when_then_expr.iter().all(|(when, then)| matches!(&**when, Expr::IsNotNull(x) if x == then)) }
+fn coalesced(c: &Case) -> bool { c.expr.is_none() && c.else_expr.is_some() && c.when_then_expr.iter().all(|(when, then)| matches!(&**when, Expr::IsNotNull(x) if x == then && !x.is_volatile())) }
 
 /// How many `coalesce`s stand in each other in `e`, by the values each says twice.
 fn within(e: &Expr) -> Result<usize> {
