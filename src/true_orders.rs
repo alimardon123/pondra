@@ -205,14 +205,14 @@ impl PhysicalOptimizerRule for Placed {
         let asks = |p: &Arc<dyn ExecutionPlan>| !p.is::<OutputRequirementExec>() && p.required_input_ordering().iter().any(Option::is_some);
         let sorts = any_exec(&plan, &mut |p| Join::of(p).is_some()) && any_exec(&plan, &mut |p| asks(p));
         if !sorts && !TrueOrders.looks(&plan, config) {
-            return self.0.optimize(plan, config);
+            return crate::cut_first::placed(self.0.as_ref(), plan, config);
         }
         let plan = match config.optimizer.top_down_join_key_reordering {
             true => PlanWithKeyRequirements::new_default(plan).transform_down(adjust_input_keys_ordering).data()?.plan,
             false => crate::optimize::execs_up(plan, &mut |p| reorder_join_keys_to_inputs(p).map(Transformed::yes)).data()?,
         };
         let plan = crate::shown::each(plan, &|p| if ShownExec::is(p).is_none() { less(p, sorts) } else { Ok(None) })?;
-        let placed = self.0.optimize(plan, config)?;
+        let placed = crate::cut_first::placed(self.0.as_ref(), plan, config)?;
         if crate::env::front_checked() && TrueOrders.looks(&placed, config) {
             return plan_err!("sorts were placed by what a step says that the rule made anew: {}", datafusion::physical_plan::displayable(placed.as_ref()).indent(true));
         }

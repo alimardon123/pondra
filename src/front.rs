@@ -379,6 +379,8 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     let (given, sql) = (sql, &*crate::text::uncommented(sql)); // (a comment beside a SHOW or a DESCRIBE changes nothing; every place in it stays)
     let (passes, input) = (crate::passes::get(), sql);
     let fired = passes.refuse(sql)?;
+    let told = crate::friendly::told_within(host, sql).await?; // (DuckDB's `FROM (DESCRIBE t)`)
+    let sql = told.as_deref().unwrap_or(sql);
     let sql = &match Host::own(host, sql).await? {
         Own::Answer(q) => return Ok(Expanded::of_text(q)),
         Own::Go(sql) => sql,
