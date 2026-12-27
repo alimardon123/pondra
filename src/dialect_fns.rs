@@ -271,7 +271,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("subtract", 1) => format!("(-({}))", t[0]),
         ("multiply", 2) => format!("({} * {})", t[0], t[1]),
         ("fdiv", 2) => format!("floor(CAST({0} AS DOUBLE) / CAST({1} AS DOUBLE))", t[0], t[1]),
-        ("fmod", 2) => format!("(CAST({0} AS DOUBLE) - CAST({1} AS DOUBLE) * floor(CAST({0} AS DOUBLE) / CAST({1} AS DOUBLE)))", t[0], t[1]),
+        ("fmod", 2) => format!("{}(CAST({} AS DOUBLE), CAST({} AS DOUBLE))", crate::duck_math::FMOD, t[0], t[1]),
         // (DuckDB's: a hive partition's folder, `name=value`, each escaped as url_encode escapes it; a NULL value is Hive's
         // default partition, and a NULL name is written NULL, as DuckDB 2.0 writes both)
         ("hive_partition_component", 2) => format!(
@@ -565,7 +565,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("grouping_id", n) if n >= 1 => grouping_id(&list(a)),
         // (DuckDB's functions as Pondra's own texts, each checked against DuckDB 2.0: NULL in gives NULL out)
         ("strlen", 1) => format!("CAST(octet_length({}) AS BIGINT)", t[0]), // (bytes, as DuckDB counts them, a BIGINT as its answer)
-        ("even", 1) => format!("CASE WHEN CAST({0} AS DOUBLE) >= 0 THEN ceil(CAST({0} AS DOUBLE) / 2) * 2 ELSE floor(CAST({0} AS DOUBLE) / 2) * 2 END", t[0]),
+        ("even", 1) => format!("{}(CAST({} AS DOUBLE))", crate::duck_math::EVEN, t[0]),
         ("prefix", 2) => format!("starts_with({}, {})", t[0], t[1]),
         ("suffix", 2) => format!("ends_with({}, {})", t[0], t[1]),
         // (a code point, and -1 for the empty text, as DuckDB's unicode gives it)
@@ -2164,7 +2164,7 @@ mod tests {
     fn duckdbs_names_written_as_pondras() {
         assert_eq!(said("sign(x)"), None, "sign is its own function, Postgres's (duck_math)");
         assert_eq!(said("strlen(s)").unwrap(), "CAST(octet_length(s) AS BIGINT)");
-        assert_eq!(said("even(x)").unwrap(), "CASE WHEN CAST(x AS DOUBLE) >= 0 THEN ceil(CAST(x AS DOUBLE) / 2) * 2 ELSE floor(CAST(x AS DOUBLE) / 2) * 2 END");
+        assert_eq!(said("even(x)").unwrap(), "pondra_even(CAST(x AS DOUBLE))");
         assert_eq!(said("prefix(s, 'a')").unwrap(), "starts_with(s, 'a')");
         assert_eq!(said("suffix(s, 'c')").unwrap(), "ends_with(s, 'c')");
         assert_eq!(said("unicode(s)").unwrap(), "CAST(CASE WHEN s = '' THEN -1 ELSE ascii(s) END AS INTEGER)");

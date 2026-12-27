@@ -554,3 +554,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    puts the keys right that way). A debug build stops at such a rule: every unit test that plans a query checks all of them.
    `cargo test -p datafusion-optimizer --lib a_rule_is_asked_again_only_of_a_plan_it_has_not_seen`, in the
    copy's own workspace (`docs/agents/raise-datafusion.md`, step 4)
+677. **A statement's plan of more than 4,000 steps is planned in parts, and nothing of a part is out of sight** (`with_parts.rs`).
+   WITH queries that read one another, each twice, double at every step: twelve were 4,096 copies and 9 s of planning. A query used
+   more than once with 400 steps or more becomes a leaf (`Part`), planned once with the columns its uses read, its rows held for all
+   (`reuse::Held`). What asks a plan about what it reads or calls (rights, row filters, kept answers, fences) must walk it by
+   `optimize::steps_seen`, which goes into each part once: a walk by `apply` alone sees a leaf. Only a plan that is about to run is
+   cut (`Runs` in its session's settings), and only where the rows are the same however often they are made: no volatile call, no
+   order, no outer row. `cargo test --lib with_parts::`, tests/forms/deep_withs.slt

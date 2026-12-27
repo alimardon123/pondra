@@ -235,6 +235,27 @@ added. It stops when a pass adds nothing.
 +------+-------+
 ```
 
+A column holds what every pass gives it: an amount that starts at `1000.00` and grows by 1% keeps all its digits, up
+to 16 after the point. Round in the step where each pass should round, as a bank does:
+
+```sql
+-- A loan of 1000 at 1% a month, with 400 paid back at each month's end
+WITH RECURSIVE loan AS (
+  SELECT 0 AS month, 1000.00 AS exact, 1000.00 AS rounded
+  UNION ALL
+  SELECT month + 1, exact * 1.01 - 400, round(rounded * 1.01, 2) - 400
+  FROM loan
+  WHERE month < 2
+)
+SELECT month, exact, rounded
+FROM loan
+ORDER BY month;
+```
+
+```text
+filled
+```
+
 ## Write inside a query
 
 ### A write in WITH

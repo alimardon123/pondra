@@ -4,7 +4,7 @@
 //! and `uuid_extract_timestamp`; `normalized_interval`. And `sqrt` of a negative number: NaN, as DuckDB and Spark answer it, and
 //! as `ln(0)` is -inf and `x / 0.0` inf (Postgres refuses all three; DataFusion refused this one alone).
 use datafusion::arrow::array::{new_empty_array, ArrayRef, AsArray, Decimal128Array, Float64Array};
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::compute::{binary, cast};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float64Type, Int64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit};
 use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
 use datafusion::execution::FunctionRegistry;
@@ -57,7 +57,19 @@ pub fn register(ctx: &SessionContext) {
         ctx.register_udf(ScalarUDF::new_from_impl(UuidOf { timestamp, signature: Signature::string(1, Volatility::Immutable) }));
     }
     ctx.register_udf(ScalarUDF::new_from_impl(NormalizedInterval(Signature::any(1, Volatility::Immutable))));
+    let doubles = |n: usize| Signature::exact(vec![DataType::Float64; n], Volatility::Immutable);
+    ctx.register_udf(columnar::function(EVEN, doubles(1), |_| DataType::Float64, |a, _| {
+        Ok(Arc::new(a[0].as_primitive::<Float64Type>().unary::<_, Float64Type>(|x| if x >= 0.0 { (x / 2.0).ceil() * 2.0 } else { (x / 2.0).floor() * 2.0 })))
+    }));
+    ctx.register_udf(columnar::function(FMOD, doubles(2), |_| DataType::Float64, |a, _| {
+        Ok(Arc::new(binary::<_, _, _, Float64Type>(a[0].as_primitive::<Float64Type>(), a[1].as_primitive::<Float64Type>(), |x, y| x - y * (x / y).floor())?))
+    }));
 }
+
+/// What DuckDB's `even(x)` and `fmod(x, y)` are written as (`dialect_fns`): functions, which read each argument once. Written out with
+/// one in two places, `even(random() * 10)` rounded two numbers, and one in another grew the statement threefold at each step.
+pub(crate) const EVEN: &str = "pondra_even";
+pub(crate) const FMOD: &str = "pondra_fmod";
 
 /// One row at a time: each argument cast to its type in `types` (one per argument), `f` of the row's values, and NULL where
 /// any of the first `nulls` arguments is NULL.
