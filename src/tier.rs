@@ -2564,7 +2564,10 @@ impl Encoding {
         match apart.then(|| crate::spawns::helpers(crate::env::cores() - 1)).filter(|h| h.count > 0) {
             Some(h) => {
                 let mut at = self.rows;
-                let stored = rows.iter().map(|b| stored(b, &self.ids, std::mem::replace(&mut at, at + b.num_rows()))).collect::<Result<Vec<_>>>()?;
+                let stored = rows.iter().map(|b| {
+                    at += b.num_rows();
+                    stored(b, &self.ids, at - b.num_rows())
+                }).collect::<Result<Vec<_>>>()?;
                 let (noted, w) = (&mut self.noted, &mut self.w);
                 // (one helper notes the rows, this thread and the others encode their columns: both are over before an error is returned)
                 let (noting, written) = std::thread::scope(|s| {
