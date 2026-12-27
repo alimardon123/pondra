@@ -117,3 +117,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    change that takes no row lock (ADR-067 §3, §6) isn't seen so: a COMMIT refuses it, or the holder's (40001).
    `cargo test --lib workers_take_each_job_once`, `a_read_that_passes_over_held_rows`, `a_joins_rows_are_locked_table_by_table`,
    `a_part_that_locks_its_rows_is_a_step`; `harness.py waits`.
+665. **A session's own tables, views, functions and secrets change through `temp::Session::put` alone**, which keeps what each was with
+   the open transaction, or with the statements sent with it (`txn::undoes`): a ROLLBACK, one to a savepoint and an error put it back
+   (`Sessions::undo`), as they drop the lake's writes. So a statement on them runs in any transaction, with no notice, and a new kind of
+   object is one more `Own`. `cargo test --lib statements_sent_together_change_a_temporary_table`, `a_rollback_undoes_a_copy_into`;
+   `tests/forms/temp_transactions.slt`.
