@@ -23062,7 +23062,9 @@ def round7():
         slow = Node(new_lake(), sp, env={"PONDRA_TEST_AUTOCOMMIT_PAUSE_MS": "7000"}).start()
         sql(sp, "CREATE TABLE acct (id BIGINT PRIMARY KEY, bal BIGINT)")
         sql(sp, "INSERT INTO acct VALUES (1, 10)")
-        merge = "MERGE INTO acct t USING (SELECT 1 AS id, 100 AS bal) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET bal = s.bal"
+        # (its rows from a table: one whose rows come with it goes by their row locks, as an UPDATE does, and closes no gate, ADR-190)
+        sql(sp, "CREATE TABLE given AS SELECT 1 AS id, 100 AS bal")
+        merge = "MERGE INTO acct t USING given AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET bal = s.bal"
         late = {}
         th = threading.Thread(target=lambda: late.update(r=http(sp, "UPDATE acct SET bal = bal + 10 WHERE id = 1")))
         th.start()
