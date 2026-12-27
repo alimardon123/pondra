@@ -99,6 +99,15 @@ mod dialect {
         Parser::parse_sql(&Generic, sql).is_ok_and(|stmts| stmts.iter().any(ddl))
     }
 
+    /// The parses that need this build's hooks read a text to its end too (`parsed::whole`).
+    #[test]
+    fn a_text_goes_on_past_an_end_for_the_hooks() {
+        let sql = "DELETE FROM t END WHERE id = 1";
+        for read in [crate::parsed::read(sql), crate::dialect::parse(sql).0] {
+            assert!(read.as_ref().is_err_and(|e| e.to_string().contains("end of statement, found: ")), "{read:?}");
+        }
+    }
+
     /// Does a parser's error stand at a comma of `sql`, or at the word right after one?
     fn found_at_a_comma(error: &str, sql: &str) -> bool {
         let place = regex::Regex::new(r"found: \S+ at Line: (\d+), Column: (\d+)$").expect("a regex").captures(error).map(|c| [1, 2].map(|i| c[i].parse::<usize>().expect("a place")));

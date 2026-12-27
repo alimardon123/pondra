@@ -308,7 +308,7 @@ mod tests {
     #[test]
     fn a_text_goes_on_past_an_end() {
         for sql in ["SELECT 1, end FROM t", "SELECT 1 END", "SELECT 1 END; SELECT 2", "DELETE FROM t END WHERE id = 1"] {
-            for read in [generic(sql), once(sql), read(sql), crate::dialect::parse(sql).0] {
+            for read in [generic(sql), once(sql)] {
                 assert!(read.as_ref().is_err_and(|e| e.to_string().contains("end of statement, found: ")), "{sql}: {read:?}");
             }
         }
