@@ -1,0 +1,755 @@
+---
+title: CREATE USER, ROLE and GRANT
+sidebar:
+  label: USER, ROLE and GRANT
+description: Make users and roles, grant rights on tables, columns, rows and secrets, set quotas, and take rights back.
+setup: |
+  DROP ROLE IF EXISTS analysts;
+  DROP ROLE IF EXISTS staff;
+  DROP ROLE IF EXISTS temps;
+  DROP ROLE IF EXISTS readers;
+  DROP ROLE IF EXISTS auditors;
+  DROP ROLE IF EXISTS reporters;
+  CREATE ROLE staff;
+  CREATE ROLE temps;
+  CREATE ROLE auditors;
+  CREATE ROLE reporters;
+  CREATE SCHEMA IF NOT EXISTS sales;
+  CREATE OR REPLACE TABLE orders (id BIGINT, region VARCHAR, amount DOUBLE);
+  INSERT INTO orders VALUES (1, 'eu', 3.5), (2, 'us', 12.0), (3, 'eu', 7.25);
+  GRANT SELECT ON orders TO temps;
+  GRANT SELECT ON SCHEMA sales TO auditors;
+  CREATE SECRET IF NOT EXISTS warehouse (TYPE s3, KEY_ID 'my-key-id', SECRET 'my-secret', SCOPE 's3://my-bucket')
+after: SELECT id, region, amount FROM orders ORDER BY id
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+A node with tokens lets a token do everything its role allows. A **user** signs in as one person, and a **role**
+is a set of rights that users are given together. A `GRANT` says who may read, write or use what. Each right
+can be limited to some columns, or to the rows that match a condition.
+
+Let a role read the orders, and only the columns it needs:
+
+<Ways
+  ours
+  sql={`-- Staff may read the order's region and amount, not the id
+    GRANT SELECT (region, amount) ON orders TO staff;`}
+  after={`SELECT grantee, privilege, on_name, columns
+    FROM pondra.grants
+    WHERE grantee = 'staff'
+    ORDER BY privilege`}
+/>
+
+```text
++---------+-----------+---------+----------------+
+| grantee | privilege | on_name | columns        |
++---------+-----------+---------+----------------+
+| staff   | SELECT    | orders  | region, amount |
++---------+-----------+---------+----------------+
+```
+
+In the examples, `orders` is the table of orders, and each example starts from these rows:
+
+```sql
+-- The orders, with their region
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++----+--------+--------+
+| id | region | amount |
++----+--------+--------+
+| 1  | eu     | 3.5    |
+| 2  | us     | 12.0   |
+| 3  | eu     | 7.25   |
++----+--------+--------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- A user who signs in with a password
+CREATE USER [IF NOT EXISTS] name [WITH] [PASSWORD 'at least 8'] [SUPERUSER]
+  [MAX_QUERIES n] [STATEMENT_TIMEOUT '5 minutes'] [MAX_ROWS n]
+  [MAX_MEMORY '2 GB'] [MEASURE_CHECKS ERROR | NOTICE | OFF] [READ ONLY]
+  [WRITES TO BRANCH [EXPIRING '1 day']];
+
+-- A role, which users are given together; the same options, but no password
+CREATE ROLE name [WITH] [READ ONLY] [MAX_QUERIES n] [STATEMENT_TIMEOUT '5 minutes']
+  [MAX_ROWS n] [MAX_MEMORY '2 GB'] [MEASURE_CHECKS ERROR | NOTICE | OFF]
+  [WRITES TO BRANCH [EXPIRING '1 day']];
+
+-- Changes a user's or a role's password, rights, quotas or branch
+ALTER USER name PASSWORD '…' | SUPERUSER | NOSUPERUSER | READ ONLY | READ WRITE
+  | WRITES TO BRANCH [EXPIRING '…'] | NO WRITES TO BRANCH;
+
+-- ALTER ROLE takes the same words
+ALTER ROLE name MAX_ROWS n;
+
+-- Removes a user or a role, and what it held
+DROP USER [IF EXISTS] name;
+DROP ROLE [IF EXISTS] name;
+
+-- Gives a right on a table, a schema or a secret
+GRANT SELECT [(col, …)] | INSERT | UPDATE | DELETE | ALL [PRIVILEGES]
+  ON [TABLE] t | SCHEMA s | ALL TABLES [IN SCHEMA s]
+  TO name, …;
+
+-- Gives SELECT on the rows where a condition holds
+GRANT SELECT ON [TABLE] t TO name, … WHERE condition;
+
+-- Lets queries use a secret for the URLs its scope covers
+GRANT USAGE ON SECRET s TO name, …;
+
+-- Lets a user branch a database or a schema, apply a project, or approve its plans
+GRANT CLONE ON DATABASE d | SCHEMA s TO name, …;
+GRANT APPLY ON DATABASE d TO name, …;
+GRANT APPROVE ON DATABASE d TO name, …;
+
+-- Gives a role to users
+GRANT role, … TO user, …;
+
+-- Takes a grant back, as GRANT named it
+REVOKE SELECT [(col, …)] ON [TABLE] t
+  FROM name, … [WHERE condition];
+
+-- A token for a script or a service, shown once
+CREATE TOKEN name FOR [USER] u [EXPIRES IN '90 days'];
+
+-- Ends a token
+DROP TOKEN name FOR [USER] u;
+```
+
+Only a superuser, or the admin token, runs these.
+
+| Option | What it does |
+|---|---|
+| [Make a role](#make-a-role) | Starts a role, to give users rights together. |
+| [Drop a role](#drop-a-role) | Removes a role, its grants and its members. |
+| [Create a user](#create-a-user) | Starts a user who signs in with a password, or with a token. |
+| [Change a user](#change-a-user) | Sets a new password, superuser, read only or quotas. |
+| [Drop a user](#drop-a-user) | Removes a user. It can't sign in after that. |
+| [Tokens](#tokens) | Makes a token for a user, shown once, and ends it again. |
+| [Set quotas](#set-quotas) | Limits a user's or a role's queries, rows, time and memory. |
+| [Read only](#read-only) | Keeps a user or a role from writing. |
+| [Write to a branch](#write-to-a-branch) | Sends a user's writes to a branch of its own, made at sign-in. |
+| [Grant a table's rights](#grant-a-tables-rights) | Gives a right on a table: `SELECT`, `INSERT`, `UPDATE`, `DELETE` or `ALL`. |
+| [Grant some columns](#grant-some-columns) | Gives `SELECT` on the columns named, and no others. |
+| [Grant some rows](#grant-some-rows) | Gives a right only on the rows where a condition holds. |
+| [Grant a schema's tables](#grant-a-schemas-tables) | Gives a right on every table of a schema, now and later. |
+| [Grant a secret](#grant-a-secret) | Lets queries use the secret for the URLs its `SCOPE` covers. |
+| [Let someone branch](#let-someone-branch) | Lets a user make branches of a schema, or apply a project to a database. |
+| [Give a role to users](#give-a-role-to-users) | Gives every member of a role the rights it holds. `TO public` is every user. |
+| [Take a right back](#take-a-right-back) | Removes a grant, all of it or only the columns or rows named. |
+| [See who has what](#see-who-has-what) | Lists the users, roles and grants on this lake. |
+
+## Roles
+
+A role groups rights. Give the rights to the role, then give the role to users.
+
+### Make a role
+
+Starts a role with no rights, to give rights to.
+
+**When to use it:** several analysts need the same reads.
+
+<Ways
+  ours
+  sql={`-- A role for analysts, with no rights yet
+    CREATE ROLE analysts;`}
+  after={`SELECT name FROM pondra.users
+    WHERE kind = 'role' AND name IN ('analysts', 'staff', 'temps')
+    ORDER BY name`}
+/>
+
+```text
++----------+
+| name     |
++----------+
+| analysts |
+| staff    |
+| temps    |
++----------+
+```
+
+### Drop a role
+
+Removes a role. Its grants go with it, and so does its place in any user's roles.
+
+**When to use it:** a group of users no longer exists.
+
+<Ways
+  ours
+  sql={`-- The temporary staff role goes, with its grants
+    DROP ROLE temps;`}
+  after={`SELECT name FROM pondra.users
+    WHERE kind = 'role' AND name IN ('analysts', 'staff', 'temps')
+    ORDER BY name`}
+/>
+
+```text
++-------+
+| name  |
++-------+
+| staff |
++-------+
+```
+
+## Users
+
+A user signs in as itself. The examples here use a node with sign-in on, as the [security guide](/pondra/guides/security/)
+does: its admin token makes the users, and each user signs in with its own password. Once a user exists, a
+node with no tokens refuses every connection that doesn't sign in, so these examples can't run on an open node.
+
+```bash
+# Make the admin token and the key for secrets, in a file
+cat > tokens.env <<EOF
+export PONDRA_ADMIN_TOKEN=$(
+  python3 -c "import secrets; print(secrets.token_urlsafe(24))"
+)
+export PONDRA_SECRET_KEY=$(
+  python3 -c "import secrets; print(secrets.token_hex(32))"
+)
+EOF
+
+# Start a node that needs them, and wait until it answers
+. ./tokens.env
+nohup pondra serve secure-grants --addr 127.0.0.1:8086 --pg 127.0.0.1:5486 \
+  --kafka 127.0.0.1:9486 --flight 127.0.0.1:8816 > secure.log 2>&1 &
+echo $! > secure.pid
+until curl -sf localhost:8086/stats > /dev/null; do sleep 0.3; done
+```
+
+```python
+import re
+import pondra
+
+# The admin token, from the file
+token = re.search(r"PONDRA_ADMIN_TOKEN=(\S+)", open("tokens.env").read())[1]
+
+# The admin's connection to this node
+admin = pondra.connect("http://localhost:8086", token=token)
+
+# A table of orders, with two regions
+admin.sql("CREATE TABLE orders (id BIGINT, region VARCHAR, amount DOUBLE)")
+admin.sql("INSERT INTO orders VALUES (1, 'eu', 3.5), (2, 'us', 12.0), (3, 'eu', 7.25)")
+```
+
+### Create a user
+
+Starts a user with a password. `SUPERUSER` lets it do everything the admin token does. Its other options are
+the quotas and read-only rule of [a role](#make-a-role), set for this user alone.
+
+**When to use it:** a person needs their own sign-in, and their own rights.
+
+```python
+# A user who signs in with a password, and a read-only colleague
+admin.sql("CREATE USER ann PASSWORD 'correct-horse-battery'")
+admin.sql("CREATE USER lee PASSWORD 'another-long-pass' READ ONLY MAX_ROWS 500")
+
+# Ann reads the European orders only
+admin.sql("GRANT SELECT ON orders TO ann WHERE region = 'eu'")
+
+# The users there are, and what each may do
+admin.sql("SELECT name, read_only, max_rows FROM pondra.users ORDER BY name").rows()
+```
+
+```text
+[{'name': 'ann', 'read_only': False, 'max_rows': None}, {'name': 'lee', 'read_only': True, 'max_rows': 500}]
+```
+
+### Change a user
+
+Changes a user's password, or makes it a superuser or not. `ALTER USER` takes the same words as
+`CREATE USER`, one at a time.
+
+**When to use it:** a password was lost, or a person's rights changed.
+
+```python
+# A new password for ann, and a superuser for lee
+admin.sql("ALTER USER ann PASSWORD 'a-new-long-password'")
+admin.sql("ALTER USER lee SUPERUSER")
+
+# Take the superuser right back
+admin.sql("ALTER USER lee NOSUPERUSER")
+```
+
+### Drop a user
+
+Removes a user. The user can't sign in after that, and its grants and tokens go with it.
+
+**When to use it:** someone leaves the team.
+
+```python
+# Lee leaves, and can no longer sign in
+admin.sql("DROP USER lee")
+
+# The users left
+admin.sql("SELECT name FROM pondra.users WHERE kind = 'user' ORDER BY name").rows()
+```
+
+```text
+[{'name': 'ann'}]
+```
+
+## Tokens
+
+A token signs in as a user, at any door, without its password. It is shown once, and the node keeps only
+its hash.
+
+### Make a token
+
+Makes a token for a user, with a time it ends. `DROP TOKEN` ends it at once.
+
+**When to use it:** a nightly job reads the orders as ann, and needs no password.
+
+```python
+# A token for ann that ends in 30 days
+token = admin.sql("CREATE TOKEN nightly FOR USER ann EXPIRES IN '30 days'")["token"]
+
+# Read the orders with the token, as ann
+ann = pondra.connect("http://localhost:8086", token=token)
+print(ann.sql("SELECT id FROM orders ORDER BY id").rows())
+
+# End the token now
+admin.sql("DROP TOKEN nightly FOR USER ann")
+```
+
+```text
+[{'id': 1}, {'id': 3}]
+```
+
+Stop the node with sign-in, since the examples below run on the open node again:
+
+```bash
+kill $(cat secure.pid)
+```
+
+## Quotas
+
+A user's or a role's quota limits what it may take from a node. `0` means no limit. A quota is kept by each
+node, so a user held to four queries at once may run four on each node.
+
+### Set quotas
+
+Sets how many queries run at once, how long each may take, how many rows an answer may hold and how much
+memory the statements may use together.
+
+**When to use it:** an analyst's query should never fill the node's memory.
+
+<Ways
+  ours
+  sql={`-- A row limit and a time limit for staff
+    ALTER ROLE staff MAX_ROWS 1000 STATEMENT_TIMEOUT '5 minutes';`}
+  after={`SELECT name, max_rows, statement_timeout
+    FROM pondra.users
+    WHERE name = 'staff'`}
+/>
+
+```text
++-------+----------+-------------------+
+| name  | max_rows | statement_timeout |
++-------+----------+-------------------+
+| staff | 1000     | 5 minutes         |
++-------+----------+-------------------+
+```
+
+`MAX_QUERIES` counts the queries a user runs at once. `MAX_MEMORY` holds what its running statements use of a
+node's query memory together. `MEASURE_CHECKS` says how a query that likely counts wrong is told: as `ERROR`,
+`NOTICE` or `OFF`. `ALTER ROLE` takes the same words as `ALTER USER`.
+
+## Read only
+
+A read-only user or role can read, and its writes are refused.
+
+### Make a read-only role
+
+Keeps a user or a role from writing. The role can still be granted reads.
+
+**When to use it:** a report tool signs in with a role that must never change a row.
+
+<Ways
+  ours
+  sql={`-- A role for reports, that may read but never write
+    CREATE ROLE readers READ ONLY;`}
+  after={`SELECT name, read_only FROM pondra.users
+    WHERE kind = 'role' AND name IN ('readers', 'staff', 'temps')
+    ORDER BY name`}
+/>
+
+```text
++---------+-----------+
+| name    | read_only |
++---------+-----------+
+| readers | true      |
+| staff   | false     |
+| temps   | false     |
++---------+-----------+
+```
+
+### Write to a branch
+
+`WRITES TO BRANCH` sends a user's writes to a branch of its own, which the node makes at its sign-in. Its writes land
+there and nowhere else. `EXPIRING` ends the branch after that time with no use, and `NO WRITES TO BRANCH` takes the
+rule off.
+
+**When to use it:** a script or an agent should write, but its changes should be checked before they reach the tables.
+
+<Ways
+  ours
+  sql={`-- Staff's writes go to a branch of their own, kept one day unused
+    ALTER ROLE staff WRITES TO BRANCH EXPIRING '1 day';`}
+  after={`SELECT name, writes_to_branch, branch_expiring
+    FROM pondra.users
+    WHERE name = 'staff'`}
+/>
+
+```text
++-------+------------------+-----------------+
+| name  | writes_to_branch | branch_expiring |
++-------+------------------+-----------------+
+| staff | true             | 24 hours        |
++-------+------------------+-----------------+
+```
+
+## Grants
+
+A grant gives a right to a user or a role. A grant is kept in the lake, and applies on every node.
+
+### Grant a table's rights
+
+Gives `SELECT`, `INSERT`, `UPDATE`, `DELETE` or `ALL` on one table. Each right is its own grant, and `ALL`
+gives all four. `TO ROLE name` names the role the same way as `TO name`, as Snowflake writes it.
+
+**When to use it:** a role loads rows into a table, and only reads the rest.
+
+<Ways
+  ours
+  sql={`-- Staff may add orders, as well as read them
+    GRANT INSERT ON TABLE orders TO staff;`}
+  after={`SELECT grantee, privilege, on_name
+    FROM pondra.grants
+    WHERE grantee = 'staff'
+    ORDER BY privilege`}
+/>
+
+```text
++---------+-----------+---------+
+| grantee | privilege | on_name |
++---------+-----------+---------+
+| staff   | INSERT    | orders  |
++---------+-----------+---------+
+```
+
+`UPDATE` changes rows, `DELETE` removes them, and `ALL` gives the four.
+
+### Grant some columns
+
+Gives `SELECT` on the columns named. The other columns stay hidden, and a query that names one of them is
+refused.
+
+**When to use it:** a role may see a customer's region, but not the amount.
+
+<Ways
+  ours
+  sql={`-- Staff may read the region, and nothing else of the orders
+    GRANT SELECT (region) ON orders TO staff;`}
+  after={`SELECT grantee, privilege, on_name, columns
+    FROM pondra.grants
+    WHERE grantee = 'staff'`}
+/>
+
+```text
++---------+-----------+---------+---------+
+| grantee | privilege | on_name | columns |
++---------+-----------+---------+---------+
+| staff   | SELECT    | orders  | region  |
++---------+-----------+---------+---------+
+```
+
+### Grant some rows
+
+Gives a right only on the rows where the condition holds. The condition may use the table's columns,
+literals, `current_user`, and `current_roles()`, the roles the reader holds.
+
+**When to use it:** a regional team reads its own region's orders, and no other.
+
+<Ways
+  ours
+  sql={`-- Staff read the European orders only
+    GRANT SELECT ON orders TO staff WHERE region = 'eu';`}
+  after={`SELECT grantee, privilege, on_name, rows
+    FROM pondra.grants
+    WHERE grantee = 'staff'`}
+/>
+
+```text
++---------+-----------+---------+---------------+
+| grantee | privilege | on_name | rows          |
++---------+-----------+---------+---------------+
+| staff   | SELECT    | orders  | region = 'eu' |
++---------+-----------+---------+---------------+
+```
+
+`UPDATE` and `DELETE` with a `WHERE` take only the rows the condition holds for, and an `UPDATE`'s new
+versions must match it too. `INSERT … WHERE` allows only the rows the condition holds for. `GRANT ALL … WHERE`
+gives all four rights with the same condition.
+
+### Grant a schema's tables
+
+Gives a right on every table of a schema, both the ones there now and the ones made later.
+
+**When to use it:** a team reads everything in its schema, and new tables should be covered too.
+
+<Ways
+  ours
+  sql={`-- Reporters read every table in the sales schema, including later ones
+    GRANT SELECT ON ALL TABLES IN SCHEMA sales TO reporters;`}
+  after={`SELECT grantee, privilege, on_kind, on_name
+    FROM pondra.grants
+    WHERE grantee = 'reporters'
+    ORDER BY privilege`}
+/>
+
+```text
++-----------+-----------+---------+---------+
+| grantee   | privilege | on_kind | on_name |
++-----------+-----------+---------+---------+
+| reporters | SELECT    | schema  | sales   |
++-----------+-----------+---------+---------+
+```
+
+### Grant a secret
+
+Lets a query use a secret for the URLs its `SCOPE` covers. A user's query can use a secret only when it has
+this grant. Its values are never shown.
+
+**When to use it:** a team reads files from one bucket, with a key it does not hold.
+
+<Ways
+  ours
+  sql={`-- Staff may read the warehouse bucket with its key
+    GRANT USAGE ON SECRET warehouse TO staff;`}
+  after={`SELECT grantee, privilege, on_kind, on_name
+    FROM pondra.grants
+    WHERE grantee = 'staff'`}
+/>
+
+```text
++---------+-----------+---------+-----------+
+| grantee | privilege | on_kind | on_name   |
++---------+-----------+---------+-----------+
+| staff   | USAGE     | secret  | warehouse |
++---------+-----------+---------+-----------+
+```
+
+### Let someone branch
+
+`GRANT CLONE` lets a user make branches of a database or a schema, and it owns each one it makes. `GRANT APPLY`
+lets a user apply a project to a database, without being an admin. `GRANT APPROVE` lets a user
+[approve a plan](/pondra/guides/approvals/) that waits on a database, and neither apply it nor read rows.
+
+**When to use it:** a developer makes a branch of the sales schema to try a change in.
+
+<Ways
+  ours
+  sql={`-- Staff may make branches of the sales schema
+    GRANT CLONE ON SCHEMA sales TO staff;`}
+  after={`SELECT grantee, privilege, on_kind, on_name
+    FROM pondra.grants
+    WHERE grantee = 'staff'
+    ORDER BY privilege`}
+/>
+
+```text
++---------+-----------+---------+---------+
+| grantee | privilege | on_kind | on_name |
++---------+-----------+---------+---------+
+| staff   | CLONE     | schema  | sales   |
++---------+-----------+---------+---------+
+```
+
+### Give a role to users
+
+Gives every member of a role the rights the role holds. `TO public` gives the role to every user.
+
+**When to use it:** every user should get a set of rights, and no one should have to be added by hand.
+
+<Ways
+  ours
+  sql={`-- Every user is a member of staff
+    GRANT staff TO public;`}
+  after={`SELECT name, member_of FROM pondra.users
+    WHERE name = 'public'`}
+/>
+
+```text
++--------+-----------+
+| name   | member_of |
++--------+-----------+
+| public | staff     |
++--------+-----------+
+```
+
+## Take a right back
+
+`REVOKE` takes back a grant, as `GRANT` named it. A column or a condition in the `REVOKE` takes back only that
+part of the grant.
+
+### Remove a grant
+
+Removes a grant from a role. The rights the role keeps stay.
+
+**When to use it:** a role no longer needs to read a table.
+
+<Ways
+  ours
+  sql={`-- Temps no longer read the orders
+    REVOKE SELECT ON orders FROM temps;`}
+  after={`SELECT grantee, privilege, on_kind, on_name
+    FROM pondra.grants
+    ORDER BY grantee`}
+/>
+
+```text
++----------+-----------+---------+---------+
+| grantee  | privilege | on_kind | on_name |
++----------+-----------+---------+---------+
+| auditors | SELECT    | schema  | sales   |
++----------+-----------+---------+---------+
+```
+
+## Whole jobs
+
+Several statements together, each one in a row.
+
+### Set up a read-only analyst
+
+Makes a role for reads only, gives it some columns and a quota, and gives it to every user.
+
+```sql
+-- A role that reads only, and no more than 500 rows at once
+CREATE ROLE analyst READ ONLY MAX_ROWS 500;
+
+-- Its reads: the region and the amount, not the id
+GRANT SELECT (region, amount) ON orders TO analyst;
+
+-- Every user is an analyst
+GRANT analyst TO public;
+
+-- What the analyst holds now
+SELECT grantee, privilege, on_name, columns
+FROM pondra.grants
+WHERE grantee = 'analyst';
+```
+
+```text
++---------+-----------+---------+----------------+
+| grantee | privilege | on_name | columns        |
++---------+-----------+---------+----------------+
+| analyst | SELECT    | orders  | region, amount |
++---------+-----------+---------+----------------+
+```
+
+### Retire a role
+
+Takes its rights back, then removes it, so no grant is left behind.
+
+```sql
+-- Take the auditors' read of the sales schema back
+REVOKE SELECT ON SCHEMA sales FROM auditors;
+
+-- Then the role itself goes
+DROP ROLE auditors;
+
+-- The roles left
+SELECT name FROM pondra.users WHERE kind = 'role' ORDER BY name;
+```
+
+```text
++-----------+
+| name      |
++-----------+
+| analyst   |
+| reporters |
+| staff     |
+| temps     |
++-----------+
+```
+
+## See who has what
+
+The lake lists its users and roles, and every grant, in two tables. A user sees its own.
+
+```sql
+-- The users and roles, and what each may do
+SELECT name, kind, read_only FROM pondra.users ORDER BY name;
+```
+
+```text
++-----------+------------+-----------+
+| name      | kind       | read_only |
++-----------+------------+-----------+
+| analyst   | role       | true      |
+| public    | every user | false     |
+| reporters | role       | false     |
+| staff     | role       | false     |
+| temps     | role       | false     |
++-----------+------------+-----------+
+```
+
+```sql
+-- Every grant, with its columns and rows
+SELECT grantee, privilege, on_name, columns, rows
+FROM pondra.grants
+ORDER BY grantee, on_name, privilege;
+```
+
+```text
++---------+-----------+---------+----------------+------+
+| grantee | privilege | on_name | columns        | rows |
++---------+-----------+---------+----------------+------+
+| analyst | SELECT    | orders  | region, amount |      |
+| temps   | SELECT    | orders  |                |      |
++---------+-----------+---------+----------------+------+
+```
+
+
+## What it answers
+
+A statement that changes something answers with a JSON line over HTTP:
+
+```text
+{"granted":["select"],"to":["staff"]}
+{"revoked":["select"],"from":["temps"]}
+{"role":"analysts"}
+{"user":"staff","altered":true}
+```
+
+## Good to know
+
+- Only a superuser, or the admin token, makes users, roles, tokens and grants. Anyone else who tries is refused.
+- A request with no token, or a wrong one, is refused with `401`.
+- A table a user isn't granted reads as not found. A column or a write it isn't granted is refused with
+  `permission denied`, and so is a filter on a column it may not read.
+- `DROP ROLE` takes its grants and its members with it, at once, on every node.
+- A grant that says `WHERE` is a filter on the rows, and its `REVOKE` must name the same condition to take
+  only that part back.
+- When a user holds roles with quotas, the tightest of them applies.
+- A user under `WRITES TO BRANCH` writes to its branch alone. Its sessions start in that branch, where `INSERT`,
+  `UPDATE`, `DELETE` and `MERGE` write, and a write to any other table is refused with `42501`.
+
+## Related
+
+- [Users, roles and grants](/pondra/guides/users/): the same, one job at a time, down to some columns.
+- [Limit which rows a user sees](/pondra/guides/row-limits/): `GRANT … WHERE`, by example.
+- [Limit what a user may use](/pondra/guides/quotas/): statements, time, memory and rows.
+- [Single sign-on](/pondra/guides/single-sign-on/): let people sign in with a company account, and map its
+  groups to roles.
+- [System columns and tables](/pondra/sql/system-tables/): `pondra.users` and `pondra.grants`, the lists these statements
+  change.
+- [CREATE SECRET](/pondra/sql/create-secret/): the secrets a `GRANT USAGE` gives access to.

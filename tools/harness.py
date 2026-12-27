@@ -2211,7 +2211,9 @@ def compacting():
     outside the lake's lock and takes it only to swap the files in (`tier::maintain`, R1b): before, every COMMIT, UPDATE,
     COPY and DDL waited out the whole compaction under the round's lock. A compaction that starts beside them plans on the
     background's share of the partitions (`pace::partitions`, R1c), so they keep about 3/4 of the cores. A commit's median
-    beside it stays within 10% of its median alone (or 5 ms), and no commit beside it waits half the compaction (or 1 s;
+    beside it stays within 10% of its median alone (or 5 ms), but for what the disk's own syncs take longer meanwhile
+    (`synced`: a round of 20 s takes 0.9 s now, all of it writing, and a CI runner's disk put 6 to 30 ms on the median of the 15 to 18
+    commits beside it, 2.7 and 3.1 ms where the disk keeps up), and no commit beside it waits half the compaction (or 1 s;
     the wait it guards against was all of it, one commit held for the whole round: a tenth failed now and then on a CI
     runner, whose disk once held one commit 2.7 s of a 20.5 s round, #1254). Not its p99: on a folder lake the compaction's files and the
     catalog's WAL share one disk, and a commit's sync waits behind the compaction's writes there now and then. A CI
@@ -2234,7 +2236,7 @@ def compacting():
     for g in range(7):  # (seven generations, no run of 4 among them: the table compacts at its eighth, `tier::merge`)
         fill(g, sizes[g])
         call(A.port, "POST", "/tier", timeout=600)
-    stop, times, wrong = threading.Event(), {"commit": [], "point": [], "dashboard": []}, []
+    stop, times, wrong = threading.Event(), {"commit": [], "point": [], "dashboard": [], "disk": []}, []
     want = q("SELECT g, count(*) AS n, sum(x) AS s FROM d GROUP BY g ORDER BY g")
 
     def timed(kind, statement, check=None, gap=0.02):
@@ -2249,7 +2251,24 @@ def compacting():
                 wrong.append((kind, str(got)[:200]))
             time.sleep(gap)
 
-    threads = [
+    def synced():
+        """What a folder lake's disk takes for a commit's syncs: a small new file, and then its folder."""
+        beside, n = tempfile.mkdtemp(prefix="pondra-"), 0
+        folder = os.open(beside, os.O_RDONLY)
+        while not stop.is_set():
+            t, n = time.time(), n + 1
+            with open(os.path.join(beside, str(n)), "wb") as f:
+                f.write(b"x" * 1000)
+                f.flush()
+                os.fsync(f.fileno())
+            os.fsync(folder)
+            times["disk"].append((t, (time.time() - t) * 1000))
+            time.sleep(0.02)
+        os.close(folder)
+        shutil.rmtree(beside, ignore_errors=True)
+
+    threads = [] if A.s3 else [threading.Thread(target=synced, daemon=True)]
+    threads += [
         threading.Thread(target=timed, args=("commit", lambda: "UPDATE s SET n = n + 1 WHERE id = 1", lambda a: isinstance(a, dict) and a.get("rows") == 1), daemon=True),
         threading.Thread(target=timed, args=("point", lambda: f"SELECT v FROM k WHERE id = {random.randrange(1, N)}", lambda a: len(a) == 1), daemon=True),
         threading.Thread(target=timed, args=("dashboard", lambda: f"SELECT g, count(*) AS n, sum(x) AS s FROM d GROUP BY g ORDER BY g -- {uuid.uuid4()}", lambda a: a == want, 0.1), daemon=True),
@@ -2271,10 +2290,11 @@ def compacting():
     alone = {k: [ms for t, ms in v if t < began - 0.5] for k, v in times.items()}
     beside = {k: [ms for t, ms in v if began <= t <= ended] for k, v in times.items()}
     said = {k: f"{k} p50 {p(alone[k], 0.5):.1f}/{p(beside[k], 0.5):.1f} ms, p99 {p(alone[k], 0.99):.1f}/{p(beside[k], 0.99):.1f} ms ({len(alone[k])}/{len(beside[k])})" for k in times}
+    disk = 0 if A.s3 else max(0, p(beside["disk"], 0.5) - p(alone["disk"], 0.5))
     checks = {
         "every answer is right, and the table reads right after its compaction": not wrong and rows == N + 1000,
         "the compaction ran as paced work beside them": compacted > 0,
-        "a commit's median beside a big compaction stays within 10% of its median alone (or 5 ms)": p(beside["commit"], 0.5) <= max(1.1 * p(alone["commit"], 0.5), p(alone["commit"], 0.5) + 5),
+        "a commit's median beside a big compaction stays within 10% of its median alone (or 5 ms), but for the disk's own wait": p(beside["commit"], 0.5) - disk <= max(1.1 * p(alone["commit"], 0.5), p(alone["commit"], 0.5) + 5),
         "no commit beside it waits half the compaction (or 1 s)": max(beside["commit"], default=0) < max(1000, (ended - began) * 500),
         "key lookups' and the dashboard's p99s beside it stay within 2x (or 50 ms)": all(p(beside[k], 0.99) <= max(2 * p(alone[k], 0.99), p(alone[k], 0.99) + 50) for k in ("point", "dashboard")),
     }
@@ -6500,25 +6520,25 @@ def flight():
     sent = [(per_user, (5, "u0"), (5, "'u0'")), (per_user, (100, "u3"), (100, "'u3'")),
             (since, (datetime.datetime(2026, 9, 22, 10, 0),), ("TIMESTAMP '2026-09-22 10:00:00'",)),
             (since, (zoned,), ("TIMESTAMPTZ '2026-09-22 12:00:00+02:00'",)), (plain, None, ())]
-    def answers(port, fport):  # (each of `sent` written in, over HTTP, and prepared with its values, over ADBC)
+    def answers(port, fport, mark):  # (each of `sent` written in, over HTTP, and prepared with its values, over ADBC)
         conn = adbc.connect(f"grpc://127.0.0.1:{fport}", db_kwargs={"adbc.flight.sql.authorization_header": "Bearer a"}, autocommit=True)
         cur, written, prepared = conn.cursor(), [], []
         try:
             for sql, values, literals in sent:
                 written.append(call(port, "POST", "/sql", sql.format(*literals).encode(), headers={"authorization": "Bearer a"}))
-                cur.execute(sql.format(*[f"${i + 1}" for i in range(len(literals))]), parameters=values)
+                cur.execute(sql.format(*[mark(i + 1) for i in range(len(literals))]), parameters=values)
                 prepared.append([dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()])
         except Exception as e:  # (a refusal fails the check, it doesn't end the run)
             prepared = str(e).splitlines()[0][:200]
         cur.close(); conn.close()
         return written, prepared
-    on_two = answers(port, fport)
+    on_two = answers(port, fport, "${}".format)
     alone = Node(new_lake(), port + 2, flight=f"127.0.0.1:{fport + 2}", **tokens).start()
     for sql in ["CREATE TABLE ev (user VARCHAR, amount BIGINT, ts TIMESTAMP)",
                 "INSERT INTO ev VALUES ('u0', 5, TIMESTAMP '2026-09-22 10:00:00'), ('u1', 5, TIMESTAMP '2026-09-22 09:00:00'), "
                 "('u3', 100, TIMESTAMP '2026-09-22 11:00:00'), ('u4', 100, TIMESTAMP '2026-09-21 11:00:00')"]:
         call(alone.port, "POST", "/sql", sql.encode(), headers={"authorization": "Bearer a"})
-    on_one = answers(alone.port, fport + 2)
+    on_one = answers(alone.port, fport + 2, lambda n: "?")
     alone.kill()
     # A prepared INSERT writes its values, once and for each row of `executemany`; an `executemany` of no rows writes none
     # (not the values bound before). A value missing is refused in every door's words (42P02).
@@ -6556,7 +6576,7 @@ def flight():
             raise
     ended = sqlstate_of(after_commit)
     cur.close(); conn.close()
-    checks["a Flight SQL prepared statement answers as its values written in: with values, again with others, a timestamp's, a zoned one's, and with none, on two nodes (bound into the text) and on one (typed)"] = \
+    checks["a Flight SQL prepared statement answers as its values written in: with values, again with others, a timestamp's, a zoned one's, and with none, on two nodes (bound into the text, each a $1) and on one (typed, each a ?)"] = \
         on_two[0] == on_two[1] and on_one[0] == on_one[1]
     checks["a prepared INSERT over Flight SQL writes its values, executed once and for each row of executemany, and none for an executemany of none"] = \
         bound_rows == [{"user": "bound", "s": 3}, {"user": "many", "s": 3}] and many == 2
@@ -36966,6 +36986,9 @@ def cursors():
             cur.execute("DECLARE r CURSOR FOR SELECT 1")
             c.rollback()
             checks["ROLLBACK ends a cursor without HOLD"] = first_error(c, "FETCH 1 FROM r") == "34000"
+            cur.execute("DECLARE rh CURSOR WITH HOLD FOR SELECT 1")
+            c.rollback()
+            checks["ROLLBACK ends its own cursor WITH HOLD too"] = first_error(c, "FETCH 1 FROM rh") == "34000"
 
         # Cancelling: psycopg's cancel() (the extended protocol) and psql's Ctrl-C (the simple one).
         with psycopg.connect(url, autocommit=True) as ca:
@@ -38012,11 +38035,12 @@ def withwrites():
 
         def refused():
             got = {label: post(text)[1] for label, text in refusals.items()}
-            got["a write into a temporary table"] = sqlstate_of(lambda: c.execute("WITH d AS (INSERT INTO tt VALUES (1) RETURNING id) SELECT * FROM d"))
             info["refused: SQLSTATE by case"] = got
             return all(v == "0A000" for v in got.values())
-        check("refused 0A000, before anything runs: a table read by another part, through a view, two writes of one table, a named write with no RETURNING, MERGE as a CTE, a write under a subquery or in a CTE's own WITH, a CTE named like a view, a write into a temporary table", refused)
+        check("refused 0A000, before anything runs: a table read by another part, through a view, two writes of one table, a named write with no RETURNING, MERGE as a CTE, a write under a subquery or in a CTE's own WITH, a CTE named like a view", refused)
         check("...and orders and archive are as they were before those statements", lambda: state() == before)
+        check("a write into the session's own table is taken, its row given and kept",
+              lambda: c.execute("WITH d AS (INSERT INTO tt VALUES (1) RETURNING id) SELECT * FROM d").fetchall() == [(1,)] and c.execute("SELECT * FROM tt").fetchall() == [(1,)])
 
         # A job sent again is refused 55000 before anything runs: order 3 moved once, and archive holds one row of it.
         job_sql = "WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *) INSERT INTO archive SELECT * FROM d"
@@ -39037,11 +39061,11 @@ def friendly():
     files.shutdown()
     files.server_close()
     shutil.rmtree(pq_dir, ignore_errors=True)
-    # the docs name the built-in names extension.rs has, each one (sql/index.mdx)
+    # the docs name the built-in names extension.rs has, each one (sql/install.mdx)
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
     built = re.findall(r'\("([a-z_]+)", "', open(os.path.join(root, "src", "extension.rs")).read().split("const BUILT_IN")[1].split("];")[0])
-    docs = open(os.path.join(root, "site", "src", "content", "docs", "sql", "index.mdx")).read().split("DuckDB scripts that begin with")[1].split("## The reference")[0]
-    checks["sql/index.mdx names every built-in extension in extension.rs"] = len(built) > 0 and all(f"`{n}`" in docs for n in built)
+    docs = open(os.path.join(root, "site", "src", "content", "docs", "sql", "install.mdx")).read().split("\n### DuckDB's names\n")[1].split("\n### ")[0]
+    checks["sql/install.mdx names every built-in extension in extension.rs"] = len(built) > 0 and all(f"`{n}`" in docs for n in built)
     for n in nodes:
         n.kill()
     ok = all(checks.values())
@@ -40479,7 +40503,9 @@ def matches():
                 rows.append((f"s{s:04d}", day, price[s]))
         _mx_put(q, "ticks", rows)
         settled = _mx_settled(lake, "dips", _mx_us(f"2026-10-01 00:{2 * c + 2:02d}:00"))
-        want, got = _mx_decided(q, "ticks", MX_TICKER), q("SELECT * FROM dips ORDER BY symbol, start_day")
+        # (`_mx_settled` reads the mark in storage, which a busy node shows its readers a moment later)
+        want = _mx_decided(q, "ticks", MX_TICKER)
+        got = until(lambda: q("SELECT * FROM dips ORDER BY symbol, start_day"), want, 10)
         stream.append({"settled": settled, "same": got == want, "once": len(got) == len({(r["symbol"], r["start_day"]) for r in got}),
                        "decided": len(want), "written": len(got)})
     time.sleep(3)  # idle (2 s): the watermark moves with the clock, and no run commits anything

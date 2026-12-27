@@ -1,0 +1,110 @@
+---
+title: Use dbt
+description: Run dbt projects on a Pondra node, with dbt-postgres or with Pondra's adapter for keys and views.
+---
+
+dbt builds a project's models as views and tables, and keeps their snapshots and tests, through a node's
+Postgres port. Two adapters work. `dbt-postgres` is dbt's own Postgres adapter. `dbt-pondra` adds what Pondra
+has beyond Postgres: tables with a key or a layout, `MERGE` for incremental models, and materialized views
+that Pondra keeps current.
+
+| You have | Use |
+|---|---|
+| views, tables and snapshots, as on Postgres | [dbt-postgres](#install) |
+| tables with a key, incremental models that merge, or views that stay current | [dbt-pondra](#models-that-add-rows) |
+
+## Install
+
+Install the adapter with pip. Start a node with a Postgres port (`--pg`), as in
+[Connect BI and SQL tools](/pondra/guides/bi-tools/).
+
+```bash norun
+# dbt's own Postgres adapter
+pip install dbt-postgres
+
+# Pondra's adapter, from a clone of the repository (dbt-core 1.9 or later)
+pip install ./python/dbt-pondra
+```
+
+The tests before each release run dbt-postgres 1.11 with dbt-core 1.12. They build seeds, a view, a table, the
+incremental models, a snapshot, data tests and `dbt docs generate`, and run twice. Each model's rows equal
+Postgres 16's.
+
+## Your profile
+
+Point a profile at the node. Use `type: postgres` for dbt-postgres, or `type: pondra` for Pondra's adapter. The
+keys are the same either way.
+
+```yaml
+# ~/.dbt/profiles.yml
+shop:
+  target: dev
+  outputs:
+    dev:
+      type: postgres     # or pondra, with the adapter
+      host: localhost
+      port: 5432
+      user: admin
+      password: "{{ env_var('PONDRA_TOKEN') }}"
+      dbname: lake
+      schema: analytics
+      threads: 1
+```
+
+dbt makes schemas and tables, so it needs the `admin` user, and the admin token as its password. `dbname` is
+the lake's folder name.
+
+Then run dbt as usual:
+
+```bash norun
+# Load the seeds, build the models, snapshot and test them
+dbt seed && dbt run && dbt snapshot && dbt test
+
+# Build the docs site
+dbt docs generate
+```
+
+## Models that add rows
+
+An incremental model adds the rows that are new since its last run. With a `unique_key`, dbt merges them by
+that key. With `dbt-pondra` the merge is one `MERGE` by default. With dbt-postgres it is `delete+insert`, which
+is two statements on Pondra. Without a `unique_key`, the rows are appended.
+
+Choose a strategy with `incremental_strategy`: `merge`, `delete+insert` or `append`, as on Postgres. A model
+with a `unique_key` gives its rows one key, so a row that comes again replaces the one before.
+
+## What differs
+
+- **Keys and layouts are model configs.** `dbt-pondra` takes Pondra's table options as configs:
+  `primary_key`, `partition_by`, `cluster_by` and `order_by`. For example,
+  `{{ config(materialized='table', primary_key='id', partition_by='day(ts)') }}`. A plain `INSERT` of a key
+  that is there is refused. See [How rows are kept by key](/pondra/concepts/keyed-tables/).
+- **Materialized views.** `materialized='materialized_view'` makes a [materialized view](/pondra/guides/views/),
+  which Pondra keeps current. A plain run only logs it. A changed query needs `--full-refresh`.
+- **Rebuilds rename a table.** A second run builds a new table or view and renames it into place, with
+  `ALTER … RENAME`, as on Postgres. For a table that a materialized view reads, see the first item under
+  Good to know.
+- **Schemas are Pondra's schemas.** dbt's `analytics` is `lake.analytics`, and other clients read
+  `analytics.customer_totals` too.
+- **Results are lake tables.** A dbt table can be [published as Delta or Iceberg](/pondra/guides/other-engines/),
+  queried over HTTP, or kept current by a materialized view that dbt doesn't need to rebuild.
+
+## Snapshots and tests
+
+Seeds, snapshots and data tests work as on Postgres. Snapshots are tested with the `check` strategy.
+
+## Good to know
+
+- A materialized view keeps reading the table it was made on, even after that table is renamed. So when a
+  rebuild renames a new table into the old name, the view goes on reading the old one, and shows stale rows.
+  Drop the view before rebuilding such a table, and create it again after.
+- `order_by` takes one column of a keyed table. dbt reports `order_by takes one column` for more.
+- The adapter doesn't support an enforced contract, or an `unlogged` model with a key or a layout.
+- The `reader` and `writer` tokens can't create tables. dbt needs `admin`, as the [Postgres port](/pondra/reference/postgres/#connect) lists.
+
+## Related
+
+- [Connect BI and SQL tools](/pondra/guides/bi-tools/): the settings dbt uses, and the other tools that read a node.
+- [Keep a view current](/pondra/guides/views/): the materialized views that dbt builds.
+- [Share tables with other engines](/pondra/guides/other-engines/): reading a dbt table as Delta or Iceberg.
+- [How rows are kept by key](/pondra/concepts/keyed-tables/): what a `primary_key` does to a write.
