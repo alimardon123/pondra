@@ -18,7 +18,7 @@
 //!   constant (a join's, a top N's, a subquery's) is a plain cast again (`DaysCast`): files are passed over by a cast, not by a function.
 use crate::file_numbers::units;
 use pondra_base::columnar::answered;
-use pondra_base::date_trunc::{day_asked_of, is_day_of};
+use pondra_base::date_trunc::{days_asked_of, is_day_of};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Float32Type, Float64Type};
@@ -303,7 +303,7 @@ impl ScalarUDFImpl for Narrowed {
     /// function.
     fn preimage(&self, args: &[Expr], lit: &Expr, info: &SimplifyContext) -> Result<PreimageResult> {
         if let Expr::Literal(ScalarValue::Date32(Some(day)), _) = lit {
-            return day_asked_of(&args[0], *day, info);
+            return days_asked_of(&args[0], *day, *day, info);
         }
         let (Expr::Literal(answer, _), false) = (lit, self.lenient) else { return Ok(PreimageResult::None) };
         if crate::type_names::whole_type(&info.get_data_type(&args[1])?).is_some() {

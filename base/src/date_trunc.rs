@@ -136,8 +136,7 @@ impl Part {
         let zone: Tz = zone.parse().ok()?;
         let local = zone.from_utc_datetime(&DateTime::from_timestamp(at.div_euclid(each), 0)?.naive_utc()).naive_local();
         let first = self.cut(local.and_utc().timestamp(), 1);
-        let moment = |local: i64| zone.from_local_datetime(&DateTime::from_timestamp(local, 0)?.naive_utc()).single()?.timestamp().checked_mul(each);
-        Some((moment(first)?, moment(next(first, 1)?)?))
+        Some((shown(first, each, zone)?, shown(next(first, 1)?, each, zone)?))
     }
 
     fn cut_interval(self, i: IntervalMonthDayNano) -> IntervalMonthDayNano {
@@ -150,6 +149,12 @@ impl Part {
             Part::Years(n, _) => IntervalMonthDayNano::new(whole(i.months, 12 * n), 0, 0),
         }
     }
+}
+
+/// The moment, in a unit that a second has `each` of, when `zone`'s clock shows `local` (in seconds): None when it does twice, or never.
+fn shown(local: i64, each: i64, zone: Tz) -> Option<i64> {
+    use chrono::{DateTime, TimeZone};
+    zone.from_local_datetime(&DateTime::from_timestamp(local, 0)?.naive_utc()).single()?.timestamp().checked_mul(each)
 }
 
 /// The year and the month (from 1) of a day counted from 1970-01-01, in the Gregorian calendar before it was there too, a year
@@ -323,23 +328,19 @@ fn days_of<T: ArrowTimestampType>(x: &ArrayRef, zone: Option<&str>) -> Result<Ar
     Ok(Arc::new(Date32Array::new(days.into(), a.nulls().cloned())))
 }
 
-/// What a filter on the DATE of `x`, a moment, asks of `x` itself (`asked_of`): `ts::date = '2026-04-09'` is from that day's first moment
-/// to before the next one's, by its zone's clock.
-pub fn day_asked_of(x: &Expr, day: i32, info: &SimplifyContext) -> Result<PreimageResult> {
-    use chrono::{DateTime, TimeZone};
+/// What a filter `x::DATE` between the days `first` and `last` asks of `x` itself: from the first one's midnight to before the midnight after
+/// the last, by the clock of `x`'s zone. None where that clock shows one of them twice, or never.
+pub fn days_asked_of(x: &Expr, first: i32, last: i32, info: &SimplifyContext) -> Result<PreimageResult> {
     let moment = info.get_data_type(x)?;
     let DataType::Timestamp(unit, zone) = &moment else { return Ok(PreimageResult::None) };
-    let (midnight, zone) = (i64::from(day) * DAY, zone.as_deref().filter(|z| !is_utc(z)));
-    let first = match zone {
-        None => Some(midnight),
-        Some(zone) => {
-            let zone: Tz = zone.parse()?;
-            DateTime::from_timestamp(midnight, 0).and_then(|at| Some(zone.from_local_datetime(&at.naive_utc()).single()?.timestamp()))
-        }
+    let each = per_second(*unit);
+    let midnight = |day: i64| match zone.as_deref().filter(|z| !is_utc(z)) {
+        Some(zone) => shown(day * DAY, each, zone.parse().ok()?),
+        None => (day * DAY).checked_mul(each),
     };
-    let Some(first) = first.and_then(|first| first.checked_mul(per_second(*unit))) else { return Ok(PreimageResult::None) };
-    let first = Expr::Literal(ScalarValue::Int64(Some(first)).cast_to(&moment)?, None);
-    asked_of(x, &first, info, &|at, each| Part::Day.around(at, each, zone))
+    let (Some(from), Some(to)) = (midnight(first.into()), midnight(last as i64 + 1)) else { return Ok(PreimageResult::None) };
+    let at = Expr::Literal(ScalarValue::Int64(Some(from)).cast_to(&moment)?, None);
+    asked_of(x, &at, info, &|_, _| Some((from, to)))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]

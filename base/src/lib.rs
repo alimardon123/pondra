@@ -26,6 +26,7 @@ pub mod settings;
 // A section read as a table: every `pondra.*` list the registry gives (`pondra.settings`, `pondra.kinds`, …).
 pub mod lists;
 pub mod answer;
+pub mod from_json;
 // Nested arrays rebuilt child by child: a struct's NULLs pushed into its fields (the engine's rule, the Iceberg scan), nested fields renamed.
 pub mod nested;
 // One name for each type at every door, Postgres's as the base: one table, `NAMES`, and Postgres's own (`TYPES`).

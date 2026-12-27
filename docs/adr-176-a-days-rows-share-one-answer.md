@@ -21,7 +21,7 @@ A filter on a moment's day, `WHERE created_at::date = '2026-04-09'`, did all of 
    where any of the three has a change the rules say whether the clock read that time once, twice or never.
 3. **They are the only way** `date_trunc`, `date_diff`, `AT TIME ZONE`, a session's casts, `extract` and a sum with an interval read a zone
    (`zones::Rows`), so all of them give one answer.
-4. **A moment's DATE is asked of the moment** (`date_trunc::day_asked_of`, by `narrowed.rs` as for a decimal's rounding): `ts::date = d` is
+4. **A moment's DATE is asked of the moment** (`date_trunc::days_asked_of`, by `narrowed.rs` as for a decimal's rounding): `ts::date = d` is
    `ts >= d AND ts < d + 1`, by the clock of its zone, and `<`, `<=`, `>`, `>=`, `BETWEEN` and `IN` likewise. Files, pages and batches are passed over by it. A day that its zone
    begins twice, or never, is left as written. A day that no constant is beside, a join's or a top N's, stays a plain cast (`narrowed::DaysCast`):
    DataFusion passes over files by a cast as the query runs, and by no function.
