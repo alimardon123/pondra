@@ -137,6 +137,7 @@ what each page **owns**. A topic is explained on its owner page only; every othe
 | `guides/environments.mdx` | branches: `CREATE DATABASE … CLONE`, writes apart, `pondra.diff`, `REFRESH`, `pondra branch` and `switch`, separate servers | ADR-047, ADR-058 |
 | `guides/projects.mdx` | project files, `pondra init`, `plan`, `apply`, `test`, `status`, `capture`, `export`, migrations, seeds | ADR-060, `src/project.rs`, `src/apply.rs` |
 | `guides/deploy-from-ci.mdx` | `pondra ci init`, a database for each pull request, `pondra diff`, protected databases | ADR-060, `src/ci.rs` |
+| `guides/approvals.mdx` | a database whose applies wait: `approval`, `GRANT APPROVE`, `pondra approve`, `pondra.plans`, `--emergency` | ADR-135 |
 | `guides/git.mdx` | Git folders: git tokens and their `SCOPE`, `git_checkout`, `git_status`, `git_commit`, `git_pull`, `git_pull_request` | ADR-060 §8, `src/git.rs` |
 
 ### Connect
