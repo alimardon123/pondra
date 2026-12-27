@@ -665,21 +665,21 @@ struct Reading {
     given: Vec<(String, DataType)>,
     names: Vec<String>,
     types: Vec<(String, String)>,
-    /// The keys its sample didn't show of columns with a DEFAULT, each with its table's type, where that isn't a text, and the DEFAULT.
-    late: Vec<(String, Option<String>, String)>,
+    /// The keys its sample didn't show of columns with a DEFAULT, each with its column's type, as SQL writes it, and the DEFAULT.
+    late: Vec<(String, String, String)>,
 }
 
 impl Reading {
-    /// The query that reads `files` this way: a row without a late key takes its column's DEFAULT.
+    /// The query that reads `files` this way: a row without a late key takes its column's DEFAULT, as the column's type (`zip VARCHAR DEFAULT 0`
+    /// beside a late `007` is no number).
     fn query(&self, format: &str, files: &[&str], reader: &BTreeMap<String, String>) -> String {
         let query = reader_query(format, files, reader, &self.types);
         if self.late.is_empty() {
             return query;
         }
         let late = self.late.iter().map(|(c, to, default)| {
-            let text = self.types.iter().any(|(n, t)| n == c && t == "VARCHAR");
-            let (c, to) = (crate::text::quoted(c), to.as_ref().filter(|_| text));
-            format!("COALESCE({}, {default}) AS {c}", to.map_or_else(|| c.clone(), |to| format!("CAST({c} AS {to})")))
+            let c = crate::text::quoted(c);
+            format!("COALESCE(CAST({c} AS {to}), CAST({default} AS {to})) AS {c}")
         });
         query.replacen("SELECT *", &format!("SELECT * REPLACE ({})", late.collect::<Vec<_>>().join(", ")), 1)
     }
@@ -777,8 +777,10 @@ impl Loading<'_> {
     async fn refused(&self, p: &Piece, read: &Reading, e: anyhow::Error) -> anyhow::Error {
         let (lake, scope) = (&self.app.lake, &self.by.scope);
         // (the columns whose texts INSERT's cast reads, each with its table column's type)
-        let texts: Vec<(usize, DataType)> = read.given.iter().zip(&read.names).enumerate().filter_map(|(i, ((c, inferred), name))| {
-            let text = read.types.iter().find(|(n, _)| n == c).map_or(inferred.is_string(), |(_, t)| t == "VARCHAR");
+        let shown = read.given.iter().map(|(c, inferred)| (c, inferred.is_string()));
+        let keys = shown.chain(read.names.iter().skip(read.given.len()).map(|c| (c, false))); // (a JSON file's, those its sample didn't show too)
+        let texts: Vec<(usize, DataType)> = keys.zip(&read.names).enumerate().filter_map(|(i, ((c, inferred), name))| {
+            let text = read.types.iter().find(|(n, _)| n == c).map_or(inferred, |(_, t)| t == "VARCHAR");
             let to = crate::answer::dtype(self.table_types.get(name)?).ok()?;
             (text && !to.is_string()).then_some((i, to))
         }).collect();
@@ -1025,7 +1027,7 @@ fn json_as(table_type: &str, inferred: Option<&DataType>) -> Option<String> {
 /// The columns a JSON file is read with (`read_json`'s `types`): the sample's keys as `json_as` has them, and each column of the table that the
 /// sample didn't show, which `names`, the INSERT's columns, gets too; one with a DEFAULT, or an identity that takes a value, in `late` with
 /// it. An identity that always counts is left out: its numbers are its own.
-fn json_columns(given: &[(String, DataType)], names: &mut Vec<String>, late: &mut Vec<(String, Option<String>, String)>, cols: &[String], meta: &TableMeta, table_types: &BTreeMap<String, String>) -> Vec<(String, String)> {
+fn json_columns(given: &[(String, DataType)], names: &mut Vec<String>, late: &mut Vec<(String, String, String)>, cols: &[String], meta: &TableMeta, table_types: &BTreeMap<String, String>) -> Vec<(String, String)> {
     let mut types: Vec<(String, String)> = given.iter().filter_map(|(c, inferred)| Some((c.clone(), json_as(table_types.get(c)?, Some(inferred))?))).collect();
     let takes = |c: &String| meta.list().columns.iter().any(|m| !m.dropped && m.name == *c && !m.identity.as_ref().is_some_and(|i| i.always));
     for c in cols.iter().filter(|c| !given.iter().any(|(g, _)| g == *c) && takes(*c)) {
@@ -1034,8 +1036,7 @@ fn json_columns(given: &[(String, DataType)], names: &mut Vec<String>, late: &mu
             types.push((c.clone(), t)); // (after the others: `read_json` gives the keys it adds in this order, last)
             names.push(c.clone());
             if let Some(default) = crate::rules::rows::default_sql(meta, c) {
-                let to = crate::answer::dtype(table_type).is_ok_and(|t| !t.is_string()).then(|| crate::answer::cast_named(table_type));
-                late.push((c.clone(), to, default));
+                late.push((c.clone(), crate::answer::cast_named(table_type), default));
             }
         }
     }

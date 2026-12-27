@@ -18428,6 +18428,18 @@ mod tests {
                 let each = run(format!("SELECT count(*), count(DISTINCT u), count(DISTINCT s), count(DISTINCT own) FROM {table}")).await;
                 assert_eq!(each, format!("{} {} {} {}", 1501 * files, 1500 * files + 1, 1500 * files + 1, 1501 * files), "{table}: a default is worked out for each row");
             }
+            // (a DEFAULT of another type than its column: the column's type is the one the late value has, and the DEFAULT too)
+            let odd = r#"{"id": 1500, "zip": "007", "due": "soon", "on": false, "n": 9007199254740993, "part": 0.123456789012345678}"#;
+            std::fs::write(at.join("e.json"), rows[..1500].iter().map(String::as_str).chain([odd]).collect::<Vec<_>>().join("\n")).unwrap();
+            run("CREATE TABLE odd (id BIGINT, zip VARCHAR DEFAULT 0, due VARCHAR DEFAULT '2020-02-02'::date, \"on\" BOOLEAN DEFAULT 1, n BIGINT DEFAULT 3e0::double, part DECIMAL(38, 18) DEFAULT 0.5::double)".into()).await;
+            run(format!("COPY INTO odd FROM '{}/e.json'", at.display())).await;
+            assert_eq!(run("SELECT zip, due, \"on\", n, part FROM odd WHERE id = 1500".into()).await, "007 soon false 9007199254740993 0.123456789012345678");
+            assert_eq!(run("SELECT DISTINCT zip, due, \"on\", n, part FROM odd WHERE id < 1500".into()).await, "0 2020-02-02 true 3 0.500000000000000000");
+            // (a late value that its column refuses names its file)
+            run("CREATE TABLE days (id BIGINT, due DATE DEFAULT '2020-02-02')".into()).await;
+            std::fs::write(at.join("f.json"), rows[..1500].iter().map(String::as_str).chain([r#"{"id": 1500, "due": "soon"}"#]).collect::<Vec<_>>().join("\n")).unwrap();
+            let e = run_sql(&app, &node, &format!("COPY INTO days FROM '{}/f.json'", at.display())).await.unwrap_err().to_string();
+            assert!(e.contains("invalid input syntax for type date: \"soon\"") && e.contains("f.json"), "{e}");
             // (no key of the table in its first rows, and each column has a DEFAULT: its rows were refused)
             std::fs::write(at.join("d.json"), format!("{}{{\"n\": 3}}\n", "{}\n".repeat(1200))).unwrap();
             run("CREATE TABLE bare (n INT DEFAULT 7)".into()).await;
