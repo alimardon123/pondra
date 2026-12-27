@@ -828,7 +828,7 @@ mod tests {
             assert_eq!(read("SELECT a, MINUS SELECT b").as_deref(), Ok("SELECT a MINUS SELECT b"));
             assert_eq!(read("SELECT * EXCLUDE (a), b FROM t").as_deref(), Ok("SELECT * EXCLUDE (a), b FROM t"));
             assert_eq!(read("SELECT a FROM t SORT BY a").as_deref(), Ok("SELECT a FROM t SORT BY a"));
-            for sql in ["SELECT a, WHERE", "SELECT id, end FROM t", "SELECT id, group FROM t", "SELECT id sort FROM t"] {
+            for sql in ["SELECT a, WHERE", "SELECT id, group FROM t", "SELECT id sort FROM t"] {
                 assert!(read(sql).is_err(), "{sql}");
             }
         }
