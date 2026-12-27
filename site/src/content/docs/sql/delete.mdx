@@ -418,6 +418,8 @@ Over HTTP, a `DELETE` answers how many rows it removed, and a `TRUNCATE` answers
 - A row of the table that matches several rows of `USING` is removed once.
 - `TRUNCATE` of a table that a foreign key names is refused (`0A000`), unless you add `CASCADE` or truncate the
   table that names it in the same statement.
+- A foreign key said `NOT ENFORCED` doesn't stop a `TRUNCATE`: its child rows stay.
+- `TRUNCATE` of several tables is all or none. If one name is not a table, no table is emptied.
 - Python and PySpark have a method for `DELETE ... WHERE`, and JavaScript has one too. `USING`, a subquery, `RETURNING`
   and `TRUNCATE` have no method of their own, so their examples send the SQL.
 - A retry can't remove a row twice if you give the statement a job id. See [A job id](/pondra/sql/insert/#a-job-id).
