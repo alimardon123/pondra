@@ -167,9 +167,11 @@ impl std::task::Wake for HandsOver {
 /// statement the node answered nobody, its other threads parked (12-27, 4 cores: a point read of 0.4 ms took up to 120 ms
 /// beside plans of 120 ms). Two empty tasks: the worker keeps the last it spawned for itself (its LIFO slot), and the one
 /// before it, or what stood there, goes to the queue, which wakes a parked worker. It finds little to run, and parks where
-/// the sockets are watched. On a page or a runtime of one thread there is no other to wake.
+/// the sockets are watched. On a page or a runtime of one thread there is no other to wake, and a program's own thread that waits
+/// for its answer (in process, no task) watches nothing.
 pub fn long_step() {
-    if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread) {
+    let worker = tokio::task::try_id().is_some();
+    if worker && tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread) {
         tokio::spawn(std::future::ready(()));
         tokio::spawn(std::future::ready(()));
     }
