@@ -1,0 +1,55 @@
+# A date moved by a number of days (Postgres 16's answers), and what a GROUP BY refuses
+
+statement ok
+CREATE TABLE moved (day DATE, n INT, big BIGINT, small SMALLINT)
+
+statement ok
+INSERT INTO moved VALUES ('2024-01-31', 1, 200000, -1), ('1999-12-31', -400000, 7, 0), (NULL, 5, 5, 5), ('2024-02-29', NULL, NULL, NULL)
+
+query TTT
+SELECT day + n, day - n, n + day FROM moved ORDER BY day NULLS LAST, n
+----
+0904-11-01 3095-02-28 0904-11-01
+2024-02-01 2024-01-30 2024-02-01
+NULL NULL NULL
+NULL NULL NULL
+
+query TT
+SELECT day + big, day - small FROM moved WHERE big IS NOT NULL ORDER BY day NULLS LAST
+----
+2000-01-07 1999-12-31
+2571-08-31 2024-02-01
+NULL NULL
+
+query TTT
+SELECT DATE '2024-01-01' + 200000, DATE '2024-01-01' - 7, 7 + DATE '2024-02-28'
+----
+2571-08-01 2023-12-25 2024-03-06
+
+query I
+SELECT count(*) FROM moved WHERE day + 7 > DATE '2024-02-05'
+----
+2
+
+query TT
+SELECT typeof(DATE '2024-01-01' + 1), typeof(DATE '2024-01-05' - DATE '2024-01-01')
+----
+DATE BIGINT
+
+statement error 22003 out of range
+SELECT DATE '2024-01-01' + 2147483647
+
+statement error 22003 out of range
+SELECT day + 2147483647 FROM moved
+
+statement error 42803 aggregate functions are not allowed in GROUP BY
+SELECT n, sum(big) FROM moved GROUP BY 1, 2
+
+statement error 42803 aggregate functions are not allowed in GROUP BY
+SELECT n, sum(big) AS s FROM moved GROUP BY n, s
+
+statement error 42P20 window functions are not allowed in GROUP BY
+SELECT row_number() OVER () AS r FROM moved GROUP BY 1
+
+statement ok
+DROP TABLE moved

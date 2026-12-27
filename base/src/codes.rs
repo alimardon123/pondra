@@ -722,7 +722,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("sql error: parsererror") || has("syntax error") || has("expected: ") && has("found: ") => "42601", // syntax_error
         _ if has("inconsistent data length across values list") => "42601", // (a VALUES whose rows differ in width: Postgres says syntax_error too)
         _ if has("must appear in the group by clause") => "42803", // grouping_error (a column beside a GROUP BY: `dialect_fns::hinted`)
-        _ if has("aggregate functions are not allowed in the where clause") => "42803", // grouping_error (an aggregate in a WHERE: Postgres's own code)
+        _ if has("aggregate functions are not allowed in ") => "42803", // grouping_error (an aggregate in a WHERE or a GROUP BY: Postgres's own code)
         _ if has("aggregate function calls cannot be nested") => "42803", // grouping_error (`sum(sum(x))`: Postgres's own code)
         _ if has("for select distinct, order by expressions") => "42P10", // invalid_column_reference (a key the list doesn't have, in Postgres's words too)
         _ if has("distinct on expressions must match initial order by") => "42P10", // invalid_column_reference (Postgres's own words and code)
@@ -1218,6 +1218,7 @@ mod tests {
         assert_eq!(of("relation \"s\" does not exist"), "42P01");
         assert_eq!(of("something else"), "XX000");
         assert_eq!(of("Aggregate functions are not allowed in the WHERE clause. Consider using HAVING instead"), "42803");
+        assert_eq!(of("Error during planning: aggregate functions are not allowed in GROUP BY"), "42803");
         assert_eq!(of("Order by column out of bounds, specified: 5, max: 2"), "42P10");
         assert_eq!(of("SELECT DISTINCT ON expressions must match initial ORDER BY expressions"), "42P10");
         assert_eq!(of("Source table contains 2 columns but only 3 names given as column alias"), "42P10");
