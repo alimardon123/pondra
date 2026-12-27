@@ -25,15 +25,20 @@ pub fn micros(text: &str) -> Result<i64, String> {
     plain(text.as_bytes()).map_or_else(|| spelled_micros(text), Ok)
 }
 
-/// `HH:MM:SS`, with a fraction of up to nine digits, those past the microsecond cut off.
+/// `HH:MM:SS` or `H:MM:SS`, with a fraction of up to nine digits, those past the microsecond cut off.
 pub(crate) fn plain(b: &[u8]) -> Option<i64> {
-    let (clock, fraction) = b.split_first_chunk::<8>()?;
-    let two = |i: usize| {
-        let (tens, ones) = (clock[i].wrapping_sub(b'0'), clock[i + 1].wrapping_sub(b'0'));
+    let two = |tens: u8, ones: u8| {
+        let (tens, ones) = (tens.wrapping_sub(b'0'), ones.wrapping_sub(b'0'));
         (tens <= 9 && ones <= 9).then(|| i64::from(tens) * 10 + i64::from(ones))
     };
-    let (hour, minute, second) = (two(0)?, two(3)?, two(6)?);
-    if clock[2] != b':' || clock[5] != b':' || hour > 23 || minute > 59 || second > 59 {
+    let (hour, rest) = match b {
+        [ones, b':', rest @ ..] => (two(b'0', *ones)?, rest),
+        [tens, ones, b':', rest @ ..] => (two(*tens, *ones)?, rest),
+        _ => return None,
+    };
+    let ([a, b, colon, c, d], fraction) = rest.split_first_chunk()?;
+    let (minute, second) = (two(*a, *b)?, two(*c, *d)?);
+    if *colon != b':' || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
     let mut micros = 0;
@@ -118,6 +123,8 @@ mod tests {
         for (text, want) in [
             ("04:05", "04:05:00"),
             ("4:5:6", "04:05:06"),
+            ("4:05:06", "04:05:06"),
+            ("4:05:06.25", "04:05:06.250000"),
             ("1:2", "01:02:00"),
             (" 04:05 ", "04:05:00"),
             ("040506", "04:05:06"),
@@ -134,6 +141,7 @@ mod tests {
             ("04:05:06 UTC", "04:05:06"),
             ("2024-01-02 04:05:06+02", "04:05:06"),
             ("2024-1-5 04:05", "04:05:00"),
+            ("2024-01-05 4:05:06", "04:05:06"),
             ("1/5/2024 04:05", "04:05:00"),
             ("2024-01-05 04:05 America/New_York", "04:05:00"),
             ("04:05:06 EST", "04:05:06"),
