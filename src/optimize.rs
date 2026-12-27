@@ -872,12 +872,20 @@ pub(crate) fn every_expr(plan: &LogicalPlan, f: &mut dyn FnMut(&Expr)) {
     });
 }
 
-/// Whether `f` holds for a step of `plan`, its subqueries' steps too: the one read-only step walk the looks share.
+/// Whether `f` holds for a step of `plan`, its subqueries' steps too: the one read-only step walk the looks share. `f` is asked of
+/// a step, and may count no more than whether one has come: the uses of a WITH query are one plan until a rule rewrites them, and
+/// past `ALIKE` steps such a plan is walked at its first use alone (ten that each read the one before twice are a thousand uses).
 pub(crate) fn any_step(plan: &LogicalPlan, f: &mut dyn FnMut(&LogicalPlan) -> bool) -> bool {
-    let mut any = false;
+    const ALIKE: usize = 1_000;
+    let (mut any, mut steps, mut walked) = (false, 0, HashSet::new());
     let _ = steps_seen(plan, &mut |p| {
         any = f(p);
-        Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        steps += 1;
+        Ok(match p {
+            _ if any => TreeNodeRecursion::Stop,
+            LogicalPlan::SubqueryAlias(a) if steps > ALIKE && !walked.insert(Arc::as_ptr(&a.input)) => TreeNodeRecursion::Jump,
+            _ => TreeNodeRecursion::Continue,
+        })
     });
     any
 }

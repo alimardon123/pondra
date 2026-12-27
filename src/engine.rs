@@ -1036,13 +1036,13 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
         planned => planned,
     };
     // (a recursive query whose steps give more than its first term's types hold: planned with those that do, `recursive_types`)
-    let planned = match planned {
-        Ok(plan) if crate::recursive_types::wanted(sql) && crate::recursive_types::needed(state, &plan) => match Box::pin(crate::recursive_types::typed(state, whole(read().0)??)).await {
+    let planned = match crate::recursive_types::wanted(sql) && crate::recursive_types::needed(state, &planned) {
+        true => match Box::pin(crate::recursive_types::typed(state, whole(read().0)??)).await {
             // (planned as a text of its own, by every reading above: a term with two columns of one name is another query's inside it)
-            Ok(Some(stmt)) => Box::pin(planned_as(state, &stmt.to_string(), None, again, rows)).await.or_else(|_| Ok(plan)),
-            _ => Ok(plan), // (one that no type holds is refused as it runs, in the words it had)
+            Ok(Some(stmt)) => Box::pin(planned_as(state, &stmt.to_string(), None, again, rows)).await.or(planned),
+            _ => planned, // (one that no type holds is refused as it runs, in the words it had)
         },
-        planned => planned,
+        false => planned,
     };
     let plan = planned.map_err(|e| {
         // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)

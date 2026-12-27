@@ -993,18 +993,20 @@ impl<'a> Expander<'a> {
     }
 }
 
-/// The most expressions one function's call, or one item of a SELECT, may come to, written out.
+/// The most expressions one function's call, or one item of a SELECT, may come to, written out (`bounded`).
 pub(crate) const LARGEST: usize = 100_000;
 
 /// Refuses what a rewrite wrote (`v`) once it is over `LARGEST` expressions, in the words of `what`: one that writes a value in
-/// two places grows twofold at each step, and thirty such are more than a node's memory.
+/// two places grows twofold at each step, and thirty such are more than a node's memory. Sixteen literals count as one, so that a
+/// long list that the user wrote may be written twice.
 pub(crate) fn bounded(v: &impl ast::Visit, what: impl FnOnce() -> String) -> Result<()> {
+    const LITERALS: usize = 16;
     let mut n = 0;
-    let _ = crate::walk::visit_expressions(v, |_| {
-        n += 1;
-        if n > LARGEST { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    let _ = crate::walk::visit_expressions(v, |e| {
+        n += if matches!(e, ast::Expr::Value(_) | ast::Expr::Tuple(_) | ast::Expr::Nested(_) | ast::Expr::UnaryOp { .. }) { 1 } else { LITERALS };
+        if n > LARGEST * LITERALS { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
     });
-    ensure!(n <= LARGEST, crate::codes::coded("54000", format!("{}; work a value out once, in a CTE", what())));
+    ensure!(n <= LARGEST * LITERALS, crate::codes::coded("54000", format!("{}; work a value out once, in a CTE", what())));
     Ok(())
 }
 
@@ -1372,6 +1374,17 @@ fn arguments_by(name: &str, r: &Routine, given: &[FunctionArg], default: impl Fn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long list that the user wrote is no rewrite's growth: a literal, and what stands round one, counts less than a column does.
+    #[test]
+    fn what_is_written_out_is_bounded() {
+        let list = |item: &str, n: usize| crate::parsed::expression(&format!("x IN ({})", vec![item; n].join(", "))).expect("a list");
+        let kept = |item: &str, n: usize| bounded(&list(item, n), || "it is long".into()).map_err(|e| (crate::codes::of(&e), e.to_string()));
+        assert_eq!(kept("1", 2 * LARGEST), Ok(()));
+        assert_eq!(kept("(1, -2)", LARGEST), Ok(()));
+        assert_eq!(kept("y", LARGEST - 2), Ok(()));
+        assert_eq!(kept("y", LARGEST + 1), Err(("54000", "it is long; work a value out once, in a CTE".to_string())));
+    }
 
     #[test]
     fn a_from_first_query_is_seen_wherever_duckdb_takes_one() {

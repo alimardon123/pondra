@@ -302,10 +302,10 @@ async fn kept(ctx: &SessionContext, text: &str, tree: Option<&crate::context::Pa
     let columns = Arc::new(crate::history::columns_of(&plan));
     let Some((tables, sources)) = tables(ctx, &plan).await else { return Ok(Err("a table that is not the lake's own")) };
     let mut scans = 0;
-    any_step(&plan, &mut |p| {
+    crate::optimize::steps_seen(&plan, &mut |p| {
         scans += matches!(p, LogicalPlan::TableScan(_)) as usize;
-        false
-    });
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    })?;
     let (mut free, mut own) = typed(plan.clone(), params)?;
     over_groups(&plan, &mut own);
     let fixed: Vec<_> = params.iter().filter(|(name, _)| own.contains(name)).cloned().collect();

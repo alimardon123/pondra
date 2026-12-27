@@ -268,25 +268,30 @@ pub(crate) fn distinct_by_places(s: &mut Select) -> Result<bool> {
     Ok(changed)
 }
 
-/// `item`, a SELECT's, as a key of its DISTINCT ON or its ORDER BY: a number cast to what it is, or it would be read as a place.
-fn as_key(item: &Expr) -> Expr { if place(item).is_some() { crate::text::cast(item.clone(), DataType::BigInt(None)) } else { item.clone() } }
+/// `item`, a SELECT's, as a key of its DISTINCT ON or its ORDER BY: a number would be read as a place, so it is written as its text,
+/// as much the same for every row.
+fn as_key(item: &Expr) -> Expr { if is_number(item) { crate::text::cast(item.clone(), DataType::Varchar(None)) } else { item.clone() } }
+
+fn is_number(e: &Expr) -> bool { matches!(e, Expr::Value(ValueWithSpan { value: Value::Number(..), .. })) }
 
 /// Whether a DISTINCT ON has a key by a place behind a star (`distinct_by_places` left it).
 pub(crate) fn behind_a_star(s: &Select) -> bool { matches!(&s.distinct, Some(Distinct::On(on)) if on.iter().any(|k| place(k).is_some())) }
 
 /// `keys`, the ORDER BY of a DISTINCT ON, as DataFusion holds the two to each other: one by one, as they are written. A place of a
-/// column or of a named item is found (written out, its name might be another item's), and any other is its item's expression.
+/// column or of a named item is found (written out, its name might be another item's), and any other is its item's expression,
+/// a named number's too.
 /// Postgres takes the DISTINCT ON's keys in any order, and those the ORDER BY doesn't name after it: so they are put in the
 /// ORDER BY's order, once each, and the rest is said there too. Where its first keys are others, the statement is refused.
 pub(crate) fn distinct_order(s: &mut Select, keys: &mut Vec<OrderByExpr>) -> bool {
     let (items, Some(Distinct::On(on))) = (&s.projection, &mut s.distinct) else { return false };
     let mut changed = false;
     for k in keys.iter_mut() {
-        let Some(SelectItem::UnnamedExpr(e)) = place(&k.expr).and_then(|at| item(items, at)) else { continue };
-        if !matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-            k.expr = as_key(e);
-            changed = true;
+        match place(&k.expr).and_then(|at| item(items, at)) {
+            Some(SelectItem::UnnamedExpr(e)) if !matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => k.expr = as_key(e),
+            Some(SelectItem::ExprWithAlias { expr, .. }) if is_number(expr) => k.expr = as_key(expr), // (as the DISTINCT ON's key is)
+            _ => continue,
         }
+        changed = true;
     }
     // (an item `count(*)` with no name: the ORDER BY's reads the item's column and the other the call, but for `count(1)`)
     if items.iter().any(|i| matches!(i, SelectItem::UnnamedExpr(e) if counts(e))) {

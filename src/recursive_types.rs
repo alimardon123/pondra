@@ -1,23 +1,24 @@
 //! The types of a recursive query's columns. DataFusion gives each the type its first term has as the SQL planner reads it, and casts
 //! what a step gives to that, without a word: `SELECT 1000.00 AS bal UNION ALL SELECT bal * 1.01 …` rounded each month's balance to
-//! two places, where a NUMERIC of Postgres's has every digit, and `SELECT 1 AS x UNION ALL SELECT x * 1.5` gave whole numbers. And a
-//! column that the analyzer gives another type than the planner did (`v / 2.0`, a CASE of whole numbers and decimals) was refused
-//! as the query began to run, its working table of the one and its rows of the other.
+//! two places, where a NUMERIC of Postgres's has every digit. And a column that the analyzer gives another type than the planner did
+//! (`v / 2.0`, a CASE of whole numbers and decimals) was refused as the query began to run, its working table of the one and its
+//! rows of the other.
 //!
 //! So a recursive query of either kind (`needed`) is planned once more, each term cast to a type that holds what both give (`typed`):
-//! a DECIMAL has the places a step gives, up to `PLACES` where each step gives more; a whole number or a DECIMAL that a DOUBLE is
-//! added to is a DOUBLE, a DATE with an hour a TIMESTAMP, and an untyped NULL whatever a step gives. Whole numbers stay of the
-//! first term's type, where one past it is refused, and so do texts.
+//! a DECIMAL that no declaration gives its digits (`undeclared`) has the places a step gives, up to `PLACES` where each step gives
+//! more, an item of a list too, and an untyped NULL is whatever a step gives. Any other column keeps its first term's type, and
+//! what a step gives is cast to it, as DuckDB does: a whole number, a DECIMAL(10, 2), a DATE. (Postgres refuses those by 42804.)
 
 use crate::asks::Asks;
 use crate::text::{print, quoted};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::DFSchema;
+use datafusion::common::{DFSchema, DataFusionError};
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
+use datafusion::logical_expr::{Distinct, Expr, ExprSchemable, LogicalPlan};
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{self, Query, SetExpr, SetOperator, TableFactor, VisitorMut};
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 /// The places a column's DECIMAL has where each step gives more than the one before (`x * 1.01`): as many as a division gives.
 const PLACES: i8 = 16;
@@ -28,32 +29,54 @@ const TERM: &str = "__pondra_term";
 /// Whether `sql` may have a recursive query, and none that `typed` wrote.
 pub(crate) fn wanted(sql: &str) -> bool { crate::text::has_word_ci(sql, &["recursive"]) && !sql.contains(TERM) }
 
-/// Whether `plan` has a recursive query with a column that its steps lose something of, or whose type the analyzer doesn't leave as
-/// it is in either term.
-pub(crate) fn needed(state: &SessionState, plan: &LogicalPlan) -> bool {
+/// Whether what a query was `planned` as has a recursive query with a column that its steps lose something of (`room`), or whose type
+/// the analyzer doesn't leave as it is in either term; or it was refused since a step's text is no cast to its first term's NULL.
+pub(crate) fn needed(state: &SessionState, planned: &Result<LogicalPlan, DataFusionError>) -> bool {
+    let plan = match planned {
+        Ok(plan) => plan,
+        Err(e) => return e.strip_backtrace().ends_with("to Null"),
+    };
     let other = |term: &LogicalPlan, held: &DFSchema| analyzed(state, term.clone()).is_ok_and(|types| types.iter().ne(held.fields().iter().map(|f| f.data_type())));
     crate::optimize::any_step(plan, &mut |p| match p {
-        LogicalPlan::RecursiveQuery(r) => cut(&r.recursive_term) || other(&r.static_term, r.static_term.schema()) || other(&r.recursive_term, r.static_term.schema()),
+        LogicalPlan::RecursiveQuery(r) => cut(&r.static_term, &r.recursive_term) || other(&r.static_term, r.static_term.schema()) || other(&r.recursive_term, r.static_term.schema()),
         _ => false,
     })
 }
 
-/// Whether an item of `step`, a recursive term cast to its query's types, is cast to a type that doesn't hold it.
-fn cut(step: &LogicalPlan) -> bool {
+/// Whether an item of `step`, a recursive term cast to its query's types, `first`'s, is cast to a type that has room to grow and
+/// doesn't hold it.
+fn cut(first: &LogicalPlan, step: &LogicalPlan) -> bool {
     let LogicalPlan::Projection(p) = step else { return false };
-    p.expr.iter().any(|e| match e.clone().unalias() {
-        Expr::Cast(c) => c.expr.get_type(p.input.schema()).is_ok_and(|from| loses(&from, c.field.data_type())),
+    p.expr.iter().enumerate().any(|(i, e)| match e.clone().unalias() {
+        Expr::Cast(c) => c.expr.get_type(p.input.schema()).is_ok_and(|from| loses(&from, c.field.data_type()) && (c.field.data_type().is_null() || undeclared(first, i))),
         _ => false,
     })
 }
 
-/// Whether a value of type `from` may lose a part of it in `to`, or be refused there as past a DECIMAL's digits.
+/// The type of the items of `t`, a list's, of theirs where they are lists; `t` itself for any other type.
+fn item(t: &DataType) -> &DataType {
+    match t {
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => item(f.data_type()),
+        t => t,
+    }
+}
+
+/// `list`, a list's type, with items of type `of` where its own were (`item`); `of` where it is none.
+fn list_of(list: &DataType, of: DataType) -> DataType {
+    match list {
+        DataType::List(f) => DataType::List(Arc::new(f.as_ref().clone().with_data_type(list_of(f.data_type(), of)))),
+        DataType::LargeList(f) => DataType::LargeList(Arc::new(f.as_ref().clone().with_data_type(list_of(f.data_type(), of)))),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(Arc::new(f.as_ref().clone().with_data_type(list_of(f.data_type(), of))), *n),
+        _ => of,
+    }
+}
+
+/// Whether a value of type `from` is more than an untyped NULL's type has, or may have a digit, or a list's item one, that a DECIMAL
+/// of type `to` doesn't.
 fn loses(from: &DataType, to: &DataType) -> bool {
-    match (from, to) {
-        (from, DataType::Null) => !from.is_null(),
-        (from, to) if to.is_integer() => from.is_decimal() || from.is_floating(),
-        (from, to) if to.is_decimal() => from.is_floating() || digits(from).zip(digits(to)).is_some_and(|(from, to)| from.0 > to.0 || from.1 > to.1),
-        (DataType::Timestamp(..), to) => matches!(to, DataType::Date32 | DataType::Date64),
+    match (digits(item(from)), digits(item(to))) {
+        _ if to.is_null() => !from.is_null(),
+        (Some(from), Some(place)) => item(to).is_decimal() && (from.0 > place.0 || from.1 > place.1),
         _ => false,
     }
 }
@@ -71,13 +94,46 @@ fn digits(t: &DataType) -> Option<(i16, i8)> {
     })
 }
 
-/// The type of a column that is of type `held` so far, where a step gives it values of type `step`. `again`: its places grew before.
-fn room(held: &DataType, step: &DataType, again: bool) -> DataType {
-    match (digits(held), digits(step)) {
+/// Whether column `i` of `plan` is, where it is a DECIMAL, a NUMERIC of Postgres's with no digits of its own: a written number, or
+/// one that is worked out. A table's column has those it was declared with and a cast those it says, but for a plain NUMERIC's.
+fn undeclared(plan: &LogicalPlan, i: usize) -> bool {
+    const NUMERIC: DataType = DataType::Decimal128(38, 10);
+    fn made(e: &Expr, input: &LogicalPlan) -> bool {
+        match e {
+            Expr::Alias(a) => made(&a.expr, input),
+            Expr::Column(c) => input.schema().maybe_index_of_column(c).is_some_and(|i| undeclared(input, i)),
+            Expr::Cast(_) | Expr::TryCast(_) => false,
+            _ => true,
+        }
+    }
+    use LogicalPlan as P;
+    let within = |p: &Arc<LogicalPlan>| undeclared(p, i);
+    let columns = |p: &Arc<LogicalPlan>| p.schema().fields().len();
+    *item(plan.schema().field(i).data_type()) == NUMERIC || match plan {
+        P::Projection(p) => made(&p.expr[i], &p.input),
+        P::Aggregate(a) => a.group_expr.get(i).is_none_or(|e| made(e, &a.input)),
+        P::Window(w) => i >= columns(&w.input) || within(&w.input),
+        P::Join(j) if i >= columns(&j.left) => undeclared(&j.right, i - columns(&j.left)),
+        P::Join(j) => within(&j.left),
+        P::Values(v) => v.values.iter().any(|row| made(&row[i], plan)),
+        P::Union(u) => u.inputs.iter().any(within),
+        P::Filter(_) | P::Sort(_) | P::Limit(_) | P::SubqueryAlias(_) | P::Distinct(Distinct::All(_)) => plan.inputs().into_iter().all(|p| undeclared(p, i)),
+        _ => false,
+    }
+}
+
+/// The most places a column has in the end whose first term is of type `first`, one that may grow: six digits more than that has
+/// before its point are left for what the steps make of it.
+fn most(first: &DataType) -> i8 { digits(item(first)).map_or(0, |(before, had)| (32 - before).clamp(had as i16, PLACES.max(had) as i16) as i8) }
+
+/// The type of a column that is of type `held` so far, where a step gives it values of type `step`. `most`: the places it may have
+/// in the end, none for one whose digits are declared; `again`: its places grew before.
+fn room(held: &DataType, step: &DataType, most: Option<i8>, again: bool) -> DataType {
+    match (digits(item(held)), digits(item(step)), most) {
         _ if !loses(step, held) => held.clone(),
-        (Some((_, had)), Some((_, places))) => DataType::Decimal128(38, if places <= had { had } else { had.max(if again { PLACES } else { places.min(PLACES) }) }),
-        (Some(_), None) if step.is_floating() => DataType::Float64,
-        _ => step.clone(),
+        _ if held.is_null() => step.clone(),
+        (Some((_, had)), Some((_, places)), Some(most)) => list_of(held, DataType::Decimal128(38, if places <= had { had } else { had.max(if again { most } else { places.min(most) }) })),
+        _ => held.clone(),
     }
 }
 
@@ -90,12 +146,13 @@ pub(crate) async fn typed(state: &SessionState, mut stmt: Statement) -> anyhow::
         let Some(own) = Terms::of(tree, at) else { break };
         let first = types(state, &own.first).await?;
         let mut held = first.analyzed.clone();
+        let most: Vec<_> = held.iter().zip(&first.undeclared).map(|(first, free)| free.then(|| most(first))).collect();
         for round in 0..5 {
             let now = own.cast(&held, &first, None)?;
             now.put(tree, at);
             let step = types(state, &Terms::of(tree, at).expect("a recursive query is still there").step).await?;
             anyhow::ensure!(step.analyzed.len() == held.len(), "the terms differ in their columns"); // (the planner's to refuse)
-            let next: Vec<_> = held.iter().zip(&step.analyzed).map(|(held, step)| room(held, step, round > 0)).collect();
+            let next: Vec<_> = held.iter().zip(&step.analyzed).zip(&most).map(|((held, step), most)| room(held, step, *most, round > 0)).collect();
             if next == held {
                 // (a step's own column is cast by the planner where it reads it as of another type, and here where only the analyzer does)
                 let now = own.cast(&held, &first, Some(&step))?;
@@ -114,12 +171,14 @@ struct Types {
     names: Vec<String>,
     planned: Vec<DataType>,
     analyzed: Vec<DataType>,
+    /// Which of them have no digits declared (`undeclared`).
+    undeclared: Vec<bool>,
 }
 
 async fn types(state: &SessionState, sql: &str) -> anyhow::Result<Types> {
     let plan = crate::engine::probed(state, sql).await?;
     let fields = plan.schema().fields().clone();
-    Ok(Types { names: fields.iter().map(|f| f.name().clone()).collect(), planned: fields.iter().map(|f| f.data_type().clone()).collect(), analyzed: analyzed(state, plan)? })
+    Ok(Types { names: fields.iter().map(|f| f.name().clone()).collect(), planned: fields.iter().map(|f| f.data_type().clone()).collect(), undeclared: (0..fields.len()).map(|i| undeclared(&plan, i)).collect(), analyzed: analyzed(state, plan)? })
 }
 
 fn analyzed(state: &SessionState, plan: LogicalPlan) -> datafusion::common::Result<Vec<DataType>> {
@@ -253,12 +312,15 @@ mod tests {
         assert_eq!(steps("1.5", "x * 1.5").await?, told("1.5000000000000000 2.2500000000000000 3.3750000000000000 5.0625000000000000", "Decimal128(38, 16)"));
         // (places that a step adds once)
         assert_eq!(steps("1.5", "x + 0.25").await?, told("1.50 1.75 2.00 2.25", "Decimal128(38, 2)"));
-        assert_eq!(steps("1", "x + 0.5").await?, told("1.0 1.5 2.0 2.5", "Decimal128(38, 1)"));
         // (digits before the point)
         assert_eq!(steps("9.5", "x + 1000").await?.0, "9.5 1009.5 2009.5 3009.5");
-        assert_eq!(steps("1", "x + arrow_cast(0.5, 'Float64')").await?, told("1.0 1.5 2.0 2.5", "Float64"));
+        // (and room for them, where the first has many)
+        assert_eq!(steps("123456789012345678901234.5", "x * 10.0").await?, told("123456789012345678901234.50000000 1234567890123456789012345.00000000 12345678901234567890123450.00000000 123456789012345678901234500.00000000", "Decimal128(38, 8)"));
+        // (a plain NUMERIC, and one worked out from a declared one)
+        assert_eq!(steps("CAST(1.5 AS NUMERIC)", "x * 1.5").await?.0, "1.5000000000000000 2.2500000000000000 3.3750000000000000 5.0625000000000000");
+        assert_eq!(steps("CAST(1.5 AS DECIMAL(10, 1)) * 1", "x + 0.25").await?.0, "1.50 1.75 2.00 2.25");
+        assert_eq!(steps("[1.5]", "[x[1] * 1.5]").await?.0, "[1.5000000000000000] [2.2500000000000000] [3.3750000000000000] [5.0625000000000000]");
         assert_eq!(steps("NULL", "'a' || d").await?.0, " a1 a2 a3");
-        assert_eq!(steps("DATE '2024-01-31'", "CAST(x AS TIMESTAMP) + INTERVAL '1 hour'").await?.0, "2024-01-31T00:00:00 2024-01-31T01:00:00 2024-01-31T02:00:00 2024-01-31T03:00:00");
         Ok(())
     }
 
@@ -268,6 +330,10 @@ mod tests {
         assert_eq!(steps("arrow_cast(1, 'Int32')", "x + 1").await?, told("1 2 3 4", "Int32"));
         assert_eq!(steps("CAST(100 AS DECIMAL(10, 2))", "CAST(x * 1.05 AS DECIMAL(10, 2))").await?, told("100.00 105.00 110.25 115.76", "Decimal128(10, 2)"));
         assert_eq!(steps("'a'", "x || 'b'").await?.0, "a ab abb abbb");
+        // (declared, or no DECIMAL: as DuckDB has them, each step cast to it)
+        assert_eq!(steps("1", "x * 1.5").await?, told("1 2 3 5", "Int64"));
+        assert_eq!(steps("CAST(100 AS DECIMAL(10, 2))", "x * 1.05").await?, told("100.00 105.00 110.25 115.76", "Decimal128(10, 2)"));
+        assert_eq!(steps("1.5", "x + arrow_cast(0.25, 'Float64')").await?.1, "Decimal128(2, 1)");
         Ok(())
     }
 

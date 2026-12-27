@@ -168,17 +168,15 @@ struct Named {
     uses: Uses,
     /// The names of the recursive queries in the plan. A plan that reads one of their working tables is left as it is.
     recursive: HashSet<String>,
-    /// Each WITH query held, by its address: all its uses take this one plan.
-    held: HashMap<*const LogicalPlan, Arc<LogicalPlan>>,
+    /// What each WITH query named more than once is now, by its address then: all its uses take this one plan, held or not. (A
+    /// copy for each use would be twice as many at each query that reads another twice.)
+    made: HashMap<*const LogicalPlan, Arc<LogicalPlan>>,
 }
 
 impl Named {
-    /// Whether `input`, a WITH query, is named more than once, gives other rows (or other values) each time it is read, and reads
-    /// no outer row or working table of a recursive query.
-    fn wanted(&self, input: &Arc<LogicalPlan>) -> Result<bool> {
-        if self.uses.get(&Arc::as_ptr(input)).is_none_or(|&n| n < 2) {
-            return Ok(false);
-        }
+    /// Whether `input`, a WITH query named more than once, gives other rows (or other values) each time it is read, and reads no
+    /// outer row or working table of a recursive query.
+    fn wanted(&self, input: &LogicalPlan) -> Result<bool> {
         if !any_step(input, &mut |p| redrawn(p).unwrap_or(true)) {
             return Ok(false);
         }
@@ -193,24 +191,47 @@ impl Named {
             if is_once(&p) || matches!(p, LogicalPlan::RecursiveQuery(_)) {
                 return Ok(Transformed::new(p, false, TreeNodeRecursion::Jump));
             }
-            let LogicalPlan::SubqueryAlias(a) = &p else { return Ok(Transformed::no(p)) };
-            if !self.wanted(&a.input)? {
-                return Ok(Transformed::no(p));
-            }
+            let LogicalPlan::SubqueryAlias(mut a) = p else { return Ok(Transformed::no(p)) };
             let key = Arc::as_ptr(&a.input);
-            let known = self.held.get(&key).cloned();
-            let held = match known {
-                Some(held) => held,
+            if self.uses.get(&key).is_none_or(|&n| n < 2) {
+                return Ok(Transformed::no(LogicalPlan::SubqueryAlias(a)));
+            }
+            a.input = match self.made.get(&key) {
+                Some(made) => made.clone(),
                 None => {
                     let inner = self.rewrite(a.input.as_ref().clone())?;
-                    let held = Arc::new(once_over(inner)?);
-                    self.held.insert(key, held.clone());
-                    held
+                    let made = Arc::new(if self.wanted(&a.input)? { self.once_over(inner)? } else { inner });
+                    self.made.insert(key, made.clone());
+                    made
                 }
             };
-            let LogicalPlan::SubqueryAlias(mut a) = p else { return internal_err!("a WITH query's alias moved") };
-            a.input = held;
             Ok(Transformed::new(LogicalPlan::SubqueryAlias(a), true, TreeNodeRecursion::Jump))
+        })?
+        .data)
+    }
+
+    /// `plan` (a WITH query named more than once, those in it done) held once: one `Once` over the whole of it when a step calls a
+    /// volatile function, under a Sort with no fetch, which keeps the order each use reads; else one `Once` over each topmost step
+    /// that gives other rows each time (a LIMIT, a DISTINCT ON), the rest left free, so that each use's filters reach its joins and
+    /// scans.
+    fn once_over(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
+        if any_step(&plan, &mut |p| volatile(p)) {
+            return Ok(match plan {
+                LogicalPlan::Sort(mut s) if s.fetch.is_none() => {
+                    s.input = Arc::new(once(Arc::unwrap_or_clone(s.input)));
+                    LogicalPlan::Sort(s)
+                }
+                plan => once(plan),
+            });
+        }
+        Ok(plans_down(plan, &mut |p| {
+            if is_once(&p) || matches!(&p, LogicalPlan::SubqueryAlias(a) if self.made.values().any(|made| Arc::ptr_eq(made, &a.input))) {
+                return Ok(Transformed::new(p, false, TreeNodeRecursion::Jump));
+            }
+            if redrawn(&p)? {
+                return Ok(Transformed::new(once(p), true, TreeNodeRecursion::Jump));
+            }
+            Ok(Transformed::no(p))
         })?
         .data)
     }
@@ -228,43 +249,17 @@ pub(crate) fn recursive_names(plan: &LogicalPlan) -> HashSet<String> {
     names
 }
 
-/// `plan` (a WITH query named more than once) held once: one `Once` over the whole of it when a step calls a volatile
-/// function, under a Sort with no fetch, which keeps the order each use reads; else one `Once` over each topmost step that
-/// gives other rows each time (a LIMIT, a DISTINCT ON), the rest left free, so that each use's filters reach its joins and scans.
-fn once_over(plan: LogicalPlan) -> Result<LogicalPlan> {
-    if any_step(&plan, &mut |p| volatile(p)) {
-        return Ok(match plan {
-            LogicalPlan::Sort(mut s) if s.fetch.is_none() => {
-                s.input = Arc::new(once(Arc::unwrap_or_clone(s.input)));
-                LogicalPlan::Sort(s)
-            }
-            plan => once(plan),
-        });
-    }
-    Ok(plans_down(plan, &mut |p| {
-        if is_once(&p) {
-            return Ok(Transformed::new(p, false, TreeNodeRecursion::Jump));
-        }
-        if redrawn(&p)? {
-            return Ok(Transformed::new(once(p), true, TreeNodeRecursion::Jump));
-        }
-        Ok(Transformed::no(p))
-    })?
-    .data)
-}
-
 /// `plan` with each WITH query named more than once, and holding a step that gives other rows each time, held once for its uses
 /// (the module's doc). The same plan back where there is none.
 pub(crate) fn marked(plan: LogicalPlan) -> Result<LogicalPlan> {
     let keep = plan.clone(); // (the plan's own Arcs stay alive while their addresses are held)
     let (mut seen, mut uses) = (HashSet::new(), Uses::new());
     enter(&plan, &mut seen, &mut uses)?;
-    // (each step looked at once, and the plan left as it is where none draws: the uses of a query share its steps, which a
-    // rewrite gives each a copy of, twice as many at each query that reads another twice)
+    // (each step looked at once, and the plan left as it is where none draws)
     if !uses.values().any(|&n| n >= 2) || !draws(&plan, &mut HashSet::new())? {
         return Ok(plan);
     }
-    let out = Named { uses, recursive: recursive_names(&plan), held: HashMap::new() }.rewrite(plan)?;
+    let out = Named { uses, recursive: recursive_names(&plan), made: HashMap::new() }.rewrite(plan)?;
     drop(keep);
     Ok(out)
 }

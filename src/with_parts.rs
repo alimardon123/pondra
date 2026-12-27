@@ -6,7 +6,8 @@
 //! So a statement's own plan of more than `MOST` steps, every use's counted, is cut (`parted`): a query used more than once that
 //! has `LEAST` steps or more becomes a `Part`, a leaf of the plan around it, inner queries first, each counted as one step from
 //! then on. A part is planned once, cut to the columns its uses read, and its rows are held for all of them (`Held`), as DuckDB
-//! and Postgres hold a WITH query named twice. No filter of a use reaches into it, which is what a smaller plan is left whole for.
+//! and Postgres hold a WITH query named twice. Where every use keeps some of its rows alone, those that no use keeps are left out of
+//! it (`Kept`); which of them a use keeps doesn't reach further in, which is what a smaller plan is left whole for.
 //!
 //! What a statement reads, calls and may read is asked of its parts too: `optimize::steps_seen` goes into each once. A
 //! recursive query is left as it is, and so is one that reads an outer row, whose rows come in an order, or that calls a volatile
@@ -20,7 +21,8 @@ use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{internal_err, DFSchema, DFSchemaRef, Result};
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::{Expr, Extension, LogicalPlan, Projection, SubqueryAlias, UserDefinedLogicalNodeCore};
+use datafusion::logical_expr::utils::{conjunction, disjunction, split_conjunction};
+use datafusion::logical_expr::{Expr, Extension, Filter, LogicalPlan, Projection, SubqueryAlias, UserDefinedLogicalNodeCore};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::physical_planner::PhysicalPlanner;
@@ -90,14 +92,23 @@ pub(crate) fn under(plan: &LogicalPlan) -> Option<(u64, &LogicalPlan)> { as_part
 /// `plan`, a statement's own, as SQL gives it, with its larger queries that are used more than once planned apart where it has
 /// more than `MOST` steps (the module's doc). The same plan back where it has fewer.
 pub(crate) fn parted(plan: LogicalPlan, state: &SessionState) -> Result<LogicalPlan> {
-    let mut steps = 0;
-    if !any_step(&plan, &mut |_| { steps += 1; steps > MOST }) {
+    if steps(&plan) <= MOST {
         return Ok(plan);
     }
     let keep = plan.clone(); // (the plan's own Arcs stay alive while their addresses are held)
     let cut = Cut { state, uses: uses(&keep)?, made: HashMap::new(), onces: HashMap::new() }.of(plan)?;
     drop(keep);
     Ok(cut.0)
+}
+
+/// How many steps `plan` has, every use of a query counted, up to one more than `MOST`.
+fn steps(plan: &LogicalPlan) -> usize {
+    let mut n = 0;
+    let _ = steps_seen(plan, &mut |_| {
+        n += 1;
+        Ok(if n > MOST { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    });
+    n
 }
 
 /// What tells the plan of a WITH query, or of a view, from another. Each use has a top of its own (a view's) or an alias of its own
@@ -151,8 +162,7 @@ impl Cut<'_> {
     /// `plan` with the queries in it that are worth it planned apart, and how many steps it has then, every use's counted.
     fn of(&mut self, plan: LogicalPlan) -> Result<(LogicalPlan, usize)> {
         if let LogicalPlan::RecursiveQuery(_) = plan {
-            let mut steps = 0;
-            any_step(&plan, &mut |_| { steps += 1; steps > MOST });
+            let steps = steps(&plan);
             return Ok((plan, steps));
         }
         // (each of a `Once`'s uses reads the same rows, in whichever part it is)
@@ -213,7 +223,13 @@ fn same(a: &LogicalPlan, b: &LogicalPlan) -> bool { std::mem::discriminant(a) ==
 fn alone(plan: &LogicalPlan) -> Result<bool> {
     let whole = recursive_names(plan);
     let working = any_step(plan, &mut |p| matches!(p, LogicalPlan::TableScan(s) if crate::optimize::recursive(s) && !whole.contains(s.table_name.table())));
-    Ok(!working && !crate::kept_order::in_order(plan) && !crate::steady::volatile(plan) && crate::pushed::open(plan)?.is_empty())
+    let mut draws = false;
+    steps_seen(plan, &mut |p| {
+        draws = as_part(p).is_none() && crate::steady::volatile(p);
+        // (a part in it is drawn once for all, whatever it calls)
+        Ok(if draws { TreeNodeRecursion::Stop } else if as_part(p).is_some() { TreeNodeRecursion::Jump } else { TreeNodeRecursion::Continue })
+    })?;
+    Ok(!working && !draws && !crate::kept_order::in_order(plan) && crate::pushed::open(plan)?.is_empty())
 }
 
 /// The parts of a statement, planned, by their ids: what each of their uses reads (`named_once::Extended`).
@@ -228,8 +244,48 @@ impl Planned {
     }
 }
 
-/// `plan`, a statement's as the optimizer leaves it, with each part in it cut to the columns that are read, and those parts
-/// planned. None where it has none.
+/// Which rows of each part its uses keep, by the part's id: the filters right over it in the plans that read it, as the optimizer
+/// leaves them. None for a part that a use reads whole, or that has more of them than are worth asking of each row.
+#[derive(Default)]
+struct Kept(HashMap<u64, Option<Vec<Expr>>>);
+
+impl Kept {
+    /// The most filters a part takes.
+    const MOST: usize = 16;
+
+    /// Adds what `plan` keeps of each part it reads.
+    fn add(&mut self, plan: &LogicalPlan) -> Result<()> {
+        steps_seen(plan, &mut |p| {
+            let (part, filter) = match p {
+                LogicalPlan::Filter(f) => (as_part(&f.input), Some(&f.predicate)),
+                p => (as_part(p), None),
+            };
+            let Some(part) = part else { return Ok(TreeNodeRecursion::Continue) };
+            // (what a row of the part itself doesn't tell, or tells otherwise when asked again, is left to the use)
+            let own = |e: &Expr| !e.is_volatile() && !crate::optimize::any_in(e, &mut |e| matches!(e, Expr::OuterReferenceColumn(..)) || crate::pushed::subquery(e).is_some());
+            let filter = filter.and_then(|f| conjunction(split_conjunction(f).into_iter().filter(|e| own(e)).cloned()));
+            let kept = self.0.entry(part.id).or_insert_with(|| Some(vec![]));
+            match (&mut *kept, filter) {
+                (Some(all), Some(f)) if all.contains(&f) => {}
+                (Some(all), Some(f)) if all.len() < Self::MOST => all.push(f),
+                _ => *kept = None,
+            }
+            Ok(TreeNodeRecursion::Jump)
+        })?;
+        Ok(())
+    }
+
+    /// `part`'s plan, with the rows that none of its uses keeps left out.
+    fn of(&mut self, part: &Part) -> Result<Arc<LogicalPlan>> {
+        Ok(match self.0.remove(&part.id).flatten().and_then(disjunction) {
+            Some(any) if !part.one => Arc::new(LogicalPlan::Filter(Filter::try_new(any, part.plan.clone())?)),
+            _ => part.plan.clone(),
+        })
+    }
+}
+
+/// `plan`, a statement's as the optimizer leaves it, with each part in it cut to the columns and the rows that are read, and those
+/// parts planned. None where it has none.
 pub(crate) async fn planned(plan: &LogicalPlan, session: &dyn Session) -> Result<Option<(LogicalPlan, Planned)>> {
     let mut parts = BTreeMap::new();
     steps_seen(plan, &mut |p| {
@@ -242,20 +298,22 @@ pub(crate) async fn planned(plan: &LogicalPlan, session: &dyn Session) -> Result
         return Ok(None);
     }
     let Some(state) = session.as_any().downcast_ref::<SessionState>() else { return internal_err!("a part is planned in a session's state") };
-    // (the outer first: once a part is reached, every plan that reads it has said which of its columns)
-    let mut read = Read::default();
+    // (the outer first: once a part is reached, every plan that reads it has said which of its columns and rows)
+    let (mut read, mut kept) = (Read::default(), Kept::default());
     read.add(plan)?;
+    kept.add(plan)?;
     let mut plans = Vec::with_capacity(parts.len());
     let mut schemas = HashMap::new();
     for part in parts.into_values().rev() {
-        let whole = part.plan.as_ref().clone();
-        let cut = match read.kept(part.id, whole.schema()) {
-            Some(kept) => LogicalPlan::Projection(Projection::try_new(kept, part.plan.clone())?),
-            None => whole,
+        let rows = kept.of(&part)?;
+        let cut = match read.kept(part.id, rows.schema()) {
+            Some(columns) => LogicalPlan::Projection(Projection::try_new(columns, rows)?),
+            None => Arc::unwrap_or_clone(rows),
         };
         schemas.insert(part.id, cut.schema().clone());
         let cut = state.optimizer().optimize(cut, state, |_, _| {})?;
         read.add(&cut)?;
+        kept.add(&cut)?;
         plans.push((part, cut));
     }
     // (then the inner first: each plan's uses are of parts planned already)
@@ -294,9 +352,10 @@ mod tests {
     }
 
     /// The first row of `sql`, planned as a statement's own query is, its values parted by `|`, its plan and the text of the plan it runs.
-    async fn ran(sql: &str) -> anyhow::Result<(String, LogicalPlan, String)> {
-        let ctx = crate::engine::session(Default::default(), Default::default());
-        let df = crate::engine::sql_from(&ctx, sql, None, &vec![]).await?;
+    async fn ran(sql: &str) -> anyhow::Result<(String, LogicalPlan, String)> { ran_in(&crate::engine::session(Default::default(), Default::default()), sql).await }
+
+    async fn ran_in(ctx: &datafusion::prelude::SessionContext, sql: &str) -> anyhow::Result<(String, LogicalPlan, String)> {
+        let df = crate::engine::sql_from(ctx, sql, None, &vec![]).await?;
         let plan = df.logical_plan().clone();
         let physical = df.create_physical_plan().await?;
         let shown = displayable(physical.as_ref()).indent(false).to_string();
@@ -347,6 +406,31 @@ mod tests {
         let first = "SELECT value AS id, random() AS r FROM generate_series(1, 50)";
         let (row, plan, _) = ran(&chain(first, "SELECT p.id, p.r FROM {} AS p JOIN {} AS q ON p.r = q.r", 14, "SELECT count(*) FROM {} JOIN a0 USING (id, r)")).await?;
         assert_eq!((row, any(&plan)), ("50".to_string(), true));
+        Ok(())
+    }
+
+    /// A view that draws its rows, whichever step of it does, draws them at each use, as its text written there would.
+    #[tokio::test]
+    async fn a_view_read_twice_draws_twice() -> anyhow::Result<()> {
+        let ctx = crate::engine::session(Default::default(), Default::default());
+        let step = "SELECT p.id, p.v + q.v AS v FROM {} AS p JOIN {} AS q ON p.id = q.id";
+        let view = chain(FIRST, step, 9, "SELECT id, r FROM (SELECT id, random() AS r FROM {}) AS s");
+        ctx.sql(&format!("CREATE VIEW drawn AS {view}")).await?.collect().await?;
+        let (row, plan, _) = ran_in(&ctx, "SELECT count(*) FROM drawn AS p JOIN drawn AS q ON p.r = q.r").await?;
+        assert_eq!((row, any(&plan)), ("0".to_string(), true));
+        Ok(())
+    }
+
+    /// The rows that no use of a part keeps are left out of it, and a LIMIT over it all changes nothing of how it is cut.
+    #[tokio::test]
+    async fn a_part_has_the_rows_its_uses_keep() -> anyhow::Result<()> {
+        let step = "SELECT p.id, p.v + q.v AS v FROM {} AS p JOIN {} AS q ON p.id = q.id";
+        let (row, plan, shown) = ran(&chain(FIRST, step, 13, "SELECT count(*), sum(v) FROM (SELECT * FROM {} WHERE id > 4 UNION ALL SELECT * FROM {} WHERE id < 2) AS u")).await?;
+        assert_eq!((row, any(&plan)), (format!("2|{}", 60_i64 << 13), true));
+        let kept = |l: &str| l.contains("FilterExec") && l.contains("> 4") && l.contains("< 2");
+        assert!(shown.lines().any(kept), "both uses' filters reach the part:\n{shown}");
+        let (row, plan, _) = ran(&chain(FIRST, step, 13, "SELECT id > 0, v % 10 FROM {} LIMIT 1")).await?;
+        assert_eq!((row, any(&plan)), ("true|0".to_string(), true));
         Ok(())
     }
 

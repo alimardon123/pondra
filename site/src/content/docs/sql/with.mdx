@@ -235,8 +235,10 @@ added. It stops when a pass adds nothing.
 +------+-------+
 ```
 
-A column holds what every pass gives it: an amount that starts at `1000.00` and grows by 1% keeps all its digits, up
-to 16 after the point. Round in the step where each pass should round, as a bank does:
+A column that starts as a written number with a point holds what every pass gives it: an amount that starts at
+`1000.00` and grows by 1% keeps all its digits, up to 16 after the point. Round in the step where each pass should
+round, as a bank does. A column that starts as a whole number, or as a declared type such as `DECIMAL(10, 2)`, keeps
+that type, and each pass is rounded to it.
 
 ```sql
 -- A loan of 1000 at 1% a month, with 400 paid back at each month's end

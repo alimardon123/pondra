@@ -18,7 +18,7 @@
 //! DataFusion reads it: in each relation as it is planned (`Relations`: what a SELECT may name beside its GROUP BY, and a
 //! window's frame), and before each optimizer rule that goes by keys (`ByKeys`), since the rules before make nodes anew.
 
-use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{aggregate_functional_dependencies, Constraint, DFSchema, DFSchemaRef, Dependency, FunctionalDependence, FunctionalDependencies, Result};
 use datafusion::datasource::source_as_provider;
 use datafusion::logical_expr::planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning};
@@ -31,12 +31,7 @@ use std::sync::Arc;
 /// it said then, though it has been put right since. (Each is asked by its input's word: with no such node below it, that is
 /// right.)
 fn doubts(plan: &LogicalPlan) -> bool {
-    let mut any = false;
-    let _ = crate::optimize::steps_seen(plan, &mut |p| {
-        any = told(p).is_some_and(|t| t != *p.schema().functional_dependencies() || oversaid(p, &t));
-        Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-    });
-    any
+    crate::optimize::any_step(plan, &mut |p| told(p).is_some_and(|t| t != *p.schema().functional_dependencies() || oversaid(p, &t)))
 }
 
 /// A UNIQUE constraint's word, where many rows may hold NULL.
