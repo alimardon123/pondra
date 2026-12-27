@@ -11,7 +11,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::logical_expr::{self, LogicalPlan};
-use datafusion::physical_expr::expressions::Literal;
+use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -289,8 +289,11 @@ pub(crate) fn rows_made(u: &logical_expr::Unnest) -> Option<u64> {
 pub(crate) struct Made;
 
 fn constant(p: &Arc<dyn ExecutionPlan>) -> bool {
-    let of = |p: &ProjectionExec| p.input().is::<PlaceholderRowExec>() && p.expr().iter().all(|e| e.expr.is::<Literal>());
-    p.downcast_ref::<UnnestExec>().is_some_and(|u| u.input().downcast_ref::<ProjectionExec>().is_some_and(of))
+    let Some(mut from) = p.downcast_ref::<UnnestExec>().map(|u| u.input()) else { return false };
+    while let Some(p) = from.downcast_ref::<ProjectionExec>().filter(|p| p.expr().iter().all(|e| e.expr.is::<Literal>() || e.expr.is::<Column>())) {
+        from = p.input();
+    }
+    from.is::<PlaceholderRowExec>()
 }
 
 impl PhysicalLooks for Made {
@@ -420,6 +423,6 @@ mod tests {
         ] {
             assert_eq!(write(sql, 101).contains("VALUES"), stays, "{sql}");
         }
-        assert_eq!(write("SELECT 1 WHERE (1, 'a') IN (@ LIMIT 1)", 2), "SELECT 1 WHERE (1, 'a') IN (SELECT * FROM (VALUES (0, 'a0'), (1, 'a1')) AS __l LIMIT 1)");
+        assert_eq!(write("SELECT 1 WHERE (1, 'a') IN (@ LIMIT 1)", 2), "SELECT 1 WHERE (1, 'a') IN (SELECT * FROM (VALUES (0, 'a0'), (1, 'a1') LIMIT 1) AS __l)");
     }
 }

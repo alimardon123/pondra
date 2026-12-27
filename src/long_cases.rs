@@ -169,7 +169,7 @@ mod tests {
         for sql in [short, long] {
             let rows = crate::engine::sql(ctx, sql).await.unwrap().collect().await.unwrap();
             let table = datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string();
-            answers.push((rows[0].schema().fields().iter().map(|f| f.data_type().clone()).collect::<Vec<_>>(), table.lines().skip(3).map(String::from).collect::<Vec<_>>()));
+            answers.push((rows[0].schema().fields().iter().map(|f| f.data_type().clone()).collect::<Vec<_>>(), table.lines().skip(3).filter(|l| !l.starts_with('+')).map(String::from).collect::<Vec<_>>()));
         }
         assert_eq!(answers[0].0, answers[1].0, "{short}");
         assert_eq!(answers[0].1.iter().map(|l| l.replace(' ', "")).collect::<Vec<_>>(), answers[1].1.iter().map(|l| l.replace(' ', "")).collect::<Vec<_>>(), "{short}");
