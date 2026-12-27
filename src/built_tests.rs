@@ -108,9 +108,11 @@ mod dialect {
         let using = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: USING")) && sql.to_ascii_uppercase().contains("ALTER");
         // (`(s).*`, a STRUCT's fields, which GenericDialect refuses at the dot)
         let star = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: .")) && sql.contains(").*");
+        // (`SELECT 1 ON CONFLICT`, where GenericDialect calls the item ON: `dialect::names_an_item`)
+        let on = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: CONFLICT")) && sql.to_ascii_uppercase().contains("SELECT");
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             let want = generic(sql);
-            if !using(&want, sql) && !star(&want, sql) {
+            if !using(&want, sql) && !star(&want, sql) && !on(&want, sql) {
                 assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
             }
         }
