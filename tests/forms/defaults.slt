@@ -23,3 +23,27 @@ SELECT id, status, n FROM d ORDER BY id
 1 new 7
 2 old 3
 3 new 7
+
+# An INSERT that names its columns writes the rows its LIMIT, OFFSET or pipe leaves, as one that names none does.
+statement ok
+CREATE TABLE few (a INT, b INT DEFAULT 7, c TEXT)
+
+statement ok
+INSERT INTO few (a, b) VALUES (1, 2), (3, 4) LIMIT 1
+
+statement ok
+INSERT INTO few (c, a) VALUES ('x', 5), ('y', 6) OFFSET 1
+
+statement ok
+INSERT INTO few (a) VALUES (8), (9) ORDER BY 1 DESC LIMIT 1
+
+statement ok
+INSERT INTO few (a, c) VALUES (10, 'p'), (11, 'q') |> LIMIT 1
+
+query IIT
+SELECT a, b, coalesce(c, '-') FROM few ORDER BY a
+----
+1 2 -
+6 7 y
+9 7 -
+10 7 p
