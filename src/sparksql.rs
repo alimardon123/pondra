@@ -2071,7 +2071,7 @@ mod tests {
     /// `TABLE t` is a query wherever one may stand, with all that is written after it: a LIMIT after it was left out.
     #[test]
     fn a_table_named_where_a_query_stands_is_all_of_it() {
-        assert!(parsed("DELETE FROM t END WHERE id = 1").is_err(), "all of a text is read (`parsed::whole`)");
+        assert!(super::parsed("DELETE FROM t END WHERE id = 1").is_err(), "all of a text is read (`parsed::whole`)");
         for (sql, want) in [
             ("TABLE t LIMIT 5", "SELECT * FROM t LIMIT 5"),
             ("SELECT a FROM t UNION ALL TABLE s.u ORDER BY 1", "SELECT a FROM t UNION ALL SELECT * FROM s.u ORDER BY 1"),
