@@ -1405,7 +1405,8 @@ async fn one_in(app: &App, sent: &str, who: Who, job: Option<String>) -> Result<
     if let Some(word) = crate::text::control(sql) {
         // BEGIN, COMMIT, ROLLBACK: the session's transaction (ADR-036 §5)
         let answer = crate::audit::statement(app, by.as_ref(), sent, Box::pin(crate::txn::command(app, word, sql, job.as_deref()))).await; // (on the heap: procedures call procedures deep)
-        crate::cursors::sweep(); // (a COMMIT or ROLLBACK ends the cursors without HOLD: their answers go now, refused or not)
+        // (a COMMIT ends the cursors without HOLD and a ROLLBACK all of its own: their answers go now, refused or not)
+        crate::cursors::sweep(matches!(&answer, Ok((tag, _)) if *tag == "COMMIT"));
         let (tag, warning) = answer?;
         warning.into_iter().for_each(|w| heard(crate::rules::txn::warning(w)));
         let mut done = crate::answer::Whole::done(j!({"transaction": tag.to_lowercase()}));

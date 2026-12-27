@@ -704,15 +704,20 @@ fn by_words(text: &str) -> &'static str {
         _ if has("can't change while these follow it") => "2BP01",                               // dependent_objects_still_exist (UPDATE or DELETE under a view that can't take it)
         _ if first_said("is a view") || first_said("is a table") => "42809",                    // wrong_object_type (a view's name where a table's goes, or the other way)
         _ if has("already has a column") => "42701",                                           // duplicate_column (ALTER TABLE … ADD or RENAME COLUMN)
+        _ if t.starts_with("schema ") && has("already exists") => "42P06",                      // duplicate_schema
         _ if has("already exists") || has("exists already") => "42P07",                        // duplicate_table
         _ if has("multiple primary keys") => "42P16",                                          // invalid_table_definition
         _ if has("divide by zero") || has("division by zero") => "22012",                       // division_by_zero
         _ if has("field position must not be zero") => "22023",                                // invalid_parameter_value (split_part's field 0, Postgres's code)
         _ if has("unsupported date_trunc granularity") => "22023", // invalid_parameter_value (a unit date_trunc doesn't know; before the words a unit's own quoted text may carry)
+        _ if has("date part '") && has("' not supported") => "22023", // invalid_parameter_value (EXTRACT of a part there isn't: DataFusion's words)
+        _ if has("limit must be >=") => "2201W", // invalid_row_count_in_limit_clause (`LIMIT -1`: DataFusion's words, as the next two)
+        _ if has("offset must be >=") => "2201X", // invalid_row_count_in_result_offset_clause
+        _ if has("negative count not allowed") => "22011", // substring_error
         _ if has("invalid escape character in similar to") => "22025", // invalid_escape_sequence (`SIMILAR TO … ESCAPE` with more than one character)
         _ if has("invalid regex") || has("invalid regular expression") || has("did not compile") => "2201B", // invalid_regular_expression (a pattern the regex engine can't read: `~`, SIMILAR TO, regexp_*)
         _ if has("overflow") || has("out of range") || has("is out of bounds for sequence") => "22003", // numeric_value_out_of_range
-        _ if has("can't cast value") || has("too large to store in a decimal") || int_overflow_text(&t) => "22003", // (Arrow's words for a number that doesn't fit: a value cast to a narrower integer, a decimal's precision, digits that overflow an integer)
+        _ if has("can't cast value") || has("too large to store in a decimal") || has("too small to store in a decimal") || int_overflow_text(&t) => "22003", // (Arrow's words for a number that doesn't fit: a value cast to a narrower integer, a decimal's precision, digits that overflow an integer)
         _ if has("csv error") => "22P04", // bad_copy_file_format (a file read as CSV is malformed: Arrow's words, e.g. a line with more fields than the schema has)
         _ if nan_into_decimal(&t) => "0A000", // feature_not_supported (NaN into a decimal: the planner's own cast, as `casts::into` refuses it)
         _ if has("error parsing timestamp from") => "22007", // invalid_datetime_format (to_date, to_timestamp and their other names: text their format doesn't read)
@@ -744,6 +749,11 @@ fn by_words(text: &str) -> &'static str {
         _ if has("cannot find column with position") => "42P10",                                // invalid_column_reference (`GROUP BY 9`)
         _ if has("was not provided a value") || has("no value found for placeholder") => "42P02", // undefined_parameter (`$1` sent with no value)
         _ if has("non-boolean predicate") || (has("argument #") && has("must be a")) => "42804", // datatype_mismatch (`WHERE 1`, `generate_series('a', 'b')`)
+        _ if has("the subquery should only return one column") => "42601", // syntax_error (`(SELECT 1, 2)` as a value: Postgres's code)
+        _ if has("aggregate function calls cannot be nested") => "42803",                       // grouping_error (`sum(sum(x))`)
+        _ if has("unary operator 'not' requires a boolean") => "42804",                         // datatype_mismatch (`NOT id`)
+        _ if has("cannot coerce arithmetic expression") || has("cannot infer common argument type") || has("there isn't a common type to coerce") || has("unary operator '-' only supports") => "42883", // undefined_function (an operator over types it has none for: `now() + 1`, `id LIKE 'x'`)
+        _ if has("unnest() can only be applied to") => "42883",                                 // (`unnest(5)`)
         _ if has("unsupported function argument type") => "42883",                              // undefined_function (a table function this build doesn't have, given arguments by name)
         _ => "XX000",                                                                          // internal_error
     }
@@ -1138,6 +1148,25 @@ mod tests {
         assert_eq!(of("Source table contains 2 columns but only 3 names given as column alias"), "42P10");
         assert_eq!(of("Source table contains 2 columns but only 1 names given as column alias"), "42P10");
         assert_eq!(of("table 'names given' not found"), "42P01"); // (a name of the user's own is no word for a code)
+        for (words, code) in [
+            ("Invalid argument error: -2147483648.00 is too small to store in a Decimal128 of precision 8. Min is -999999.99", "22003"),
+            ("schema s already exists", "42P06"),
+            ("table s.schema already exists", "42P07"),
+            ("LIMIT must be >= 0, '-1' was provided", "2201W"),
+            ("OFFSET must be >=0, '-1' was provided", "2201X"),
+            ("negative count not allowed: -1", "22011"),
+            ("Date part 'nope' not supported", "22023"),
+            ("Too many columns! The subquery should only return one column: Int64(1), Int64(2)", "42601"),
+            ("Aggregate function calls cannot be nested: 'sum(t.id)' is nested inside 'sum(sum(t.id))'", "42803"),
+            ("Unary operator 'NOT' requires a boolean expression, got Int32", "42804"),
+            ("Unary operator '-' only supports signed numeric, interval and timestamp types", "42883"),
+            ("Cannot coerce arithmetic expression Int32 + Utf8View to valid types", "42883"),
+            ("Cannot infer common argument type for comparison operation Interval(MonthDayNano) > Int64", "42883"),
+            ("There isn't a common type to coerce Int32 and Utf8 in LIKE expression", "42883"),
+            ("unnest() can only be applied to array, struct and null", "42883"),
+        ] {
+            assert_eq!(of(words), code, "{words}");
+        }
         assert_eq!(of("Invalid regex: unclosed group"), "2201B");
         assert_eq!(of("invalid regular expression: unclosed character class"), "2201B");
         assert_eq!(of("Unsupported date_trunc granularity: 'foo'. Supported values are: microsecond, millisecond, second, minute, hour, day, week, month, quarter, year"), "22023");

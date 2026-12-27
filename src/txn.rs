@@ -2303,7 +2303,7 @@ async fn filled_kept(app: &crate::app::App, table: &str, f: crate::ddl::Filled, 
 /// (`key_added`): the rows the transaction's statements read must hold it now, and COMMIT looks again where a row came since
 /// (`rules_proved`). None: at once, as before (another kind of constraint, a view's table, one a RENAME that runs at once renamed).
 async fn rule_added(app: &crate::app::App, table: &str, change: &crate::constraints::Change) -> Result<Option<Value>> {
-    use crate::constraints::{ruled, taken, Change, Rule};
+    use crate::constraints::{ruled, Change, Rule};
     let lake = &app.lake;
     if !matches!(change, Change::AddCheck(..) | Change::AddUnproven(..)) && !matches!(change, Change::Add(c, _) if c.is_checked_unique()) && !matches!(change, Change::AddRule(e) if e.on == crate::rules::OnViolation::Fail) {
         return Ok(None);
@@ -2319,9 +2319,13 @@ async fn rule_added(app: &crate::app::App, table: &str, change: &crate::constrai
     }
     let at = snapshot().context(NO_SESSION)?;
     // (a nameless CHECK, a NOT VALID one too, is named as the leader names it: `constraints::named_check`)
-    let change = crate::constraints::named_check(&name, &base, change.clone());
+    let mut change = crate::constraints::named_check(&name, &base, change.clone());
+    if let Change::Add(c, if_not_exists) = &mut change {
+        if crate::constraints::unique_named(lake, &name, &base, c, *if_not_exists, &names_kept(lake).await?).await? {
+            return Ok(Some(crate::constraints::there_already(&name, &c.name)));
+        }
+    }
     let alter = match &change {
-        Change::Add(c, true) if taken(&name, &base, &c.name) => return Ok(Some(crate::constraints::there_already(&name, &c.name))),
         Change::Add(c, _) => Alter::Unique { rule: c.clone(), at },
         Change::AddCheck(n, cond) => Alter::Check { name: n.clone(), condition: cond.clone(), at, unproven: None },
         Change::AddRule(e) => Alter::Check { name: crate::constraints::rule_name(&name, &base, e), condition: e.check.clone(), at, unproven: None },
@@ -2524,19 +2528,9 @@ async fn index_kept(lake: &Lake, c: crate::index::Change) -> Result<Option<Value
     }
     let Some((meta, _)) = read_kept(lake, &name).await? else { return Ok(None) };
     writable("CREATE INDEX")?;
-    let (held, dropped) = with_txn(|t| {
-        let held: BTreeSet<String> = t.kept.made.iter().map(|m| m.name.clone()).chain(t.kept.renamed.iter().map(|r| r.to.clone())).chain(t.kept.indexes.iter().map(|i| i.name.clone())).collect();
-        (held, t.kept.dropped.iter().map(|d| d.name.clone()).collect::<Vec<String>>())
-    })
-    .context(NO_SESSION)?;
-    // (the lake's index names on the tables it dropped: free for it, as the drops are at COMMIT)
-    let freed: BTreeSet<String> = match dropped.is_empty() {
-        true => BTreeSet::new(),
-        false => lake.cat.scan::<crate::index::Index>("ix/", "ix0").await?.into_iter().filter(|(_, i)| dropped.contains(&i.table)).map(|(k, _)| k.strip_prefix("ix/").unwrap_or(k.as_str()).to_string()).collect(),
-    };
     let id = with_txn(|t| t.job.clone().unwrap_or_else(|| t.id.clone())).context(NO_SESSION)?;
     let c = crate::index::Change::Create { name: written, table: name.clone(), keys, using, include, predicate, with, if_not_exists };
-    match crate::index::made(lake, &meta, c, &held, &freed).await? {
+    match crate::index::made(lake, &meta, c, &names_kept(lake).await?).await? {
         Ok((name, mut index)) => {
             index.made_by = Some(made_by(&id)); // (its transaction's mark: a COMMIT sent again finds its own, `write_changes_in`)
             let out = crate::index::answer_made(&name, &index, &meta);
@@ -2545,6 +2539,33 @@ async fn index_kept(lake: &Lake, c: crate::index::Change) -> Result<Option<Value
         }
         Err(name) => Ok(Some(crate::index::answer_exists(&name))),
     }
+}
+
+/// The names of relations as this session's transaction has them (`index::Names`): it holds those of the tables it made, renamed and
+/// altered, their keys' and UNIQUEs' among them, and of the indexes it keeps; and it lets go those the lake has of the tables it
+/// dropped, altered or renamed away, which are the lake's until its COMMIT.
+async fn names_kept(lake: &Lake) -> Result<crate::index::Names> {
+    use crate::constraints::index_names;
+    let (mut names, dropped, changed) = with_txn(|t| {
+        let Kept { made, renamed, indexes, altered, dropped, .. } = &t.kept;
+        let mut held: BTreeSet<String> = made.iter().map(|m| &m.name).chain(renamed.iter().map(|r| &r.to)).chain(indexes.iter().map(|i| &i.name)).cloned().collect();
+        let entries = made.iter().map(|m| (&m.name, &m.meta)).chain(renamed.iter().map(|r| (&r.to, &r.meta))).chain(altered.iter().map(|a| (&a.name, &a.meta)));
+        held.extend(entries.flat_map(|(name, meta)| index_names(name, meta)));
+        let dropped: BTreeSet<String> = dropped.iter().map(|d| d.name.clone()).collect();
+        let changed: Vec<String> = dropped.iter().chain(altered.iter().map(|a| &a.name)).chain(renamed.iter().map(|r| &r.from)).cloned().collect();
+        (crate::index::Names { held, freed: BTreeSet::new() }, dropped, changed)
+    })
+    .context(NO_SESSION)?;
+    if !dropped.is_empty() {
+        let theirs = lake.cat.scan::<crate::index::Index>("ix/", "ix0").await?.into_iter().filter(|(_, i)| dropped.contains(&i.table));
+        names.freed.extend(theirs.map(|(k, _)| k.strip_prefix("ix/").unwrap_or(k.as_str()).to_string()));
+    }
+    for table in &changed {
+        if let Some(m) = lake.cat.meta(&table_key(table)).await? {
+            names.freed.extend(index_names(table, &m));
+        }
+    }
+    Ok(names)
 }
 
 /// Has this session's transaction written or read rows of `name`, which it keeps under that name? (None: no transaction, as
@@ -3592,7 +3613,7 @@ pub async fn land(app: &crate::app::App) -> Result<bool> {
     if wrote {
         crate::statement::durably(app, None).await?; // (as each would have asked it, sent alone)
     }
-    crate::cursors::sweep(); // (as after a COMMIT)
+    crate::cursors::sweep(true); // (as after a COMMIT)
     Ok(wrote)
 }
 
@@ -5302,7 +5323,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
         _ => return Err(crate::codes::coded("0A000", format!("{}: not in a transaction (yet): run it outside one", stmt.table()))),
     };
     let (other, name) = crate::ddl::resolve(lake, &table).await?;
-    ensure!(other.is_none(), "{table} is an attached lake's: a transaction writes this lake's tables");
+    ensure!(other.is_none(), crate::codes::coded("0A000", format!("{table} is an attached lake's: a transaction writes this lake's tables; write it after COMMIT")));
     if let Some(note) = renamed_first(app, &name).await? {
         crate::routines::heard(crate::answer::Notice::notice(note));
         snapshot = with_own(|t| t.snapshot)?.unwrap_or(snapshot); // (`caught_up`)
