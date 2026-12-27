@@ -91,10 +91,14 @@ where
         debug_assert_eq!(values.len(), 1);
         self.counts.resize(total_num_groups, 0);
         let arr = values[0].as_primitive::<T>();
+        // (a log's rows come a visitor at a time: a group's value after itself is seen)
+        let mut before = None;
         accumulate(group_indices, arr, opt_filter, |group_idx, value| {
-            if self.seen.insert((group_idx, value)) {
+            let met = Some((group_idx, value));
+            if met != before && self.seen.insert((group_idx, value)) {
                 self.counts[group_idx] += 1;
             }
+            before = met;
         });
         Ok(())
     }

@@ -19,8 +19,8 @@
 use crate::aggregates::group_values::GroupValues;
 use arrow::array::types::{IntervalDayTime, IntervalMonthDayNano};
 use arrow::array::{
-    ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, NullBufferBuilder, PrimitiveArray,
-    cast::AsArray,
+    Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, NullBufferBuilder,
+    PrimitiveArray, cast::AsArray,
 };
 use arrow::datatypes::{DataType, i256};
 use datafusion_common::hash_utils::RandomState;
@@ -251,8 +251,15 @@ where
     ) -> Result<()> {
         groups.clear();
         groups.reserve(values.len());
-        for value in values {
-            groups.push(self.group(*value)?);
+        let Some(mut before) = values.first().copied() else {
+            return Ok(());
+        };
+        let mut group = self.group(before)?;
+        for &value in values {
+            if !value.is_eq(before) {
+                (before, group) = (value, self.group(value)?);
+            }
+            groups.push(group);
         }
         Ok(())
     }
@@ -277,7 +284,11 @@ where
         groups.clear();
         groups.reserve(cols[0].len());
 
-        for v in cols[0].as_primitive::<T>() {
+        let column = cols[0].as_primitive::<T>();
+        if column.null_count() == 0 {
+            return self.intern_values(column.values(), groups);
+        }
+        for v in column {
             let group_id = match v {
                 None => *self.null_group.get_or_insert_with(|| {
                     let group_id = self.values.len();

@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! [`GroupValues`] trait for storing and interning group keys
 
@@ -49,6 +50,7 @@ use crate::aggregates::{
 mod metrics;
 mod null_builder;
 mod packed;
+pub mod runs;
 mod texts;
 
 pub(crate) use metrics::GroupByMetrics;
@@ -136,7 +138,21 @@ pub trait GroupValues: Send {
 /// `GroupColumn`:  crate::aggregates::group_values::multi_group_by::GroupColumn
 /// `GroupValuesColumn`: crate::aggregates::group_values::multi_group_by::GroupValuesColumn
 /// `GroupValuesRows`: crate::aggregates::group_values::GroupValuesRows
+///
+/// Several columns' table is asked only for the first of the rows of a group that follow each other (`runs.rs`).
 pub fn new_group_values(
+    schema: SchemaRef,
+    group_ordering: &GroupOrdering,
+) -> Result<Box<dyn GroupValues>> {
+    let several = schema.fields.len() > 1;
+    let groups = table_of_groups(schema, group_ordering)?;
+    Ok(match several {
+        true => Box::new(runs::Runs::new(groups)),
+        false => groups,
+    })
+}
+
+fn table_of_groups(
     schema: SchemaRef,
     group_ordering: &GroupOrdering,
 ) -> Result<Box<dyn GroupValues>> {
