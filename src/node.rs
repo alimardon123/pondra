@@ -1989,13 +1989,7 @@ mod tests {
                 for (name, sql) in views {
                     let of = |rows: &str| format!("SELECT * FROM {rows} ORDER BY 1, 2, 3");
                     let want = run(&of(&format!("({sql}) AS q"))).await;
-                    for _ in 0..20 {
-                        if run(&of(name)).await == want {
-                            break;
-                        }
-                        app.run_tasks().await.unwrap();
-                    }
-                    assert_eq!(run(&of(name)).await, want, "{write}: {sql}");
+                    tasks_until(&app, &node, &of(name), &want).await;
                 }
             }
         }
@@ -10493,6 +10487,7 @@ mod tests {
             if run_sql(app, node, sql).await.unwrap() == want {
                 return;
             }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await; // (a run that the node began by itself is waited for)
         }
         panic!("{sql} never answered {want:?}: {:?}", run_sql(app, node, sql).await.unwrap());
     }
