@@ -951,3 +951,55 @@ INSERT INTO ux_any VALUES (3, 'new', 1, 13) ON CONFLICT (n) WHERE NOT (st = 'don
 
 statement ok
 DROP TABLE ux_any
+
+# LIKE … INCLUDING INDEXES takes them with the table's others, named for the new table
+statement ok
+CREATE TABLE ulk (id INT PRIMARY KEY, email TEXT, org INT, gone BOOLEAN)
+
+statement ok
+CREATE UNIQUE INDEX ON ulk (lower(email), org)
+
+statement ok
+CREATE UNIQUE INDEX ulk_live ON ulk (org) WHERE NOT gone
+
+statement ok
+CREATE TABLE ulk2 (LIKE ulk INCLUDING INDEXES, x INT UNIQUE)
+
+query T
+SELECT indexname FROM pg_indexes WHERE tablename = 'ulk2' ORDER BY 1
+----
+ulk2_lower_org_idx
+ulk2_org_idx
+ulk2_pkey
+ulk2_x_key
+
+statement ok
+INSERT INTO ulk2 VALUES (1, 'Ann', 1, true, 1), (2, 'ann', 2, false, 2)
+
+statement error 23505
+INSERT INTO ulk2 VALUES (3, 'ANN', 1, true, 3)
+
+statement error 23505
+INSERT INTO ulk2 VALUES (3, 'bob', 2, false, 3)
+
+statement ok
+INSERT INTO ulk2 VALUES (3, 'bob', 2, true, 3) ON CONFLICT (lower(email), org) DO NOTHING
+
+statement ok
+CREATE TABLE ulk3 (LIKE ulk)
+
+statement ok
+INSERT INTO ulk3 VALUES (1, 'Ann', 1, false), (1, 'ann', 1, false)
+
+statement ok
+CREATE TABLE ulk4 (LIKE ulk INCLUDING ALL)
+
+query T
+SELECT count(*) FROM pg_indexes WHERE tablename IN ('ulk3', 'ulk4')
+----
+3
+
+query T
+SELECT count(*) FROM ulk2
+----
+3

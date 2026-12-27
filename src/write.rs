@@ -317,6 +317,10 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             let mut own = TableMeta::made(crate::store::Made { columns: columns.clone(), enums: enums.clone(), sql_types: sql_types.clone(), ..Default::default() });
             (own.key, own.constraints, own.ttl, own.merge) = (key.clone(), constraints.clone(), ttl.clone(), merge.clone());
             for c in constraints.iter_mut() {
+                if c.name.is_empty() {
+                    crate::constraints::unique_named(lake, owner, &own, c, false, &Default::default()).await?; // (one of a table it is LIKE: `Carried::unique`)
+                    own.constraints.push(c.clone());
+                }
                 crate::constraints::link_to(lake, owner, &own, c).await.map_err(definition)?;
                 crate::over::planned(&own, c).map_err(definition)?; // (a table made again with a column of another type)
                 c.held.unproven = false; // (a new table's rows all meet it: nothing is NOT VALID in a CREATE)
@@ -1010,7 +1014,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Ok(Some(Listed::Text(rest, expect, links))) => {
             return Some(match parse(&rest) {
                 Some(Stmt::Create(mut c)) => {
-                    crate::rules::create::carry(&mut c, &expect, &links);
+                    crate::rules::create::carry(&mut c, &crate::rules::create::Carried { expect, links, ..Default::default() });
                     Stmt::Create(c)
                 }
                 // (ALTER TABLE … ADD … FOREIGN KEY … ON VIOLATION …: the one constraint the change adds, told what it does)
@@ -1518,8 +1522,7 @@ pub(crate) async fn liked(c: &ast::CreateTable, from: &Lake, scope: &crate::righ
     }
     ensure!(c.query.is_none(), crate::codes::coded("42601", format!("CREATE TABLE {} (LIKE …) AS …: a query gives a table its columns, or LIKE does, not both", c.name)));
     let mut out = ast::CreateTable { columns: vec![], like: None, ..c.clone() };
-    let (mut expect, links) = carried(c)?;
-    let own = expect.len();
+    let mut what = carried(c)?;
     let listed = c.columns.iter().map(|col| Ok((like(col)?, Some(col)))).collect::<Result<Vec<_>>>()?;
     for (table, col) in whole.map(|l| (Some((l.clone(), Taken::default())), None)).into_iter().chain(listed) {
         let (Some((table, taken)), _) = (table, col) else {
@@ -1527,19 +1530,18 @@ pub(crate) async fn liked(c: &ast::CreateTable, from: &Lake, scope: &crate::righ
             continue;
         };
         let (of, serials) = definition_of(from, &table, taken, scope).await?;
+        let mut its = carried(&of)?;
         if taken.constraints {
-            expect.append(&mut carried(&of)?.0);
+            what.expect.append(&mut its.expect);
+        }
+        if taken.indexes {
+            what.unique.append(&mut its.unique);
         }
         let (columns, constraints) = like_that(of, taken, &|c| crate::parsed::expression(&crate::table_record::identity_default(serials.get(c)?)).ok());
         out.columns.extend(columns);
         out.constraints.extend(constraints);
     }
-    if expect.len() > own {
-        if let ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o) = &mut out.table_options {
-            o.retain(|o| !matches!(o, ast::SqlOption::KeyValue { key, .. } if key.value == crate::rules::create::CARRIED));
-        }
-        carry(&mut out, &expect, &links);
-    }
+    carry(&mut out, &what);
     Ok(Some(out))
 }
 
@@ -1563,6 +1565,10 @@ async fn definition_of(from: &Lake, table: &ast::ObjectName, taken: crate::rules
                 return Err(crate::codes::coded("0A000", format!("LIKE {name} INCLUDING INDEXES: {name} adds up the rows of a key as they come; use SHOW CREATE TABLE {name}, or EXCLUDING INDEXES")));
             }
             let mut c = read(&crate::objects::table_sql("t", &m))?;
+            // (a UNIQUE over expressions, or for some rows, has no words in a CREATE TABLE: carried)
+            let mut what = crate::rules::create::carried(&c)?;
+            what.unique = m.logical_ref().constraints.iter().filter(|k| k.over.is_some()).map(|k| crate::constraints::Constraint { name: String::new(), id: String::new(), ..k.clone() }).collect();
+            crate::rules::create::carry(&mut c, &what);
             let live = || m.list().columns.iter().filter(|c| !c.dropped);
             if other.is_none() {
                 return Ok((c, live().filter_map(|c| Some((c.name.clone(), c.identity.as_ref().filter(|i| i.serial)?.sequence.clone()))).collect()));

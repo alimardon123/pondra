@@ -774,8 +774,8 @@ pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, sco
     match stmt {
         crate::write::Stmt::Create(c) => {
             let table = crate::text::object(&c.name);
-            let Ok((_, links)) = crate::rules::create::carried(c) else { return Ok(()) };
-            let Ok(all) = crate::rules::create::constraints_of(c, &table, &links) else { return Ok(()) };
+            let Ok(what) = crate::rules::create::carried(c) else { return Ok(()) };
+            let Ok(all) = crate::rules::create::constraints_of(c, &table, &what.links) else { return Ok(()) };
             for k in &all {
                 may_reference(lake, &table, k, scope).await?;
             }

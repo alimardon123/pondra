@@ -25121,6 +25121,12 @@ mod tests {
             assert_eq!(made("r").await.replace(" r ", " t "), was, "a clone has them");
             ask("ALTER TABLE t SWAP WITH r").await.unwrap();
             assert_eq!((ask("INSERT INTO t VALUES (2, 'ANN')").await, ask("INSERT INTO r VALUES (2, 'ANN')").await), (Err("23505".into()), Err("23505".into())));
+            // (a table LIKE it has them where it says so, one made in a transaction too)
+            for sql in ["BEGIN", "CREATE TABLE l (LIKE t INCLUDING ALL)", "INSERT INTO l VALUES (1, 'Ann')", "COMMIT", "CREATE TABLE bare (LIKE t INCLUDING ALL EXCLUDING INDEXES)", "INSERT INTO bare VALUES (1, 'Ann'), (1, 'ANN')"] {
+                ask(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            assert_eq!(ask("INSERT INTO l VALUES (2, 'ANN')").await, Err("23505".into()));
+            assert_eq!(in_session_rows(app, "a", "SELECT string_agg(indexname, ' ' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'l'").await.unwrap(), "l_lower_idx l_pkey l_u_idx");
             marks.abort();
         }
         .await

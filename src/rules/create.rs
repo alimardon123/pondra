@@ -872,7 +872,7 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     // CHECKs, named as Postgres names them when they aren't (`rules::check_name`: `{table}_{column}_check`, `{table}_check`),
     // past the names its rules that keep or leave out a row took
     let table = object(&c.name).rsplit('.').next().unwrap_or_default().to_string();
-    let (expect, links) = carried(c)?;
+    let Carried { expect, links, unique } = carried(c)?;
     let mut checks: Vec<(String, String)> = vec![];
     let mut check = |name: Option<&ast::Ident>, expr: &ast::Expr| -> Result<()> {
         let cond = crate::text::print(expr);
@@ -946,6 +946,7 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
         names.insert(crate::table_record::pkey(&d.key_name, &table), true);
     }
     d.constraints = constraints_beside(c, &table, &links, names).map_err(definition)?;
+    d.constraints.extend(unique);
     Ok(d)
 }
 
@@ -967,20 +968,29 @@ pub fn required(column: &str, not_null: &[String], key: &[String], identity: &BT
 /// there from their words (`listed`), and refuses a statement that writes it itself.
 pub const CARRIED: &str = "expect";
 
-/// What `carry` puts on a parse (JSON, under `CARRIED`): its checks that keep or leave out a row, and each FOREIGN KEY's
-/// ON VIOLATION by its name.
-#[derive(serde::Deserialize)]
-struct Carried {
+/// What `carry` puts on a parse (JSON, under `CARRIED`): what a CREATE TABLE declares that the parser has no words for.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
+pub struct Carried {
+    /// Its checks that keep or leave out a row.
     #[serde(default)]
-    expect: Vec<crate::rules::Expect>,
+    pub expect: Vec<crate::rules::Expect>,
+    /// Each FOREIGN KEY's ON VIOLATION by its name.
     #[serde(default)]
-    links: Vec<(String, crate::rules::OnViolation)>,
+    pub links: Vec<(String, crate::rules::OnViolation)>,
+    /// The UNIQUEs over expressions, or for some rows, of the tables it is LIKE (`INCLUDING INDEXES`): no name, `create_table` gives one.
+    #[serde(default)]
+    pub unique: Vec<Constraint>,
 }
 
-/// `c` carries `expect`, its checks that keep or leave out a row, and `links`, each FOREIGN KEY's ON VIOLATION, to `declared`
-/// (`CARRIED`).
-pub fn carry(c: &mut ast::CreateTable, expect: &[crate::rules::Expect], links: &[(String, crate::rules::OnViolation)]) {
-    let j = serde_json::json!({"expect": expect, "links": links}).to_string();
+/// `c` carries `what` to `declared`, in the place of what it carried (`CARRIED`).
+pub fn carry(c: &mut ast::CreateTable, what: &Carried) {
+    if let ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o) = &mut c.table_options {
+        o.retain(|o| !matches!(o, ast::SqlOption::KeyValue { key, .. } if key.value == CARRIED));
+    }
+    if what.expect.is_empty() && what.links.is_empty() && what.unique.is_empty() {
+        return;
+    }
+    let j = serde_json::json!(what).to_string();
     let o = ast::SqlOption::KeyValue { key: ast::Ident::new(CARRIED), value: ast::Expr::value(ast::Value::SingleQuotedString(j)) };
     match &mut c.table_options {
         ast::CreateTableOptions::With(v) | ast::CreateTableOptions::Options(v) => v.push(o),
@@ -988,18 +998,15 @@ pub fn carry(c: &mut ast::CreateTable, expect: &[crate::rules::Expect], links: &
     }
 }
 
-/// The checks that keep or leave out a row `c` carries (`carry`), and its FOREIGN KEYs' ON VIOLATION by name.
-pub fn carried(c: &ast::CreateTable) -> Result<(Vec<crate::rules::Expect>, Vec<(String, crate::rules::OnViolation)>)> {
-    let (ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o)) = &c.table_options else { return Ok((vec![], vec![])) };
+/// What `c` carries (`carry`): nothing, for most.
+pub fn carried(c: &ast::CreateTable) -> Result<Carried> {
+    let (ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o)) = &c.table_options else { return Ok(Carried::default()) };
     match o.iter().find_map(|o| match o {
         ast::SqlOption::KeyValue { key, value } if key.value == CARRIED => Some(option_text(value)),
         _ => None,
     }) {
-        Some(j) => {
-            let c: Carried = crate::from_json::read(&j).context("a CREATE TABLE's checks")?;
-            Ok((c.expect, c.links))
-        }
-        None => Ok((vec![], vec![])),
+        Some(j) => crate::from_json::read(&j).context("a CREATE TABLE's checks"),
+        None => Ok(Carried::default()),
     }
 }
 

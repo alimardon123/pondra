@@ -963,7 +963,7 @@ pub(crate) fn enforces(stmt: &Stmt) -> bool {
 
 /// `enforces`, of a CREATE TABLE's own words (one whose constraints don't read is left to its own refusal, later).
 pub(crate) fn enforced_in(c: &datafusion::sql::sqlparser::ast::CreateTable) -> bool {
-    let read = crate::rules::create::carried(c).and_then(|(_, links)| crate::rules::create::constraints_of(c, &crate::text::object(&c.name), &links));
+    let read = crate::rules::create::carried(c).and_then(|what| crate::rules::create::constraints_of(c, &crate::text::object(&c.name), &what.links));
     read.is_ok_and(|all| all.iter().any(|k| k.is_held_link()))
 }
 

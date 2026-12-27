@@ -3007,7 +3007,7 @@ async fn own_links(lake: &Lake, name: &str, spec: &str) -> Result<Option<(String
 /// table by a name only this transaction has for it, one it made or renamed (0A000): the entry would hold that name, which is no
 /// table of the lake's, or another's, and the key would go to that one at COMMIT. Nor one it dropped (42P01).
 async fn parents_there(lake: &Lake, name: &str, c: &datafusion::sql::sqlparser::ast::CreateTable) -> Result<()> {
-    let Ok(all) = crate::rules::create::carried(c).and_then(|(_, links)| crate::rules::create::constraints_of(c, name, &links)) else { return Ok(()) }; // (refused when the table is defined)
+    let Ok(all) = crate::rules::create::carried(c).and_then(|what| crate::rules::create::constraints_of(c, name, &what.links)) else { return Ok(()) }; // (refused when the table is defined)
     for link in all.iter().filter(|k| k.on.is_some()) {
         // (an enforced key is kept by ALTER TABLE, which proves it at COMMIT: a table's rows as a SELECT wrote them can't carry one yet)
         if link.enforced {
