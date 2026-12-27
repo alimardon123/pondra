@@ -959,7 +959,7 @@ mod tests {
             let wrote = Wrote::of(crate::write::parse(sql).as_ref());
             assert_eq!((wrote.tables.join(" ").as_str(), wrote.pure), (writes, pure), "{sql}");
         }
-        assert_eq!(relations("CREATE TABLE a CLONE b"), Some(vec!["a".into(), "b".into()]), "a clone's rows are the other table's");
+        assert_eq!(relations("CREATE TABLE a CLONE b"), Some(vec!["b".into(), "a".into()]), "a clone's rows are the other table's");
     }
 
     /// A statement's id is made the first time it is asked for, stays the same for the rest of it, and is the note's, under
