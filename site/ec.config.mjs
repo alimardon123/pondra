@@ -46,7 +46,7 @@ const plainTables = definePlugin({
 const theme = (type, { ink, quiet, word, text, call }) => new ExpressiveCodeTheme({
   name: `pondra-${type}`,
   type,
-  colors: { 'editor.background': type === 'dark' ? '#0F1A17' : '#F6FAF9', 'editor.foreground': ink },
+  colors: { 'editor.background': type === 'dark' ? '#0F1A17' : '#FAFBFB', 'editor.foreground': ink },
   settings: [
     { settings: { foreground: ink } },
     { scope: ['comment', 'punctuation.definition.comment'], settings: { foreground: quiet } },
@@ -58,7 +58,7 @@ const theme = (type, { ink, quiet, word, text, call }) => new ExpressiveCodeThem
 });
 
 const DARK = { ink: '#E4EEEB', quiet: '#9DB0AA', word: '#7CC7DD', text: '#E0B96A', call: '#4FD0B2' };
-const LIGHT = { ink: '#0F1F1B', quiet: '#50625D', word: '#0B6E8A', text: '#8A5A00', call: '#0B7F6A' };
+const LIGHT = { ink: '#0F1F1B', quiet: '#5A6A66', word: '#0B6E8A', text: '#8A5A00', call: '#0B7F6A' };
 
 export default defineEcConfig({
   themes: [theme('dark', DARK), theme('light', LIGHT)],
