@@ -63,7 +63,8 @@ mod tests {
         assert_eq!(read("insert into t overriding system value select 1, 'overriding user value'").unwrap(), "INSERT /*+ overriding system value */ INTO t SELECT 1, 'overriding user value'");
         assert!(read("INSERT INTO t (id, v) OVERRIDING USER VALUE VALUES (7, 'x')").unwrap_err().contains("leave its column out"));
         assert_eq!(read("INSERT INTO overriding (value) VALUES (7)").unwrap(), "INSERT INTO overriding (value) VALUES (7)");
-        assert_eq!(read("WITH s AS (SELECT 7 AS a) INSERT INTO x.t AS u (id) OVERRIDING SYSTEM VALUE SELECT a FROM s").unwrap(), "WITH s AS (SELECT 7 AS a) INSERT /*+ overriding system value */ INTO x.t AS u (id) SELECT a FROM s");
+        // (an alias that nothing reads is left out, as in every INSERT: `friendly`'s `insert_alias`)
+        assert_eq!(read("WITH s AS (SELECT 7 AS a) INSERT INTO x.t AS u (id) OVERRIDING SYSTEM VALUE SELECT a FROM s").unwrap(), "WITH s AS (SELECT 7 AS a) INSERT /*+ overriding system value */ INTO x.t (id) SELECT a FROM s");
         let within = "WITH i AS (INSERT INTO t (id) OVERRIDING SYSTEM VALUE VALUES (7) RETURNING id) SELECT * FROM i";
         assert_eq!(read(within).unwrap(), "WITH i AS (INSERT /*+ overriding system value */ INTO t (id) VALUES (7) RETURNING id) SELECT * FROM i");
         assert!(read("WITH s AS (SELECT 7 AS a) INSERT INTO t (id) OVERRIDING USER VALUE SELECT a FROM s").unwrap_err().contains("leave its column out"));
