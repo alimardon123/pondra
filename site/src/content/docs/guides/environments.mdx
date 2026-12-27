@@ -201,6 +201,14 @@ deleted when the 7 days are up. `DROP DATABASE dev PURGE` deletes it at once.
   starts one. [Tasks](/pondra/guides/tasks/) has the rest.
 - **Secrets stay with the base.** A branch doesn't get the lake's [secrets](/pondra/guides/secrets/). A view
   fed by a Kafka topic arrives as a plain table, see [Kafka](/pondra/guides/kafka/).
+- **Outside systems wait.** A branch copies its base's connections, attached lakes and function addresses, and uses none
+  of them until you name them again there: `CREATE OR REPLACE CONNECTION crm …`, `ATTACH … AS crm`, or
+  `[branch] attach.crm` in `pondra.toml` with an apply. Until then, a query that uses one is refused and says what to
+  run. `pondra.databases` shows each one as `waiting`. So a test on a branch never writes to a real system.
+- **A branch shows its maker only the rows they may read in its base.** `GRANT CLONE` lets a user make a branch, and
+  `SELECT` decides which tables bring their rows. A table that the maker may not read whole comes empty, and the answer
+  names it: `without rows, as ann may not read them whole in prod: hr.pay`. After a `GRANT SELECT`, `ALTER DATABASE …
+  REFRESH` brings its rows.
 - **A branch is its maker's.** Its maker or an admin drops it, and a branch made with an admin or writer token has
   no maker. [Users](/pondra/guides/users/) says who may make one.
 - **A branch reads its base's files gently.** On another server, it takes at most a quarter of a node's requests to
@@ -243,6 +251,7 @@ CREATE DATABASE dev_ann CLONE prod;
   REFRESH`
   asks production's leader again, with the branch's own key. That key reads the branch's own tables and
   nothing else.
+- A branch has the rows of the tables that the link's user may read on production. The others come empty.
 - A clone takes only the schemas the link's `CLONE` grant covers. `WITH (schemas = (…))` picks among them.
 - While dev uses a branch, it renews its pin in production every hour. Production lets go of a pin that nobody
   renewed for 14 days (`PONDRA_PIN_LEASE_SECS`). Such a branch can no longer read what production has
