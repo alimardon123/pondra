@@ -99,6 +99,25 @@ mod dialect {
         Parser::parse_sql(&Generic, sql).is_ok_and(|stmts| stmts.iter().any(ddl))
     }
 
+    /// The parses that need this build's hooks read a text to its end too (`parsed::whole`).
+    #[test]
+    fn a_text_goes_on_past_an_end_for_the_hooks() {
+        let sql = "DELETE FROM t END WHERE id = 1";
+        for read in [crate::parsed::read(sql), crate::dialect::parse(sql).0] {
+            assert!(read.as_ref().is_err_and(|e| e.to_string().contains("end of statement, found: ")), "{read:?}");
+        }
+    }
+
+    /// Does a parser's error stand at a comma of `sql`, or at the word right after one?
+    fn found_at_a_comma(error: &str, sql: &str) -> bool {
+        let place = regex::Regex::new(r"found: \S+ at Line: (\d+), Column: (\d+)$").expect("a regex").captures(error).map(|c| [1, 2].map(|i| c[i].parse::<usize>().expect("a place")));
+        place.is_some_and(|[line, column]| {
+            let lines: Vec<&str> = sql.split('\n').collect();
+            let before: String = lines[..line - 1].iter().flat_map(|l| l.chars().chain(['\n'])).chain(lines[line - 1].chars().take(column - 1)).collect();
+            before.trim_end().ends_with(',')
+        }) || error.contains("found: , at")
+    }
+
     /// The front's own parse (`Generic`: a literal read before its try as a type) reads every text of the repository's SQL
     /// (`passes::tests::corpus`) as GenericDialect does: the same statements, or the same error.
     #[test]
@@ -119,9 +138,11 @@ mod dialect {
         let data = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if ["NO", "DATA", "WITH"].iter().any(|w| e.contains(&format!("found: {w} ")))) && ["WITH DATA", "WITH NO DATA"].iter().any(|w| crate::text::contains_ci(sql, w));
         // (`CREATE TABLE t (a, b) AS query`, a list of names alone: `names_alone`)
         let named = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("a data type name, found: ")) && crate::text::contains_ci(sql, " AS ");
+        // (`SELECT id, cluster FROM t`, where GenericDialect ends the list at the comma: `dialect::starts_an_item`)
+        let past = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if found_at_a_comma(e, sql));
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             let (want, ours) = (generic(sql), Parser::parse_sql(&Generic, sql));
-            if !using(&want, sql) && !star(&want, sql) && !dot(sql) && !on(&want, &["CONFLICT", "UPDATE", "W "]) && !on(&ours, &["ON "]) && !data(&want, sql) && !named(&want, sql) && !like(sql) {
+            if !using(&want, sql) && !star(&want, sql) && !past(&want, sql) && !dot(sql) && !on(&want, &["CONFLICT", "UPDATE", "W "]) && !on(&ours, &["ON "]) && !data(&want, sql) && !named(&want, sql) && !like(sql) {
                 assert_eq!(ours, want, "Generic reads otherwise: {sql}");
             }
         }

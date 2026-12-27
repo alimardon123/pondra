@@ -183,10 +183,10 @@ fn turned(text: &str, zone: Option<&str>, last_win: bool) -> Result<Vec<ast::Sta
 /// `text` read by Spark's grammar. (Its `TABLE t` is a query as Pondra's is, `whole_table`: the parser takes the two words after
 /// the name away, `TABLE t LIMIT 5`'s too.)
 fn parsed(text: &str) -> std::result::Result<Vec<ast::Statement>, ParserError> {
-    match crate::text::contains_ci(text, "table") {
-        true => Parser::new(&Spark).with_tokens_with_locations(crate::whole_table::written(Tokenizer::new(&Spark, text).tokenize_with_location()?)).parse_statements(),
-        false => Parser::parse_sql(&Spark, text),
-    }
+    crate::parsed::whole(match crate::text::contains_ci(text, "table") {
+        true => Parser::new(&Spark).with_tokens_with_locations(crate::whole_table::written(Tokenizer::new(&Spark, text).tokenize_with_location()?)),
+        false => Parser::new(&Spark).try_with_sql(text)?,
+    })
 }
 
 /// Spark's raw strings, `r'…'` and `r"…"` (no escapes: `r'\d'` is `\d`), written as ordinary strings that read back the same
@@ -561,6 +561,12 @@ impl VisitorMut for Turn<'_> {
                 if id.quote_style.is_none() && matches!(id.value.to_ascii_lowercase().as_str(), "symmetric" | "asymmetric") {
                     id.quote_style = Some('"');
                 }
+            }
+        }
+        // (a column named END is quoted: Pondra's SQL takes the word after a SELECT list's comma for the end of a block, `parsed::whole`)
+        if let Expr::Identifier(id) = e {
+            if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("end") {
+                *id = ast::Ident::with_quote('"', "end");
             }
         }
         // (a minus over a number's cast folds into the cast of the negative number before the number is turned, which would
@@ -2071,6 +2077,7 @@ mod tests {
     /// `TABLE t` is a query wherever one may stand, with all that is written after it: a LIMIT after it was left out.
     #[test]
     fn a_table_named_where_a_query_stands_is_all_of_it() {
+        assert!(super::parsed("DELETE FROM t END WHERE id = 1").is_err(), "all of a text is read (`parsed::whole`)");
         for (sql, want) in [
             ("TABLE t LIMIT 5", "SELECT * FROM t LIMIT 5"),
             ("SELECT a FROM t UNION ALL TABLE s.u ORDER BY 1", "SELECT a FROM t UNION ALL SELECT * FROM s.u ORDER BY 1"),
