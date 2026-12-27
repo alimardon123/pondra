@@ -128,6 +128,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    back. Where another holds it, the table is asked first: a value a committed row has is refused at once and never waited for, or two
    transactions that each took such a refusal back would wait in a loop. The locks are a schedule: COMMIT checks every value (236).
    `cargo test --lib two_that_give_a_unique_one_new_value_wait_for_each_other`.
+670. **Each part of a WITH that writes reads the data as it was before the statement** (`txn::reading_as`, `Aside`, ADR-192): what the
+   parts before it wrote is out of its transaction's sight while it reads, and goes back whether it answered, failed or was dropped.
+   So no way to read a table knows about it, and no other statement of the transaction may run meanwhile (`next`, 55006): its rows
+   would be lost. Two parts never change one row (`unwritten`). `cargo test --lib what_a_statement_wrote_is_out_of_sight`.
 664. **Rows of a table with an enforced UNIQUE go in unchecked only where they give it no value, and say so** (`txn::gives_unique`,
    `Looked::uniques`, ADR-187): an UPDATE that sets neither the key nor a UNIQUE's column, or a DELETE, under its rows' locks. The log
    takes them while the table has the UNIQUEs they name (`Src::keeps_uniques`), and their leader carries out any other. They bring

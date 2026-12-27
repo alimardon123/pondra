@@ -77,6 +77,19 @@ struct Changes {
     found: Vec<crate::rules::Found>,
 }
 
+/// Are `a` and `b` one batch: the same columns, not only equal ones?
+fn same_rows(a: &RecordBatch, b: &RecordBatch) -> bool {
+    a.num_rows() == b.num_rows() && a.num_columns() == b.num_columns() && a.columns().iter().zip(b.columns()).all(|(a, b)| Arc::ptr_eq(a, b))
+}
+
+impl Changes {
+    /// Are the kept rows those of `other`, neither added to nor replaced since one was made of the other?
+    fn same(&self, other: &Changes) -> bool {
+        let batches = |a: &[RecordBatch], b: &[RecordBatch]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_rows(a, b));
+        batches(&self.new, &other.new) && batches(&self.old, &other.old) && batches(&self.loads, &other.loads)
+    }
+}
+
 /// A statement of the open transaction `id` wrote rows of `table` whose checks found `found`: kept with its rows (`Changes::found`).
 pub(crate) fn kept_found(table: &str, id: &str, found: crate::rules::Expected) -> Result<()> {
     if found.nothing() {
@@ -363,6 +376,7 @@ struct Txn {
     implicit: Option<Implicit>, // the statements' of an implicit block (`together`): none to a transaction's words, and a BEGIN makes it its client's
     inserted: usize,        // the bytes of the rows its INSERTs gave it, at least those it still holds of them (`insert_room`)
     waits: Waits,           // which DEFERRABLE keys wait for its COMMIT, as its SET CONSTRAINTS left them (`waits`)
+    aside: Option<Aside>,   // what a statement in progress wrote, while a part of it reads what was there before (`reading_as`)
 }
 
 /// Which DEFERRABLE keys wait for COMMIT, as this transaction's SET CONSTRAINTS left them (as each is made otherwise), and whose
@@ -654,6 +668,112 @@ struct Mark {
     waits: Waits,       // (which keys waited then: `Txn::waits`)
     moved: bool,        // a table it had made then goes by another name since (`Txn::moved`): what runs at once couldn't be forgotten here (`made_at_once`)
 }
+
+/// What the open transaction kept as one of its statements began (`as_began`): what the parts of a WITH that writes read, each of
+/// which sees the data as it was before the statement (`reading_as`). Its own tables' pointers with it (`Kept::own`); no part does DDL.
+pub(crate) struct Began {
+    id: String,
+    tables: BTreeMap<String, Changes>,
+    own: Vec<Pointed>,
+}
+
+/// What a statement in progress has written so far, out of its transaction's sight while a part of it reads (`reading_as`): each table
+/// it wrote, with the rows and keys the transaction kept of it, and as they were `before`; and its own tables' pointers.
+struct Aside {
+    tables: Vec<(String, Option<Changes>, Option<ByKey>)>,
+    before: BTreeMap<String, Changes>,
+    own: Vec<Pointed>,
+}
+
+impl Aside {
+    /// Puts away what `t` has kept since `began`.
+    fn of(t: &mut Txn, began: &Began) -> Result<Aside> {
+        let wrote: Vec<String> = t.tables.iter().filter(|(n, c)| !began.tables.get(*n).is_some_and(|was| was.same(c))).map(|(n, _)| n.clone()).collect();
+        // (the keys first: what fails here has changed nothing)
+        let keys = wrote.iter().map(|n| t.by_key.get(n).map(|by| ByKey::of(&by.key, began.tables.get(n))).transpose()).collect::<Result<Vec<_>>>()?;
+        let mut aside = Aside { tables: vec![], before: BTreeMap::new(), own: std::mem::replace(&mut t.kept.own, began.own.clone()) };
+        for (name, key) in wrote.into_iter().zip(keys) {
+            let was = began.tables.get(&name).cloned();
+            let now = match &was {
+                Some(was) => t.tables.insert(name.clone(), was.clone()),
+                None => t.tables.remove(&name),
+            };
+            let by = match key {
+                Some(key) => t.by_key.insert(name.clone(), key),
+                None => None,
+            };
+            aside.before.extend(was.map(|was| (name.clone(), was)));
+            aside.tables.push((name, now, by));
+        }
+        Ok(aside)
+    }
+
+    /// Puts them back. What another statement of the transaction kept meanwhile (one sent beside this one, in progress before: `next` lets
+    /// none begin) would be lost, so it fails the transaction.
+    fn back(self, t: &mut Txn) {
+        for (name, now, by) in self.tables {
+            let there = t.tables.remove(&name);
+            if !match (&there, self.before.get(&name)) { (Some(a), Some(b)) => a.same(b), (a, b) => a.is_none() && b.is_none() } {
+                t.failed.get_or_insert_with(|| format!("two of its statements at once wrote {name}"));
+            }
+            t.tables.extend(now.map(|c| (name.clone(), c)));
+            t.by_key.extend(by.map(|by| (name, by)));
+        }
+        t.kept.own = self.own;
+    }
+}
+
+/// What the session's open transaction keeps now, for the parts of the statement that begins (`reading_as`). None: none is open.
+pub(crate) fn as_began() -> Option<Began> { with_txn(|t| Began { id: t.id.clone(), tables: t.tables.clone(), own: t.kept.own.clone() }) }
+
+/// Runs `read`, a part that only reads of the statement that began at `began`, over the data as it was then: what the statement's parts
+/// wrote since is out of the transaction's sight until it ends, dropped midway too. So whatever way it is read (a plan, a key looked up,
+/// a table of the transaction's own), it reads as it would have before them.
+pub(crate) async fn reading_as<F: Future>(began: &Began, read: F) -> Result<F::Output> {
+    /// The session's transaction, whose rows go back as this is dropped.
+    struct Back<'a>(crate::temp::Named, &'a str);
+    impl Drop for Back<'_> {
+        fn drop(&mut self) {
+            at_in(&self.0.at, &self.0.name, |t| {
+                if let Some(aside) = t.aside.take_if(|_| t.id == self.1) {
+                    aside.back(t);
+                }
+            });
+        }
+    }
+    let here = crate::temp::here().context(NO_SESSION)?;
+    at_in(&here.at, &here.name, |t| {
+        still(t, &began.id)?;
+        if t.aside.is_some() {
+            return Err(at_a_time());
+        }
+        t.aside = Some(Aside::of(t, began)?);
+        Ok(())
+    }).unwrap_or_else(|| Err(ended_since()))?;
+    let _back = Back(here, &began.id);
+    Ok(read.await)
+}
+
+/// Runs `write`, a part of the statement that began at `began` which changes rows of a table that a part before it wrote: other rows
+/// than that part's (`unwritten`).
+pub(crate) fn beside<F: Future>(began: &Arc<Began>, write: F) -> impl Future<Output = F::Output> + use<F> { BESIDE.scope(began.clone(), write) }
+
+/// The rows `old` of `table` that a write changes are none that the parts of its statement before it wrote (`beside`). Postgres's one snapshot
+/// shows it no row that another part added, and leaves one that another part changed as that part made it; here it would see what they
+/// wrote, so it is refused.
+fn unwritten(table: &str, old: &[RecordBatch]) -> Result<()> {
+    let Ok(began) = BESIDE.try_with(Arc::clone) else { return Ok(()) };
+    let ids = |b: &RecordBatch| b.column_by_name(crate::text::ROW_ID).map(|c| c.as_primitive::<Int64Type>().iter().flatten().collect::<Vec<_>>()).unwrap_or_default();
+    let was = began.tables.get(table).map(|c| c.new.as_slice()).unwrap_or_default();
+    let wrote: HashSet<i64> = with_txn(|t| t.tables.get(table).map(|c| c.new.iter().filter(|b| !was.iter().any(|w| same_rows(b, w))).flat_map(ids).collect())).flatten().unwrap_or_default();
+    match old.iter().flat_map(ids).any(|id| wrote.contains(&id)) {
+        true => Err(crate::codes::coded("0A000", format!("two parts of the statement change one row of {table}: each would see it as it was before the statement; change it in two statements"))),
+        false => Ok(()),
+    }
+}
+
+/// A statement of a transaction that came while a part of another reads (`Aside`).
+fn at_a_time() -> anyhow::Error { crate::codes::coded("55006", "another statement of this transaction is in progress: send this one once that has answered") }
 
 /// The DDL a transaction keeps until COMMIT (step 10: `kept_ddl`, `index_kept`), as one: a savepoint takes it whole and ROLLBACK
 /// TO puts it back whole (`Mark`), its end forgets it, and what runs at once leaves it and every savepoint's (`Txn::ran`). So a
@@ -1232,6 +1352,8 @@ tokio::task_local! {
     /// children's, and in a transaction all of them are looked at together at COMMIT (the tables were asked first, `links::truncatable`).
     /// No action runs for them (`empties`): a TRUNCATE empties what names it, as Postgres's does, and nothing else.
     static EMPTIED: ();
+    /// Set by `beside` around a write in a WITH that changes rows of a table that a part before it wrote.
+    static BESIDE: Arc<Began>;
 }
 
 /// A statement `kept_whole` ran can't be kept until COMMIT: nothing of it was done.
@@ -3417,7 +3539,7 @@ fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Opt
     let txn = Txn {
         id, job, again: false, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: implicit.is_some(), leader: leader_of(app), protocol,
         locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(), marks: vec![], part: 0, kept: Kept::default(), staged: vec![], failed: None,
-        used: Instant::now(), idle, busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit, inserted: 0, waits: Waits::default(),
+        used: Instant::now(), idle, busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit, inserted: 0, waits: Waits::default(), aside: None,
     };
     book.txns.insert(s.to_string(), txn);
     if idle.after < idle_limit() {
@@ -3886,18 +4008,22 @@ fn at_work(t: &Txn, talking: bool) -> bool { t.state == State::Open && quiet_for
 /// Before each statement, at each door (ADR-067 §1, §2): the gate (`gate`). The statement runs while the guard it returns
 /// lives: a transaction with a statement in progress isn't idle, even while that statement waits for a lock.
 pub async fn next(app: &crate::app::App, sql: &str) -> Result<Busy> {
-    let mut begun = false;
+    let (mut begun, mut free) = (false, true);
     let of = crate::temp::here().and_then(|n| {
         let leader = leader_of(app);
         let id = at_in(&n.at, &n.name, |t| {
             t.busy += 1;
             t.leader = leader;
             begun = t.implicit.is_none();
+            free = t.aside.is_none();
             t.id.clone()
         })?;
         Some((n.at, n.name, id))
     });
     let mut busy = Busy { of, begun, left: false };
+    if !free {
+        return Err(at_a_time());
+    }
     gate(&app.lake, sql)?;
     busy.left = true; // (from here until it is `done`)
     Ok(busy)
@@ -5370,6 +5496,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     if !acts && held && !empties() && with_txn(|t| !t.marks.is_empty() || (!t.alone && t.implicit.is_none())).unwrap_or(false) {
         Box::pin(crate::links::after(lake, &name, &stored, &old, &new)).await?;
     }
+    unwritten(&name, &old)?;
     crate::returning::wrote(&old, &new).await?; // (before anything of it is kept: an item that fails on a row refuses it whole)
     kept_found(&name, &id, found)?; // (its checks' counts and rows left out, with its rows)
     let bytes = |rows: &[RecordBatch]| rows.iter().map(RecordBatch::get_array_memory_size).sum::<usize>();
@@ -8831,7 +8958,7 @@ mod tests {
         Txn {
             id: id.into(), job: None, again: false, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
-            marks: vec![], part: 0, kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
+            marks: vec![], part: 0, kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(), aside: None,
         }
     }
 
@@ -8933,7 +9060,7 @@ mod tests {
         let txn = |state: State, used: Instant, busy: usize| Txn {
             id: "t".into(), job: None, again: false, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
-            marks: vec![], part: 0, kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
+            marks: vec![], part: 0, kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(), aside: None,
         };
         a.book.lock().unwrap().txns.insert("ann~b".into(), txn(State::Open, Instant::now(), 0));
         // (d and e are old too: a statement of d runs, and e's client is answered, so neither is quiet)
@@ -9011,7 +9138,7 @@ mod tests {
         let txn = Txn {
             id: "t".into(), job: None, again: false, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
-            marks: vec![], part: 0, kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
+            marks: vec![], part: 0, kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(), aside: None,
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named::new("ann~t".into(), at.clone()));

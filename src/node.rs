@@ -19857,6 +19857,62 @@ mod tests {
     /// `f` in session `session`, as a door runs what it asks beside a statement.
     async fn in_named<F: std::future::Future>(app: &crate::app::App, session: &str, f: F) -> F::Output { crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), f).await }
 
+    /// ADR-192: while a part of a WITH that writes reads, what the parts before it wrote is out of its transaction's sight, and back once it
+    /// has read, whether it answered, failed or was dropped midway. No other statement of the transaction runs meanwhile, and no two parts
+    /// change one row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_a_statement_wrote_is_out_of_sight_while_a_part_of_it_reads() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let rows = |sql: &'static str| Box::pin(in_session_rows(&app, "s", sql));
+            for sql in ["CREATE TABLE t (id INT PRIMARY KEY, n INT)", "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)", "BEGIN", "UPDATE t SET n = 10 WHERE id = 1"] {
+                rows(sql).await.unwrap();
+            }
+            // (the transaction's own row from before the statement is read; the statement's are not, by a plan or by the key)
+            assert_eq!(rows("WITH u AS (UPDATE t SET n = n + 100 RETURNING id) SELECT sum(n) FROM t").await.unwrap(), "15");
+            assert_eq!(rows("WITH u AS (UPDATE t SET n = n + 100 RETURNING id) SELECT n FROM t WHERE id = 1").await.unwrap(), "110");
+            assert_eq!(rows("SELECT sum(n) FROM t").await.unwrap(), "615");
+            // a part that fails: what the statement wrote is there to be rolled back, and nothing else is lost
+            rows("SAVEPOINT a").await.unwrap();
+            assert!(rows("WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT 1 / (n - n) FROM t").await.is_err());
+            rows("ROLLBACK TO a").await.unwrap();
+            assert_eq!(rows("SELECT sum(n) FROM t").await.unwrap(), "615");
+            // a part dropped midway: out of sight meanwhile, when another statement is refused (55006), and back after
+            in_named(&app, "s", async {
+                let began = crate::txn::as_began().unwrap();
+                in_session(&app, "s", "DELETE FROM t WHERE id > 1").await.unwrap();
+                let read = crate::txn::reading_as(&began, async {
+                    assert_eq!(in_session_rows(&app, "other", "SELECT count(*) FROM t").await.unwrap(), "3");
+                    let e = in_session(&app, "s", "INSERT INTO t VALUES (9, 9)").await.unwrap_err();
+                    assert_eq!(crate::codes::of(&e), "55006", "{e:#}");
+                    std::future::pending::<()>().await
+                });
+                assert!(tokio::time::timeout(std::time::Duration::from_secs(2), read).await.is_err());
+            }).await;
+            assert_eq!(rows("SELECT id, n FROM t").await.unwrap(), "1 210");
+            rows("COMMIT").await.unwrap();
+            assert_eq!(rows("SELECT id, n FROM t").await.unwrap(), "1 210");
+            // two parts that change one row, added or changed by the first: refused, with nothing written
+            for sql in [
+                "WITH a AS (UPDATE t SET n = 1 WHERE id = 1) DELETE FROM t WHERE id = 1",
+                "WITH a AS (INSERT INTO t VALUES (2, 2)) UPDATE t SET n = 5",
+                "WITH a AS (INSERT INTO t VALUES (2, 2)) INSERT INTO t VALUES (2, 3) ON CONFLICT (id) DO UPDATE SET n = excluded.n",
+            ] {
+                let e = in_session(&app, "s", sql).await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+            }
+            assert_eq!(rows("SELECT id, n FROM t").await.unwrap(), "1 210");
+            // a table the transaction made, whose rows go in files of its own
+            rows("BEGIN").await.unwrap();
+            rows("CREATE TABLE mine AS SELECT 1 AS id").await.unwrap();
+            assert_eq!(rows("WITH i AS (INSERT INTO mine VALUES (2) RETURNING id) SELECT count(*) FROM mine").await.unwrap(), "1");
+            assert_eq!(rows("SELECT count(*) FROM mine").await.unwrap(), "2");
+            rows("COMMIT").await.unwrap();
+            assert_eq!(rows("SELECT count(*) FROM mine").await.unwrap(), "2");
+        }
+        .await;
+    }
+
     /// A measure view's own query is its measures' hand form (`sum(list_price) AS MEASURE stock_value` over `products`
     /// alone): its author's text, read for its reader (`routines::expand_stored`), not the asker's query, so the checks
     /// (semantic S3-7) tell it nothing. Under `measure_checks = 'error'` a read of the view answers and `pondra.find`
