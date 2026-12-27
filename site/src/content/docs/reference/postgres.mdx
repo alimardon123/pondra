@@ -284,7 +284,7 @@ A column comes to the client as the Postgres type closest to its type in the lak
 | `DATE` | `date` |
 | `TIME` | `time` |
 | `TIMESTAMP` | `timestamp`, in microseconds, without a time zone |
-| `TIMESTAMPTZ` | `timestamptz`: an instant, sent in UTC |
+| `TIMESTAMPTZ` | `timestamptz`: an instant. Its text is on the clock of the session's `TIME ZONE`, with the offset, as in Postgres |
 | `INTERVAL`, and the difference of two timestamps | `interval`, its text in the session's `IntervalStyle`: `postgres`, `postgres_verbose`, `sql_standard` or `iso_8601`. Inside a query a text is always `postgres`'s: `i::text`, `i \|\| ' ago'`, `to_json(i)` |
 | `BYTEA`, `BINARY`, `VARBINARY`, `BLOB` | `bytea` |
 | a list (`VARCHAR[]`, `INT[]`, `DATE[]`, `DECIMAL(p, s)[]`) | the Postgres array of its items' type, in text and binary format, its NULLs included: a `VARCHAR[]` column is `text[]` |
