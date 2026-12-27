@@ -2546,11 +2546,11 @@ fn input_share(input: &Arc<dyn ExecutionPlan>, conds: &[Cond<usize>]) -> Result<
         Some(u) => u.inputs().clone(),
         None => vec![input.clone()],
     };
-    let blind = together(&Blind, conds);
+    let blind = share(&Blind, conds);
     let mut counted = vec![];
     for part in &parts {
         let stats = StatisticsContext::new().compute(part.as_ref(), &StatisticsArgs::new())?;
-        counted.push((stats.num_rows.get_value().map_or(0.0, |&n| n as f64), together(stats.as_ref(), conds)));
+        counted.push((stats.num_rows.get_value().map_or(0.0, |&n| n as f64), share(stats.as_ref(), conds)));
     }
     if counted.iter().all(|&(_, share)| share == blind) {
         return Ok(None);
@@ -2560,14 +2560,6 @@ fn input_share(input: &Arc<dyn ExecutionPlan>, conds: &[Cond<usize>]) -> Result<
         true => counted.iter().map(|&(n, share)| n * share).sum::<f64>() / rows,
         false => counted.iter().map(|&(_, share)| share).sum::<f64>() / counted.len() as f64, // (no part says its rows)
     }))
-}
-
-/// The share all of `conds` keep, as `share` counts it, but for one under a percent: that is no less than the least one of them
-/// keeps by itself. Two columns often say one thing (a class of goods is of one category: TPC-DS q54 names both, and they keep
-/// what the class does, not a tenth of it).
-fn together<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K>]) -> f64 {
-    let each = shares(facts, conds);
-    each.iter().product::<f64>().max(each.iter().copied().fold(0.01, f64::min))
 }
 
 /// Facts of nothing: what `share` keeps of a filter none of whose columns it knows.
@@ -2624,7 +2616,7 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
         return match op {
             Operator::Eq => Cond::Equal(c),
             Operator::NotEq => Cond::Not(vec![Cond::Equal(c)]),
-            op => v.and_then(number).and_then(|v| bounds(op, v)).map_or(Cond::Other, |(lo, hi)| Cond::Bound(c, lo, hi)),
+            op => compared(c, op, v.map(number)),
         };
     }
     if let Some(l) = e.downcast_ref::<InListExpr>() {
@@ -3893,6 +3885,7 @@ enum Cond<K> {
     Bound(K, f64, f64),     // (the column between these values, either end open)
     Equal(K),               // (the column is one value)
     Within(K, usize),       // (the column is one of so many values)
+    Ends(K, bool, bool),    // (the column past a value not known yet, a parameter's or a subquery's: from below, from above)
     Any(Vec<Vec<Cond<K>>>), // (one of these conjunctions holds: an OR)
     Not(Vec<Cond<K>>),      // (this conjunction doesn't hold)
     Other,
@@ -3909,20 +3902,18 @@ trait Facts<K> {
 /// The share of its rows a filter's conditions keep. `column = value` keeps one of the column's
 /// distinct values and `column IN (…)` as many as it lists; ranges on a column whose least and
 /// greatest values are known keep the part of that span they leave, both ends of one column
-/// together (a month of dates is a month of the table's years, not a quarter of them). An OR keeps
+/// together (a month of dates is a month of the table's years, not a quarter of them). Between two
+/// values that aren't known yet is a part of the column's values, not a third of a third: as many as
+/// their count's square root, and half a percent at the least, as Postgres has it. An OR keeps
 /// what any of its sides keeps, a NOT what its side leaves, a hundredth at the least. Anything else keeps about a third. A
 /// third for every condition made a month of TPC-DS's dates look like a tenth of them, so its joins
 /// started from the sales instead.
 fn share<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K>]) -> f64 {
-    shares(facts, conds).iter().product()
-}
-
-/// What each condition keeps by itself (`share`), the bounds of one column together.
-fn shares<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K>]) -> Vec<f64> {
     const THIRD: f64 = 0.3;
-    let (mut shares, mut left) = (Vec::with_capacity(conds.len()), std::collections::HashMap::<K, (f64, f64)>::new());
+    let (mut share, mut left) = (1.0, std::collections::HashMap::<K, (f64, f64)>::new());
+    let mut open = std::collections::HashMap::<K, (bool, bool)>::new();
     for c in conds {
-        shares.push(match c {
+        share *= match c {
             Cond::Bound(k, lo, hi) => match facts.span(k) {
                 Some(span) => {
                     let b = left.entry(k.clone()).or_insert(span);
@@ -3931,6 +3922,11 @@ fn shares<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<
                 }
                 None => THIRD,
             },
+            Cond::Ends(k, below, above) => {
+                let ends = open.entry(k.clone()).or_default();
+                *ends = (ends.0 || *below, ends.1 || *above);
+                continue;
+            }
             Cond::Equal(k) => facts.distinct(k).map_or(THIRD, |d| 1.0 / d.max(1) as f64),
             Cond::Within(k, n) => facts.distinct(k).map_or(THIRD, |d| (*n as f64 / d.max(1) as f64).min(1.0)),
             Cond::Any(sides) => 1.0 - sides.iter().map(|s| 1.0 - self::share(facts, s)).product::<f64>(),
@@ -3938,14 +3934,30 @@ fn shares<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<
             // is no empty side to build every join above on)
             Cond::Not(side) => (1.0 - self::share(facts, side)).max(0.01),
             Cond::Other => THIRD,
-        });
+        };
     }
     for (k, (lo, hi)) in left {
         let Some((min, max)) = facts.span(&k) else { continue };
         let least = 1.0 / facts.distinct(&k).unwrap_or(facts.rows()).max(1) as f64; // (one value, at the least)
-        shares.push(if max > min { ((hi - lo) / (max - min)).clamp(least, 1.0) } else { 1.0 });
+        share *= if max > min { ((hi - lo) / (max - min)).clamp(least, 1.0) } else { 1.0 };
     }
-    shares
+    for (k, ends) in open {
+        share *= match (ends, facts.distinct(&k)) {
+            ((true, true), Some(d)) => (1.0 / (d.max(1) as f64).sqrt()).max(0.005),
+            ((true, true), None) => THIRD * THIRD,
+            _ => THIRD,
+        };
+    }
+    share
+}
+
+/// `column op value` as a condition. The value: None where it isn't known yet, Some(None) where it is no number.
+fn compared<K>(k: K, op: Operator, v: Option<Option<f64>>) -> Cond<K> {
+    match (v, bounds(op, v.flatten().unwrap_or(0.0))) {
+        (Some(Some(_)), Some((lo, hi))) => Cond::Bound(k, lo, hi),
+        (None, Some((lo, hi))) => Cond::Ends(k, lo.is_finite(), hi.is_finite()),
+        _ => Cond::Other,
+    }
 }
 
 /// The bounds `column op value` leaves the column: `op` as written with the column on the left.
@@ -3971,9 +3983,10 @@ fn kept(s: &Size, conds: &[&Expr]) -> f64 {
 
 /// A logical plan's condition as the estimates count it.
 fn cond(e: &Expr) -> Cond<String> {
-    fn literal(e: &Expr) -> Option<f64> {
+    // (None: not a literal; Some(None): no number)
+    fn literal(e: &Expr) -> Option<Option<f64>> {
         match e {
-            Expr::Literal(v, _) => number(v),
+            Expr::Literal(v, _) => Some(number(v)),
             _ => None,
         }
     }
@@ -3986,15 +3999,18 @@ fn cond(e: &Expr) -> Cond<String> {
         }
     }
     let all = |e: &Expr| split_conjunction(e).into_iter().map(cond).collect::<Vec<_>>();
+    let is_value = |e: &Expr| !e.any_column_refs(); // (one for every row: a literal, a parameter, a subquery of one value)
     match e {
-        Expr::Between(b) => match (column(&b.expr), literal(&b.low), literal(&b.high)) {
-            (Some(c), Some(lo), Some(hi)) if !b.negated => Cond::Bound(c, lo, hi),
-            (Some(c), Some(lo), Some(hi)) => Cond::Not(vec![Cond::Bound(c, lo, hi)]),
-            _ => Cond::Other,
-        },
+        Expr::Between(b) => {
+            let within = match (column(&b.expr), literal(&b.low), literal(&b.high)) {
+                (Some(c), Some(Some(lo)), Some(Some(hi))) => Cond::Bound(c, lo, hi),
+                (Some(c), None, None) if is_value(&b.low) && is_value(&b.high) => Cond::Ends(c, true, true),
+                _ => return Cond::Other,
+            };
+            if b.negated { Cond::Not(vec![within]) } else { within }
+        }
         Expr::BinaryExpr(b) if b.op == Operator::Or => Cond::Any(split_binary(e, Operator::Or).into_iter().map(all).collect()),
         Expr::BinaryExpr(b) => {
-            let is_value = |e: &Expr| !e.any_column_refs(); // (one for every row: a literal, a parameter, a subquery of one value)
             let (c, v, op) = match (column(&b.left), &*b.right, b.op.swap()) {
                 (Some(c), r, _) if is_value(r) => (c, &*b.right, b.op),
                 (_, _, Some(op)) if is_value(&b.left) => match column(&b.right) {
@@ -4006,10 +4022,7 @@ fn cond(e: &Expr) -> Cond<String> {
             match op {
                 Operator::Eq => Cond::Equal(c),
                 Operator::NotEq => Cond::Not(vec![Cond::Equal(c)]),
-                op => match literal(v).and_then(|v| bounds(op, v)) {
-                    Some((lo, hi)) => Cond::Bound(c, lo, hi),
-                    None => Cond::Other,
-                },
+                op => compared(c, op, literal(v)),
             }
         }
         Expr::InList(l) if l.list.iter().all(|v| matches!(v, Expr::Literal(..))) => match column(&l.expr) {
@@ -4370,25 +4383,33 @@ mod tests {
         use datafusion::execution::object_store::ObjectStoreUrl;
         use datafusion::physical_expr::expressions::{binary, col, lit};
         use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-        let schema = Arc::new(Schema::new(vec![Field::new("weekday", DataType::Utf8, false), Field::new("quarter", DataType::Utf8, false)]));
-        let days = |quarters: usize, one: Arc<dyn PhysicalExpr>| {
+        let schema = Arc::new(Schema::new(vec![Field::new("day", DataType::Int64, false), Field::new("quarter", DataType::Utf8, false)]));
+        let counted = |op: Operator, quarters: usize| {
             let mut days = Statistics::new_unknown(&schema);
             days.num_rows = Precision::Exact(73_049);
-            days.column_statistics[0].distinct_count = Precision::Inexact(7);
             days.column_statistics[1].distinct_count = Precision::Inexact(quarters);
             let scan = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(ParquetSource::new(schema.clone()))).with_statistics(days).build();
+            let one = binary(col("quarter", &schema).unwrap(), op, lit("2001Q1"), &schema).unwrap();
             let filter = Arc::new(FilterExec::try_new(one, datafusion::datasource::source::DataSourceExec::from_data_source(scan)).unwrap());
             let counted = FilterShares.optimize(filter, &ConfigOptions::default()).unwrap();
             StatisticsContext::new().compute(counted.as_ref(), &StatisticsArgs::new()).unwrap().num_rows.get_value().copied().unwrap()
         };
-        let named = |column: &str, op: Operator, value: &str| binary(col(column, &schema).unwrap(), op, lit(value), &schema).unwrap();
-        let counted = |op: Operator, quarters: usize| days(quarters, named("quarter", op, "2001Q1"));
         assert!(matches!(counted(Operator::Eq, 801), 91 | 92));
-        // (two columns may say one thing: under a percent, both together keep no less than one of them does)
-        let monday = |quarters: usize| days(quarters, binary(named("quarter", Operator::Eq, "2001Q1"), Operator::And, named("weekday", Operator::Eq, "Monday"), &schema).unwrap());
-        assert!(matches!((monday(801), monday(50), monday(4)), (91 | 92, 730 | 731, 2608 | 2609)));
         // (a count may be wrong: of days thought to be of one quarter, those of another are few and not none)
         assert!(matches!(counted(Operator::NotEq, 1), 730 | 731));
+    }
+
+    /// Between two values that aren't known until the query runs (TPC-DS q54: `d_month_seq BETWEEN (SELECT …) AND (SELECT …)`) is
+    /// a part of the column's values, few of many and more of few; past one such value is still a third.
+    #[test]
+    fn between_two_values_not_known_yet_keeps_a_few_of_many() {
+        let days = |months: u64| table(73_049, &[("month", months, 0.0, 2400.0)]);
+        let [low, high] = ["$1", "$2"].map(datafusion::logical_expr::placeholder);
+        let keeps = |months: u64, e: &Expr| (kept(&days(months), &split_conjunction(e)) * 1000.0).round();
+        let between = col("month").between(low.clone(), high.clone());
+        assert_eq!((keeps(2400, &between), keeps(1_000_000, &between), keeps(4, &between)), (20.0, 5.0, 500.0));
+        assert_eq!(keeps(2400, &col("month").gt_eq(low.clone()).and(high.gt(col("month")))), 20.0); // (written as two)
+        assert_eq!((keeps(2400, &col("month").gt(low.clone())), keeps(2400, &col("month").eq(low))), (300.0, 0.0));
     }
 
     /// Inventory joined to every date by its 261 dates keeps 261 of the dates' weeks, so a later
