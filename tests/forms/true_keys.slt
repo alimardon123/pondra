@@ -425,6 +425,65 @@ SELECT o.cid, o.amount FROM wg_o o GROUP BY o.cid, ROLLUP (o.status)
 statement error 0A000 name every column of the SELECT in the GROUP BY
 SELECT id, n, c, count(*) FROM wg_t GROUP BY id, ROLLUP (c)
 
+# (refused so however often it is planned: a number written as text is planned once more)
+statement error 0A000 name every column of the SELECT in the GROUP BY
+SELECT id, n, c, round(count(*), '0') FROM wg_t GROUP BY id, ROLLUP (c)
+
+query ITI
+SELECT id, c, round(count(*), '0') AS k FROM wg_t GROUP BY id, ROLLUP (c) ORDER BY id, c NULLS LAST
+----
+1 a 1
+1 NULL 1
+2 a 1
+2 NULL 1
+3 NULL 1
+3 NULL 1
+
+query ITI
+SELECT t.id, t.c, count(*) AS k FROM wg_t t JOIN (VALUES (1, '2024-07-01'), (2, now()::TIMESTAMP)) v(id, at) ON v.id = t.id GROUP BY t.id, ROLLUP (t.c) ORDER BY t.id, t.c NULLS LAST
+----
+1 a 1
+1 NULL 1
+2 a 1
+2 NULL 1
+
+# The same with the table's rows in files, whose read tells no other column until the statement is refused without it
+statement ok
+CHECKPOINT
+
+statement error 0A000 name every column of the SELECT in the GROUP BY
+SELECT id, n, c, count(*) FROM wg_t GROUP BY id, ROLLUP (c)
+
+statement error 0A000 name every column of the SELECT in the GROUP BY
+SELECT id, n, c, round(count(*), '0') FROM wg_t GROUP BY id, ROLLUP (c)
+
+query ITI
+SELECT id, n, round(count(*), '0') AS k FROM wg_t GROUP BY id ORDER BY id
+----
+1 10 1
+2 20 1
+3 30 1
+
+query ITITI
+SELECT t.id, t.c, t.n, o.status, sum(o.amount) AS s FROM wg_t t JOIN wg_o o ON o.cid = t.id GROUP BY t.id, t.n, ROLLUP (t.c, o.status) ORDER BY t.id, t.c NULLS LAST, o.status NULLS LAST
+----
+1 a 10 new 13
+1 a 10 paid 6
+1 a 10 NULL 19
+1 NULL 10 NULL 19
+2 a 20 new 7
+2 a 20 NULL 7
+2 NULL 20 NULL 7
+
+query ITTI
+SELECT t.id, t.c, o.status, sum(o.amount) AS s FROM wg_t t JOIN wg_o o ON o.cid = t.id GROUP BY t.id, ROLLUP (o.status) ORDER BY t.id, o.status NULLS LAST
+----
+1 a new 13
+1 a paid 6
+1 a NULL 19
+2 a new 7
+2 a NULL 7
+
 statement ok
 DROP TABLE wg_o
 

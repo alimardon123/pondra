@@ -716,7 +716,7 @@ fn type_as(t: &Value, physical: bool) -> Result<DataType> {
 fn file(root: &str, add: &Value, partitions: &[String], types: &HashMap<&str, DataType>) -> Result<DataFile> {
     let rel = add["path"].as_str().context("an add without a path")?;
     let path = if rel.contains("://") { unescape(rel) } else { format!("{root}/{}", unescape(rel)) }; // (the object's own name)
-    let stats: Stats = add["stats"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+    let stats: Stats = add["stats"].as_str().and_then(|s| crate::from_json::read(s).ok()).unwrap_or_default();
     let physical = stats.rows;
     let dv = &add["deletionVector"];
     let gone = dv["cardinality"].as_u64().unwrap_or(0);

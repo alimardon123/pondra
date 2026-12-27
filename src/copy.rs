@@ -1395,7 +1395,7 @@ fn ld_key(folder: &str, file: &str) -> String {
 fn job_of(load: &Load) -> String { format!("load:{}", serde_json::to_string(load).expect("a load")) }
 
 /// The load a job names, if it is one (`adopt::file` records it).
-pub fn load_of(job: &str) -> Option<Load> { serde_json::from_str(job.strip_prefix("load:")?).ok() }
+pub fn load_of(job: &str) -> Option<Load> { crate::from_json::read(job.strip_prefix("load:")?).ok() }
 
 /// Leader, for the commit that records a file's rows (`adopt::file` puts these into its `Filing`):
 /// the file's record, and the job mark of the version it replaces, which goes with it. A retry of
