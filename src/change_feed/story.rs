@@ -284,7 +284,7 @@ impl Watch {
             return Err(coded("22023", format!("{table} is another table since commit {} (CREATE OR REPLACE, or a rename): read it from the start, {}", meta.begins(), self.asked.form.said(table, None::<u64>))));
         }
         if crate::change::feed_schema(&meta)? != self.schema {
-            return Err(coded("0A000", format!("{table}'s columns changed: go on with the new ones, {}", self.from_here())));
+            return Err(coded("0A000", format!("{table}'s columns changed: read on with the new ones, {}", self.from_here())));
         }
         if self.scope.until().is_some_and(|at| at <= crate::clock::wall_ms()) {
             return Err(coded("28000", format!("the sign-in of {} has ended: sign in again and go on, {}", self.scope.user(), self.from_here())));
