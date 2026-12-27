@@ -42,7 +42,7 @@ pub(crate) fn stored(each: &[(String, Schema)]) -> Columns {
         for f in schema.fields() {
             let was = fields.iter().find(|g| g.name() == f.name()).map(|g| g.data_type().clone());
             if let (None, Some(was), None) = (add(&mut fields, f, &kept), &was, &apart) {
-                let [t, theirs] = [was, f.data_type()].map(|t| crate::objects::sql_type(&crate::answer::type_name(t)));
+                let [t, theirs] = [was, f.data_type()].map(|t| crate::set::type_name(t));
                 let at = Some(of(f.name(), was)).filter(|a| !a.is_empty()).map_or_else(|| "the files before it".into(), String::from);
                 apart = Some(crate::codes::coded("42804", format!("{} is {t} in {at} and {theirs} in {file}: no type holds both. Read the files apart, or say each column's type, columns => {{'{}': 'VARCHAR', …}}", f.name(), f.name())));
             }

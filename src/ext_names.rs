@@ -1563,7 +1563,7 @@ mod tests {
         assert_eq!(read("p/*", None).await.unwrap(), ("Int64".to_string(), vec!["-1".to_string(), (1i64 << 40).to_string(), "7".to_string()]));
         assert_eq!(read("r/[12]", None).await.unwrap(), ("Float64".to_string(), vec!["0.10000000149011612".to_string(), "16777217.0".to_string()]));
         let e = read("r/[13]", None).await.unwrap_err();
-        assert!(e.to_string().starts_with("a is BIGINT in 1.parquet and VARCHAR in 3.parquet: no type holds both"), "{e}");
+        assert!(e.to_string().starts_with("a is bigint in 1.parquet and text in 3.parquet: no type holds both"), "{e}");
         let declared = vec![Arc::new(Field::new("k", DataType::Int64, true)), Arc::new(Field::new("a", DataType::Utf8, true))];
         assert_eq!(read("r/*", Some(declared)).await.unwrap().1.len(), 3);
     }
