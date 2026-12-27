@@ -108,11 +108,20 @@ mod dialect {
         let using = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: USING")) && sql.to_ascii_uppercase().contains("ALTER");
         // (`(s).*`, a STRUCT's fields, which GenericDialect refuses at the dot)
         let star = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: .")) && sql.contains(").*");
-        // (`SELECT 1 ON CONFLICT`, and `SELECT 1 on` alone, where GenericDialect calls the item ON: `dialect::names_an_item`)
-        let on = |read: &Result<Vec<Statement>, ParserError>, found: &str| matches!(read, Err(ParserError::ParserError(e)) if e.to_ascii_uppercase().contains(found));
+        // (`s.trim()` and `s.substr(1, 2)`, which GenericDialect refuses or reads as `substr` of a text and a place: `dot_call`)
+        let dot = |sql: &str| [".trim", ".substr", ".ceil", ".floor", ".overlay"].iter().any(|f| crate::text::contains_ci(sql, f));
+        // (a clause behind a select list with no FROM, and `SELECT 1 on` alone, where GenericDialect calls the item ON:
+        // `dialect::names_an_item`, `is_select_item_alias`)
+        let on = |read: &Result<Vec<Statement>, ParserError>, found: &[&str]| matches!(read, Err(ParserError::ParserError(e)) if found.iter().any(|f| e.to_ascii_uppercase().contains(&format!("FOUND: {f}"))));
+        // (`CREATE TABLE a (LIKE b INCLUDING ALL)`: `like_table`)
+        let like = |sql: &str| crate::text::contains_ci(sql, "CREATE ") && crate::text::contains_ci(sql, " TABLE ") && ["(LIKE ", ", LIKE "].iter().any(|l| crate::text::contains_ci(sql, l));
+        // (a query's `WITH [NO] DATA`: `with_data`)
+        let data = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if ["NO", "DATA", "WITH"].iter().any(|w| e.contains(&format!("found: {w} ")))) && ["WITH DATA", "WITH NO DATA"].iter().any(|w| crate::text::contains_ci(sql, w));
+        // (`CREATE TABLE t (a, b) AS query`, a list of names alone: `names_alone`)
+        let named = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("a data type name, found: ")) && crate::text::contains_ci(sql, " AS ");
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             let (want, ours) = (generic(sql), Parser::parse_sql(&Generic, sql));
-            if !using(&want, sql) && !star(&want, sql) && !(sql.to_ascii_uppercase().contains("SELECT") && (on(&want, "FOUND: CONFLICT") || on(&ours, "FOUND: ON "))) {
+            if !using(&want, sql) && !star(&want, sql) && !dot(sql) && !on(&want, &["CONFLICT", "UPDATE", "W "]) && !on(&ours, &["ON "]) && !data(&want, sql) && !named(&want, sql) && !like(sql) {
                 assert_eq!(ours, want, "Generic reads otherwise: {sql}");
             }
         }
@@ -228,7 +237,7 @@ mod dialect {
         let e = crate::parsed::read("SELECT * FROM t USING SAMPLE 10% WHERE x > ORDER BY 1").unwrap_err().to_string();
         assert!(e.contains("found: BY at Line: 1, Column: 50"), "{e}");
         // (FROM first that generic reads, a FROM inside a call, a table named sample after Postgres's USING: not the hooks')
-        for sql in ["FROM t ORDER BY x", "SELECT trim(FROM ' a ')", "DELETE FROM t USING sample WHERE t.k = sample.k", "FROM t SELECT x WHERE x > 1"] {
+        for sql in ["FROM t ORDER BY x", "SELECT substring(s FROM 2) FROM t", "DELETE FROM t USING sample WHERE t.k = sample.k", "FROM t SELECT x WHERE x > 1"] {
             assert_eq!(parse(sql).1, Vec::<&str>::new(), "{sql}");
         }
     }
@@ -730,6 +739,7 @@ mod passes {
                 (Phase::Text, "whole_table.select"),
                 (Phase::Text, "whole_rows.starred"), // (`t.*` where a value stands: its row)
                 (Phase::Text, "friendly.text"),
+                (Phase::Wants, "brackets.names"), // (a look of the front's own: a name in brackets of its own, `(id)::text`)
                 (Phase::Wants, "dotted_keys.quoted"), // (a look of the front's own: a key of a JSON column or a STRUCT's field read by a dot)
                 (Phase::Wants, "collations.named"), // (a tree pass's look: COLLATE, taken, noticed or refused by its name)
                 (Phase::Wants, "headings.made"), // (a tree pass's look: the columns of a table made of a query, named as they were written)
@@ -767,6 +777,7 @@ mod passes {
                 (Phase::Parse, "friendly.only"),
                 (Phase::Parse, "friendly.comprehension"),
                 (Phase::Parse, "friendly.lambda"),
+                (Phase::Parse, "friendly.trim_from"),
                 (Phase::Parse, "friendly.pivot"),
                 (Phase::Parse, "friendly.unpivot"),
                 (Phase::Parse, "friendly.power"),
