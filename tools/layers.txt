@@ -326,6 +326,7 @@ checked engine
 per_value engine
 best_rows engine
 first_rows engine
+any_groups engine
 keys_once engine
 packed_sort engine
 range_join engine
