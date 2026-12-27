@@ -74,16 +74,10 @@ pub fn config(mut config: SessionConfig) -> SessionConfig {
     // none ran slower (join building 60 M rows 15.1 s to 10.9 s, the median 25.8 s to 22.4 s), and the full sort of 60 M
     // rows by a string reached its merge instead of its 8 GB spill limit; zstd spilled less again but sorted 43% slower.
     // `datafusion.execution.spill_compression=uncompressed` in PONDRA_SQL_OPTIONS turns it off)
-    // (enable_window_topn stays off, DataFusion's own default: on, a filter keeping the first K of a ranking (`rank() OVER
-    // (PARTITION BY a ORDER BY b) <= K`, ROW_NUMBER's) keeps each partition's top K in a heap as the rows come
-    // (`PartitionedTopKExec`), and those heaps don't spill. On from 12-12 to 12-20, for TPC-DS q67 (~11 partitions, SF1 on
-    // 3 nodes 0.74 to 0.33 s), it cost a few KB a partition: Nexmark's q9 view (the winning bid of each of 600,000
-    // auctions, 10 M events) asked 2 to 4 GB of each thread's heaps beside the other views and was refused every run,
-    // its rows stale (GCP gate 12-20, 1 node and 3), and a view's run has no frugal retry to sort instead; alone, with it
-    // on, q9 took 8.2 s from the last event, 3.5 GB at most, and 6.4 s, 3.0 GB with it off. Where the partitions are few
-    // it may come back once a plan knows how many there are. A session that turns it on (`SET` or `PONDRA_SQL_OPTIONS`)
-    // gets it only where no window step computes another function beside the ranking (`LoneRanking`); a frugal retry
-    // turns it off (`query::frugal`). L7)
+    // (`enable_window_topn` says nothing here: `physical_rules` leaves out the rule it turns on, a heap for each partition of a
+    // ranking cut at K. The heaps don't spill: Nexmark's q9 view, the winning bid of each of 600,000 auctions, was refused its
+    // memory every run, 12-12 to 12-20. `best_rows` keeps each group's best rows ahead of the window, gives up where that doesn't
+    // pay or fit, and is the quicker: TPC-DS q67 at SF5 took 1.11 of its time by the heaps. L7)
     // (`SKIP_PARTIAL`: a partial GROUP BY whose first 100,000 rows of a partition hold more than 30% as many groups, not 80%, hands its
     // rows on as they are, for the final one to group: grouping them twice cost more than it saved. ClickBench from
     // memory: GROUP BY URL 602 to 522 ms, (UserID, minute, SearchPhrase) 492 to 355, (SearchEngineID, ClientIP) 99 to 74, all 43
@@ -136,7 +130,10 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     // (the rules that mix up steps they shouldn't: joins whose NULLs match with others, a union's sides, `apart`)
     for r in rules.iter_mut() {
         match r.name() {
-            "push_down_filter" => *r = Arc::new(crate::named_once::Filters(Arc::new(crate::stays::Stays(r.clone())))), // (not into a `Once`: `named_once`; nor those that stay: `stays`)
+            #[cfg(feature = "lake")]
+            "push_down_filter" => *r = Arc::new(crate::named_once::Filters(Arc::new(crate::stays::Stays(Arc::new(crate::kept_plans::Pushed(r.clone())))))), // (not into a `Once`: `named_once`; nor those that stay: `stays`; a parameter's comparison as a value's)
+            #[cfg(not(feature = "lake"))]
+            "push_down_filter" => *r = Arc::new(crate::named_once::Filters(Arc::new(crate::stays::Stays(r.clone())))),
             "optimize_projections" => *r = Arc::new(crate::named_once::Columns(r.clone())), // (a `Once` cut for all its uses together)
             "eliminate_cross_join" => *r = Arc::new(crate::apart::CrossJoins(r.clone())),
             "extract_equijoin_predicate" => *r = Arc::new(crate::apart::Equals(r.clone())),
@@ -162,7 +159,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.insert(at, Arc::new(NullsDropped)); // (first: the joins it makes inner are the order's too)
     let grouped = rules.iter().position(|r| r.name() == "group_only_joined").map_or(rules.len(), |i| i + 1);
     rules.insert(grouped, Arc::new(crate::pivoted::Pivoted::default())); // (after `Eager`: what it groups first may be a pivot)
-    rules.insert(grouped, Arc::new(crate::eager::Eager)); // (after the join order: it groups the big table first)
+    rules.insert(grouped, Arc::new(crate::eager::Eager::default())); // (after the join order: it groups the big table first)
     rules.insert(grouped, Arc::new(crate::another_value::AnotherValue::default())); // (after it too: by how big each side is)
     let marked = rules.iter().position(|r| r.name() == "decorrelate_predicate_subquery").unwrap_or(0);
     rules.insert(marked, Arc::new(SubqueriesMarked)); // (before DataFusion's own marks for a WHERE, and before its scalar subqueries become joins: it makes one)
@@ -391,6 +388,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::zones::InZone), // (after type coercion, and before what folds its casts: they read in the session's zone; nothing in UTC)
         Arc::new(crate::casts::Rounds), // (after type coercion: the casts it adds round too)
         Arc::new(crate::sql_order::SqlOrder), // (after type coercion: what is compared is of one type, and is compared, sorted and grouped as SQL does)
+        Arc::new(crate::days::Apart), // (after type coercion, whose dates a text beside one is by then)
         Arc::new(Runnable), // (after type coercion: a function's simplifier reads its arguments' types)
         Arc::new(FoldedCasts), // (after type coercion, whose casts it folds)
         Arc::new(crate::struct_nulls::StructNulls), // (after type coercion and the casts it folds: a struct's NULLs pushed into its fields before one is read)
@@ -762,6 +760,9 @@ pub(crate) fn named_exprs(plan: LogicalPlan, f: &mut ExprStep) -> Result<Transfo
 /// The members of a ROLLUP, a CUBE or a GROUPING SETS typed by DataFusion's own coercion, each under the name it had.
 /// Type coercion itself names the set, which is then one key and no set: `GROUP BY ROLLUP (d + 1)` over a DATE, whose sum is
 /// coerced, was refused.
+///
+/// And a key said twice (`GROUP BY a, a`, `GROUP BY a, 1`) is said once: the step has one column for it, and with no aggregate
+/// beside it a later rule that made the step anew counted two and failed ("Invalid functional dependency").
 #[derive(Debug)]
 struct SetMembers;
 
@@ -773,7 +774,7 @@ impl AnalyzerRule for SetMembers {
 impl Looks for SetMembers {
     fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
         let made = |e: &Expr| matches!(e, Expr::GroupingSet(set) if set.distinct_expr().into_iter().any(|m| !matches!(m, Expr::Column(_))));
-        matches!(step, LogicalPlan::Aggregate(a) if a.group_expr.iter().any(made))
+        matches!(step, LogicalPlan::Aggregate(a) if a.group_expr.iter().any(made) || said_twice(&a.group_expr))
     }
 
     fn analyze_told(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
@@ -781,11 +782,20 @@ impl Looks for SetMembers {
             if !self.looks(&plan, config) {
                 return Ok(Transformed::no(plan));
             }
+            if let LogicalPlan::Aggregate(a) = &plan {
+                if said_twice(&a.group_expr) {
+                    let once = a.group_expr.iter().enumerate().filter(|(i, key)| !a.group_expr[..*i].contains(key)).map(|(_, key)| key.clone());
+                    return Ok(Transformed::yes(LogicalPlan::Aggregate(Aggregate::try_new(Arc::clone(&a.input), once.collect(), a.aggr_expr.clone())?)));
+                }
+            }
             let read = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
             named_exprs(plan, &mut |e| e.rewrite(&mut TypeCoercionRewriter::new(&read)))?.map_data(LogicalPlan::recompute_schema)
         })
     }
 }
+
+/// Is one of a GROUP BY's `keys` there twice?
+fn said_twice(keys: &[Expr]) -> bool { keys.iter().enumerate().any(|(i, key)| keys[..i].contains(key)) }
 
 /// `e` rewritten bottom-up by `f`.
 pub(crate) fn expr_up(e: Expr, f: &mut ExprStep) -> Result<Transformed<Expr>> {
@@ -1458,21 +1468,24 @@ fn union_widest(u: datafusion::logical_expr::Union, one: Unites) -> Result<Trans
     if wanted.iter().all(Option::is_none) {
         return Ok(Transformed::no(LogicalPlan::Union(u)));
     }
+    let other = |i: usize, f: &Field| wanted[i].as_ref().is_some_and(|w| w != f.data_type());
+    Ok(Transformed::yes(branches_mapped(u, &other, &mut |i, c, schema| c.cast_to(wanted[i].as_ref().expect("a type it isn't of"), schema))?))
+}
+
+/// `u` with the columns of its branches that `picks`, by their places and as each branch has them, written as `f` gives them (the
+/// place, the column, the branch's schema), each under its name still.
+pub(crate) fn branches_mapped(u: datafusion::logical_expr::Union, picks: &dyn Fn(usize, &Field) -> bool, f: &mut dyn FnMut(usize, Expr, &DFSchema) -> Result<Expr>) -> Result<LogicalPlan> {
     let inputs = u.inputs.into_iter().map(|p| {
-        let to = |i: usize, t: &DataType| wanted[i].as_ref().filter(|w| *w != t);
-        if !p.schema().fields().iter().enumerate().any(|(i, f)| to(i, f.data_type()).is_some()) {
+        if !p.schema().fields().iter().enumerate().any(|(i, f)| picks(i, f)) {
             return Ok(p);
         }
-        let columns = p.schema().iter().enumerate().map(|(i, (q, f))| {
-            let c = Expr::Column(Column::new(q.cloned(), f.name()));
-            match to(i, f.data_type()) {
-                Some(t) => Ok(c.cast_to(t, p.schema())?.alias_qualified(q.cloned(), f.name())),
-                None => Ok(c),
-            }
+        let columns = p.schema().iter().enumerate().map(|(i, (q, field))| {
+            let c = Expr::Column(Column::new(q.cloned(), field.name()));
+            Ok(if picks(i, field) { f(i, c, p.schema())?.alias_qualified(q.cloned(), field.name()) } else { c })
         }).collect::<Result<Vec<_>>>()?;
         Ok(Arc::new(LogicalPlan::Projection(Projection::try_new(columns, p)?)))
     }).collect::<Result<Vec<_>>>()?;
-    Ok(Transformed::yes(LogicalPlan::Union(datafusion::logical_expr::Union::try_new_with_loose_types(inputs)?)))
+    Ok(LogicalPlan::Union(datafusion::logical_expr::Union::try_new_with_loose_types(inputs)?))
 }
 
 /// `to_timestamp(…)` and its `_seconds`, `_millis`, `_micros` and `_nanos` answer a `TIMESTAMP`
@@ -1734,7 +1747,7 @@ impl OptimizerRule for GroupOnlyJoined {
                 let Some(leaf) = filtered_leaf(other, ok) else { continue };
                 let keys = LogicalPlanBuilder::from(leaf).project([Expr::Column(ok.clone())])?.alias(KEYS)?.build()?;
                 let key = Column::new(Some(KEYS), &ok.name);
-                if let Some(side) = only_keys(grouped, gk, &keys, &key)? {
+                if let Some(side) = only_keys(grouped, gk, &keys, &key, join.null_equality)? {
                     let (left, right) = if Arc::ptr_eq(grouped, &join.right) { (join.left.clone(), side) } else { (side, join.right.clone()) };
                     let j = Join::try_new(left, right, join.on.clone(), join.filter.clone(), join.join_type, join.join_constraint, join.null_equality, join.null_aware)?;
                     return Ok(Transformed::yes(LogicalPlan::Join(j)));
@@ -1745,11 +1758,18 @@ impl OptimizerRule for GroupOnlyJoined {
     }
 }
 
-/// The filtered table (a Filter on a scan) that `col` comes from, through inner joins.
+/// The filtered table (a Filter on a scan, under its own name or one the query gives it) that `col` comes from, through
+/// inner joins. None for a filter that draws anew each time it runs (`random() < 0.5`), whose keys would be another draw's, nor for
+/// one thought to keep over half of its table: its keys, read a second time, take longer than the groups they cut.
 fn filtered_leaf(p: &Arc<LogicalPlan>, col: &Column) -> Option<LogicalPlan> {
-    match p.as_ref() {
-        LogicalPlan::Join(j) if j.join_type == JoinType::Inner => [&j.left, &j.right].into_iter().find(|s| s.schema().has_column(col)).and_then(|s| filtered_leaf(s, col)),
-        LogicalPlan::Filter(f) if matches!(f.input.as_ref(), LogicalPlan::TableScan(t) if !recursive(t)) => Some(p.as_ref().clone()),
+    let mut leaf = p;
+    while let LogicalPlan::SubqueryAlias(a) = leaf.as_ref() {
+        leaf = &a.input;
+    }
+    let few = |f: &Filter| size(&f.input).zip(size(leaf)).is_none_or(|(all, kept)| kept.rows <= all.rows / 2);
+    match (p.as_ref(), leaf.as_ref()) {
+        (LogicalPlan::Join(j), _) if j.join_type == JoinType::Inner => [&j.left, &j.right].into_iter().find(|s| s.schema().has_column(col)).and_then(|s| filtered_leaf(s, col)),
+        (_, LogicalPlan::Filter(f)) if !f.predicate.is_volatile() && matches!(f.input.as_ref(), LogicalPlan::TableScan(t) if !recursive(t)) && few(f) => Some(p.as_ref().clone()),
         _ => None,
     }
 }
@@ -1760,23 +1780,24 @@ fn recursive(t: &datafusion::logical_expr::TableScan) -> bool {
 }
 
 /// `p` (through aliases, projections and HAVING filters, down to a grouping by `col`) with the
-/// grouping's input cut to the rows whose `col` is in `keys`.
-fn only_keys(p: &Arc<LogicalPlan>, col: &Column, keys: &LogicalPlan, key: &Column) -> Result<Option<Arc<LogicalPlan>>> {
+/// grouping's input cut to the rows whose `col` is in `keys`: a NULL too, where the join above matches one with another (`nulls`:
+/// `g.k IS NOT DISTINCT FROM t.k`), whose group is as wanted as the others.
+fn only_keys(p: &Arc<LogicalPlan>, col: &Column, keys: &LogicalPlan, key: &Column, nulls: NullEquality) -> Result<Option<Arc<LogicalPlan>>> {
     let at = |schema: &DFSchema| schema.index_of_column(col).ok();
     let new = match p.as_ref() {
         LogicalPlan::SubqueryAlias(a) => {
             let Some(i) = at(&a.schema) else { return Ok(None) };
             let inner = Column::from(a.input.schema().qualified_field(i));
-            let Some(input) = only_keys(&a.input, &inner, keys, key)? else { return Ok(None) };
+            let Some(input) = only_keys(&a.input, &inner, keys, key, nulls)? else { return Ok(None) };
             LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(input, a.alias.clone())?)
         }
         LogicalPlan::Projection(pr) => {
             let Some(Expr::Column(inner)) = at(&pr.schema).map(|i| pr.expr[i].clone().unalias()) else { return Ok(None) };
-            let Some(input) = only_keys(&pr.input, &inner, keys, key)? else { return Ok(None) };
+            let Some(input) = only_keys(&pr.input, &inner, keys, key, nulls)? else { return Ok(None) };
             LogicalPlan::Projection(Projection::try_new(pr.expr.clone(), input)?)
         }
         LogicalPlan::Filter(f) => {
-            let Some(input) = only_keys(&f.input, col, keys, key)? else { return Ok(None) };
+            let Some(input) = only_keys(&f.input, col, keys, key, nulls)? else { return Ok(None) };
             LogicalPlan::Filter(Filter::try_new(f.predicate.clone(), input)?)
         }
         LogicalPlan::Aggregate(a) => {
@@ -1784,8 +1805,11 @@ fn only_keys(p: &Arc<LogicalPlan>, col: &Column, keys: &LogicalPlan, key: &Colum
             if any_own_step(&a.input, &mut |n| matches!(n, LogicalPlan::SubqueryAlias(s) if s.alias.table() == KEYS)) {
                 return Ok(None); // done already
             }
+            if size(keys).zip(size(&a.input)).is_some_and(|(keys, rows)| keys.rows > rows.rows) {
+                return Ok(None); // (more keys to read than rows to group)
+            }
             let on = vec![(Expr::Column(key.clone()), Expr::Column(inner))];
-            let input = Join::try_new(Arc::new(keys.clone()), a.input.clone(), on, None, JoinType::RightSemi, JoinConstraint::On, NullEquality::NullEqualsNothing, false)?;
+            let input = Join::try_new(Arc::new(keys.clone()), a.input.clone(), on, None, JoinType::RightSemi, JoinConstraint::On, nulls, false)?;
             LogicalPlan::Aggregate(Aggregate::try_new(Arc::new(LogicalPlan::Join(input)), a.group_expr.clone(), a.aggr_expr.clone())?)
         }
         _ => return Ok(None),
@@ -1998,7 +2022,8 @@ impl OptimizerRule for InListOfRows {
 /// InSubquery"). A mark is true or false, but `x IN (…)` is NULL where no row matches and `x`, or a
 /// value the subquery gave, is NULL (`1 IN (2, NULL)`): where either may be NULL, a second mark
 /// says whether some row's comparison was NULL. A WHERE's `IN` is marked here too where a NULL one isn't as good as a
-/// false one (`filter_marked`). A subquery that can't be pulled up stays, and fails as before.
+/// false one (`filter_marked`), and an outer join's ON (`join_marked`). A subquery that can't be pulled up stays, and fails as
+/// before.
 #[derive(Debug)]
 struct SubqueriesMarked;
 
@@ -2015,6 +2040,12 @@ impl OptimizerRule for SubqueriesMarked {
         let plan = subqueries_mapped(plan, &mut |s| own_plans_down(s, &mut |p| self.rewrite(p, config)))?.data;
         if let LogicalPlan::Filter(f) = &plan {
             return Ok(match filter_marked(f, config)? {
+                Some(p) => Transformed::yes(p),
+                None => Transformed::no(plan),
+            });
+        }
+        if let LogicalPlan::Join(j) = &plan {
+            return Ok(match join_marked(j, config)? {
                 Some(p) => Transformed::yes(p),
                 None => Transformed::no(plan),
             });
@@ -2058,11 +2089,17 @@ fn filter_marked(f: &Filter, config: &dyn OptimizerConfig) -> Result<Option<Logi
     let terms = split_conjunction(&f.predicate);
     // (a whole term is a semi or an anti join of DataFusion's. Not a constant's, `1 NOT IN (SELECT y …)`: the anti join's only
     // condition is then the subquery's own, `y = 1`, which filters it before the join can see a NULL among its rows)
-    let whole = |e: &Expr| match e {
+    let scope = f.input.schema();
+    let whole = |e: &Expr, not: bool| match e {
+        // (a NOT IN of the outer row's that may meet a NULL is no join of DataFusion's, which minds NULLs on one key alone.
+        // `correlated` writes one as it is planned; here is one that was a side of `… OR 1 = 2` then, the other since gone)
+        Expr::InSubquery(x) if x.negated != not && !x.subquery.outer_ref_columns.is_empty() => {
+            !x.expr.nullable(scope).unwrap_or(true) && !x.subquery.subquery.schema().fields().iter().any(|f| f.is_nullable())
+        }
         Expr::InSubquery(x) => !x.subquery.outer_ref_columns.is_empty() || x.expr.any_column_refs(),
         _ => false,
     };
-    let tells = |e: &Expr| !(whole(e) || matches!(e, Expr::Not(e) if whole(e))) && nulls_tell(e);
+    let tells = |e: &Expr| !(whole(e, false) || matches!(e, Expr::Not(e) if whole(e, true))) && nulls_tell(e);
     if !terms.iter().any(|e| tells(e)) {
         return Ok(None);
     }
@@ -2074,6 +2111,52 @@ fn filter_marked(f: &Filter, config: &dyn OptimizerConfig) -> Result<Option<Logi
     }
     let Some(by) = conjunction(kept).filter(|_| changed) else { return Ok(None) };
     LogicalPlanBuilder::from(input).filter(by)?.project(f.input.schema().columns().into_iter().map(Expr::Column))?.build().map(Some)
+}
+
+/// An outer join whose ON holds an `IN` or an `EXISTS`: each is marked on the rows of the side it asks of, before they are joined
+/// (`LEFT JOIN p ON p.id = q.id AND (q.b IN (SELECT …) OR p.b > 1)`). An inner join's ON is a WHERE by now, and so is a condition
+/// on the inner side's rows alone. None: it has none, or one that asks of both sides' rows at once, or reads them.
+fn join_marked(j: &Join, config: &dyn OptimizerConfig) -> Result<Option<LogicalPlan>> {
+    let asks = |e: &Expr| any_in(e, &mut |e| matches!(e, Expr::InSubquery(_) | Expr::Exists(_)));
+    let Some(on) = j.filter.as_ref().filter(|on| asks(on)) else { return Ok(None) };
+    let of = |e: &Expr, side: &LogicalPlan| e.column_refs().into_iter().all(|c| side.schema().has_column(c));
+    let inner = match j.join_type {
+        JoinType::Left => Some(&j.right),
+        JoinType::Right => Some(&j.left),
+        JoinType::Full => None,
+        _ => return Ok(None),
+    };
+    let (mut left, mut right, mut kept, mut changed) = (j.left.as_ref().clone(), j.right.as_ref().clone(), vec![], false);
+    for e in split_conjunction(on) {
+        if !asks(e) || inner.is_some_and(|side| of(e, side)) {
+            kept.push(e.clone());
+            continue;
+        }
+        let e = expr_up(e.clone(), &mut |e| {
+            let (x, reads) = match &e {
+                Expr::InSubquery(x) => (Some(x.expr.as_ref()), &x.subquery.outer_ref_columns),
+                Expr::Exists(x) => (None, &x.subquery.outer_ref_columns),
+                _ => return Ok(Transformed::no(e)),
+            };
+            let side = match x {
+                _ if !reads.is_empty() => return Ok(Transformed::no(e)),
+                Some(x) if !of(x, &j.left) && !of(x, &j.right) => return Ok(Transformed::no(e)),
+                Some(x) if !of(x, &j.left) => &mut right,
+                _ => &mut left,
+            };
+            let Some((marked, mark)) = marks(side, &e, config)? else { return Ok(Transformed::no(e)) };
+            *side = marked;
+            Ok(Transformed::yes(mark))
+        })?;
+        changed |= e.transformed;
+        kept.push(e.data);
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let joined = Join::try_new(Arc::new(left), Arc::new(right), j.on.clone(), conjunction(kept), j.join_type, j.join_constraint, j.null_equality, j.null_aware)?;
+    let columns = j.schema.columns().into_iter().map(Expr::Column).collect();
+    Ok(Some(LogicalPlan::Projection(datafusion::logical_expr::Projection::try_new_with_schema(columns, Arc::new(LogicalPlan::Join(joined)), Arc::clone(&j.schema))?)))
 }
 
 /// Whether a WHERE's `e` may hold otherwise where an `IN (SELECT …)` in it is NULL than where it is false: `x NOT IN (…) OR
@@ -2184,10 +2267,10 @@ fn cost(e: &Expr, schema: &DFSchema) -> usize {
                 Ok(t) if t.is_nested() => 8,
                 _ => 1,
             },
-            Expr::Literal(..) | Expr::Alias(_) => 0,
+            Expr::Literal(..) | Expr::Placeholder(_) | Expr::Alias(_) => 0,
             Expr::InList(l) => l.list.len(),
             Expr::ScalarFunction(f) if f.func.name() == crate::multiply::NAME => 1, // (a product, as the `*` it replaces)
-            Expr::ScalarFunction(f) if f.func.name() == crate::divide::NAME => 1, // (a quotient, as the `/` it replaces)
+            Expr::ScalarFunction(f) if matches!(f.func.name(), crate::divide::NAME | crate::days::NAME) => 1, // (a quotient, as the `/` it replaces; days, as the `-`)
             Expr::Like(_) | Expr::SimilarTo(_) | Expr::ScalarFunction(_) => 20,
             Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) => 1000,
             _ => 1,
@@ -2257,6 +2340,9 @@ fn waits(plan: &Arc<dyn ExecutionPlan>) -> bool {
 pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     let looked = |r: Arc<dyn PhysicalLooks>| Arc::new(PhysicalLooked(r)) as Arc<dyn PhysicalOptimizerRule + Send + Sync>;
     let mut rules = PhysicalOptimizer::new().rules;
+    // (`best_rows` does its work. It took a filter on another column for the ranking's, kept too many rows of a key named twice in
+    // PARTITION BY, and panicked over a ranking with no ORDER BY of its own)
+    rules.retain(|r| r.name() != "WindowTopN");
     rules.insert(0, Arc::new(crate::checked::Checked)); // (first: the rules after it move the checked `+`, `-` and `*`)
     #[cfg(feature = "lake")]
     rules.insert(1, looked(Arc::new(crate::numbers_in_order::NumbersInOrder))); // (before the exchanges and the sorts: it asks for its own)
@@ -2266,7 +2352,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
             "ProjectionPushdown" => *r = Arc::new(GuardedPushdown(r.clone())),
             "FilterPushdown" | "FilterPushdown(Post)" => *r = Arc::new(crate::same_names::Unmixed(r.clone())),
             "HashJoinBuffering" => *r = Arc::new(EarlyProbes),
-            "WindowTopN" => *r = Arc::new(LoneRanking(r.clone())),
+            "aggregate_statistics" => *r = Arc::new(OwnTotals(r.clone())),
             "EnsureRequirements" => *r = Arc::new(crate::true_orders::Placed(r.clone())),
             "SanityCheckPlan" => *r = Arc::new(crate::true_orders::Met(r.clone())),
             _ => {}
@@ -2280,7 +2366,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(sides + 1, looked(Arc::new(crate::keys_once::KeysOnce { sent: false }))); // (after: it says what a side asked for its keys alone comes to)
     let at = sides + 3;
     rules.insert(at, Arc::new(crate::frugal::SpillingJoins)); // (a frugal retry's joins of one partition: right after JoinSelection, before the rules that read its hash joins)
-    let at = at + 1;
+    rules.insert(at + 1, Arc::new(crate::merge_joins::Conditions)); // (right after: its merge joins too, whose sides may have turned)
+    let at = at + 2;
     rules.insert(at, Arc::new(HavingBuilds));
     rules.insert(at + 1, Arc::new(crate::asof::Rule)); // (before the rules that add exchanges: it asks for its own)
     rules.insert(at + 2, Arc::new(SharedBuilds)); // (after both: a HAVING's few groups and an as-of join are theirs)
@@ -2318,7 +2405,6 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(Arc::new(crate::nested_rows::Rule)); // (the joins are where they will run)
     rules.push(Arc::new(crate::packed_sort::PackedSorts)); // (last of those that know a sort by its type)
     rules.push(looked(Arc::new(crate::keys_once::KeysOnce { sent: true }))); // (again, above the exchanges, which are where they will run)
-    rules.push(looked(Arc::new(crate::one_report::OneReport))); // (last: the joins have their filters and are where they will run)
     let post = rules.iter().position(|r| r.name() == "FilterPushdown(Post)").unwrap_or(rules.len());
     rules.insert(post + 1, looked(Arc::new(crate::keys_below::KeysUnused))); // (a `KeysExec` no filter came down to goes again)
     rules.insert(post, Arc::new(crate::keys_below::KeysBelow::default())); // (just before: the joins' dynamic filters come down to it)
@@ -2328,9 +2414,34 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(looked(Arc::new(crate::kept_keys::KeysInScan::default()))); // (last: nothing after it moves a join or a scan)
     rules.push(looked(Arc::new(crate::keys_first::KeysFirst::default()))); // (as it, and for scans of files: the filters are in them)
     rules.push(looked(Arc::new(crate::best_pages::BestPages))); // (after it: a scan it reads another way is left as it is)
-    rules.push(looked(Arc::new(crate::from_last::FromLast))); // (after it, whose top-N looks for its scan through the steps between them: this one stands there, under the others)
+    rules.push(looked(Arc::new(crate::word_lists::WordLists { step: false }))); // (after it too: a scan it reads another way is left as it is)
+    rules.push(looked(Arc::new(crate::from_last::FromLast))); // (after best_pages, whose top-N looks for its scan through the steps between them: this one stands there, under the others)
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
+    #[cfg(feature = "lake")]
+    rules.insert(rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len()), Arc::new(crate::slices::BySlices)); // (after the rest: the steps it runs over slices are the ones that run)
+    for r in rules.iter_mut().filter(|r| matches!(r.name(), "join_selection" | "EnsureRequirements" | "shared_builds")) {
+        *r = Arc::new(KeptCounts(r.clone()));
+    }
     rules
+}
+
+/// A rule that asks step after step what rows its inputs give: each answer is worked out once while the rule runs, not
+/// down to the scans again for every step above them.
+#[derive(Debug)]
+struct KeptCounts(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
+
+impl PhysicalOptimizerRule for KeptCounts {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        datafusion::physical_plan::statistics::kept(|| self.0.optimize(plan, config))
+    }
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn schema_check(&self) -> bool {
+        self.0.schema_check()
+    }
 }
 
 /// DataFusion's `ProjectionPushdown`, but not over a projection right above a filter that already
@@ -2338,7 +2449,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
 /// filter's input were its output, so its columns point at others: `SELECT a.c || b.c, a.d FROM a
 /// LEFT JOIN b ON a.k = b.k WHERE b.e IS DISTINCT FROM 3` failed when it ran a second time (found
 /// by `tools/random_sql.py`), and columns of one name and type would have been taken for each
-/// other unnoticed. A projection left where it was costs next to nothing.
+/// other unnoticed. A projection left where it was costs next to nothing. And not through a merge join that asks a
+/// condition, for the same reason (`merge_joins::around`).
 #[derive(Debug)]
 struct GuardedPushdown(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
 
@@ -2347,7 +2459,7 @@ impl PhysicalOptimizerRule for GuardedPushdown {
         let over = |p: &Arc<dyn ExecutionPlan>| p.downcast_ref::<ProjectionExec>().and_then(|p| p.input().downcast_ref::<FilterExec>()).is_some_and(|f| f.projection().is_some());
         match any_exec(&plan, &mut |p| over(p)) {
             true => Ok(plan),
-            false => self.0.optimize(plan, config),
+            false => crate::merge_joins::around(self.0.as_ref(), plan, config),
         }
     }
 
@@ -2360,26 +2472,19 @@ impl PhysicalOptimizerRule for GuardedPushdown {
     }
 }
 
-/// DataFusion's `WindowTopN` (`enable_window_topn`, off in `config`, on where a session sets it) only where no window step computes more than one
-/// window function. It cuts a window step's input to each partition's top K and checks only the ranking the filter reads,
-/// so another function of that step (`lead(v) OVER w`, `count(*) OVER w` beside `row_number() OVER w`) was computed over
-/// the cut rows: the K-th row's `lead` came out NULL (L1's review of #1648). A plan with such a step is left as it was.
-/// So is one the rule would give a top 0 (`rn < 1`: K = 0, which its heaps refuse with an internal error), since the plan
-/// as it was answers no rows (the 12-13 audit's M5).
+/// DataFusion's `AggregateStatistics`, which answers a `count(*)`, a `min` or a `max` over a whole table from what its files
+/// say, only where no total above it has a FILTER. It looks for such a total's own first step under it, passes over one with
+/// a FILTER, and took the first step of another total further down for it: `SELECT count(*) FILTER (WHERE n > 5) FROM (SELECT
+/// count(*) AS n FROM t)` was refused (XX000), the inner count in the place of the outer one.
 #[derive(Debug)]
-struct LoneRanking(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
+struct OwnTotals(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
 
-impl PhysicalOptimizerRule for LoneRanking {
+impl PhysicalOptimizerRule for OwnTotals {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        use datafusion::physical_plan::sorts::partitioned_topk::PartitionedTopKExec;
-        use datafusion::physical_plan::windows::BoundedWindowAggExec;
-        if any_exec(&plan, &mut |p| p.downcast_ref::<BoundedWindowAggExec>().is_some_and(|w| w.window_expr().len() > 1)) {
-            return Ok(plan);
-        }
-        let cut = self.0.optimize(plan.clone(), config)?;
-        match any_exec(&cut, &mut |p| p.downcast_ref::<PartitionedTopKExec>().is_some_and(|t| t.fetch() == 0)) {
-            true => Ok(plan),
-            false => Ok(cut),
+        let filtered = |p: &Arc<dyn ExecutionPlan>| p.downcast_ref::<AggregateExec>().is_some_and(|a| a.group_expr().is_empty() && a.filter_expr().iter().any(Option::is_some));
+        match any_exec(&plan, &mut |p| filtered(p)) {
+            true => plan.map_children(|input| self.optimize(input, config).map(Transformed::yes)).data(),
+            false => self.0.optimize(plan, config),
         }
     }
 
@@ -2444,8 +2549,8 @@ impl PhysicalOptimizerRule for FilterShares {
 }
 
 /// A share as a filter's estimate says it: a whole percent, 1% at least.
-fn percent(kept: f64) -> u8 {
-    (kept * 100.0).round().clamp(1.0, 100.0) as u8
+fn percent(kept: f64) -> f64 {
+    (kept * 100.0).round().clamp(1.0, 100.0)
 }
 
 /// `f` as two filters (`FilterShares`): its conditions DataFusion can't size, at the share Pondra
@@ -3078,7 +3183,10 @@ impl OptimizerRule for SemiJoinDown {
         // Any other set goes down only onto the smaller side: a table it filters before the joins
         // read it (TPC-DS q58's one week of dates: 0.8 s, DuckDB 0.05 s), not the big one whose rows
         // the joins above cut first.
-        let reduced = any_own_step(set, &mut |p| matches!(p, LogicalPlan::Aggregate(_) | LogicalPlan::Limit(_)));
+        let reduced = any_own_step(set, &mut |p| match p {
+            LogicalPlan::Sort(s) => s.fetch.is_some(), // (a LIMIT over a sort is the sort's own)
+            p => matches!(p, LogicalPlan::Aggregate(_) | LogicalPlan::Limit(_)),
+        });
         let kept = |m: &Size| m.share_in(size(set)?.rows, on.iter().map(|(_, x)| x));
         // (a side its keys cut to fewer rows than the other side's. Keys of a table and its filters alone, whose rows `size`
         // counts by the filters' share: a join's or a grouping's rows it guesses, and TPC-DS q10's customers who bought, store
@@ -3337,12 +3445,18 @@ impl OptimizerRule for JoinOrder {
         let Some((_, was)) = as_written(&plan, equality, &places, &mut inputs.iter()) else { return Ok(Transformed::no(plan)) };
         let mut starts = asked.clone();
         starts.sort_by_key(|&i| (sizes[i].rows, i)); // (ties: the smallest first, as before)
-        let mut best: Option<(u64, Vec<usize>)> = None;
-        for first in starts {
-            let most = best.as_ref().map_or(u64::MAX, |(cost, _)| *cost);
-            best = cheapest(&inputs, &on, &sides, first, most).or(best);
-        }
-        let Some((now, order)) = best else { return Ok(Transformed::no(plan)) };
+        let search = |sooner: bool| {
+            starts.iter().fold(None, |best: Option<(u64, Vec<usize>)>, &first| {
+                let most = best.as_ref().map_or(u64::MAX, |(cost, _)| *cost);
+                cheapest(&inputs, &on, &sides, first, most, sooner).or(best)
+            })
+        };
+        let Some(best) = search(false) else { return Ok(Transformed::no(plan)) };
+        // (the joins on several keys sooner: TPC-DS q25 and q85; less than a tenth cheaper is no more than the estimates' own error, and
+        // q29 started from its sales' month in place of its returns' for 0.3%)
+        let several = (1..sides.len()).any(|k| sides[k].is_some_and(|(a, b)| sides[..k].iter().flatten().any(|&s| s == (a, b) || s == (b, a))));
+        let sooner = several.then(|| search(true)).flatten().filter(|(cost, _)| *cost as f64 * 1.1 <= best.0 as f64);
+        let (now, order) = sooner.unwrap_or(best);
         if crate::env::is_set("PONDRA_DEBUG_JOIN_ORDER") {
             let named: Vec<String> = leaves.iter().zip(&sizes).map(|(l, s)| format!("{} ({} rows{})", l.display(), s.rows, if s.learned { ", learned" } else { "" })).collect();
             eprintln!("join order: as written {was} rows moved, {now} in the order {order:?} of {named:?}");
@@ -3572,6 +3686,14 @@ impl Size {
     /// What is known of the column of this name.
     fn known(&self, name: &str) -> Known { self.columns.get(name).copied().unwrap_or_default() }
 
+    /// The least and the greatest value of the column of this name, as numbers, by its table's counts.
+    pub(crate) fn bound(&self, name: &str) -> Option<(f64, f64)> { self.known(name).bound }
+
+    /// How many groups `keys` may make of it, at most; None where nothing is known of one.
+    pub(crate) fn groups(&self, keys: &[Expr]) -> Option<u64> {
+        keys.iter().try_fold(1u64, |all, k| Some(all.saturating_mul(self.of(k)?.max(1))))
+    }
+
     /// How many values `e` may hold.
     pub(crate) fn of(&self, e: &Expr) -> Option<u64> {
         match e {
@@ -3727,17 +3849,27 @@ fn joining(keys: &[Key], sides: &[Option<(u64, u64)>], built: u64, i: usize) -> 
     keys.iter().zip(sides).filter_map(key).collect()
 }
 
+/// The rows a join on `on` that is thought to leave `rows` of `built` ones is weighed by beside the other steps. One on several
+/// keys is counted by the widest of them (`join_rows`), which is the most it can leave: a sale's returns share its ticket and
+/// its item, so of 260,000 sales 9,500 had one, where the tickets alone say 310,000. So where it looks like twice the rows
+/// or fewer it counts as one that leaves them as they are, and goes before those that do: joined first, the names of the sales' items
+/// went through the returns' join with every sale (TPC-DS q25).
+fn at_most(rows: u64, built: u64, on: &[Key]) -> u64 {
+    if on.len() > 1 && rows / 2 <= built { rows.min(built) } else { rows }
+}
+
 /// The order to join the inputs in, starting from `first`, each time the input that leaves the
 /// fewest rows, and what it costs: the rows every step leaves, added up. None where a step has
 /// nothing to join on (a cross join the query asked for: not an order worth trusting), or once it
-/// costs `most` or more.
-fn cheapest(inputs: &[Weighed], keys: &[Key], sides: &[Option<(u64, u64)>], first: usize, most: u64) -> Option<(u64, Vec<usize>)> {
+/// costs `most` or more. With `sooner`, a join on several keys is weighed by what it surely leaves (`at_most`).
+fn cheapest(inputs: &[Weighed], keys: &[Key], sides: &[Option<(u64, u64)>], first: usize, most: u64, sooner: bool) -> Option<(u64, Vec<usize>)> {
     let mut todo: Vec<usize> = (0..inputs.len()).filter(|&i| i != first).collect();
     todo.sort_by_key(|&i| (inputs[i].rows, i));
     let (mut order, mut built, mut mask, mut cost) = (vec![first], inputs[first].clone(), 1u64 << first, 0u64);
     while !todo.is_empty() {
         let steps = todo.iter().enumerate().map(|(at, &i)| (at, joining(keys, sides, mask, i))).filter(|(_, on)| !on.is_empty());
-        let (rows, at, on) = steps.map(|(at, on)| (join_rows(&built, &inputs[todo[at]], &on), at, on)).min_by_key(|&(rows, at, _)| (rows, at))?;
+        let weight = |rows: u64, on: &[Key]| if sooner { (at_most(rows, built.rows, on), on.len() == 1) } else { (rows, false) };
+        let (rows, at, on) = steps.map(|(at, on)| (join_rows(&built, &inputs[todo[at]], &on), at, on)).min_by_key(|(rows, at, on)| (weight(*rows, on), *at))?;
         cost = cost.saturating_add(rows);
         if cost >= most {
             return None;
@@ -3912,7 +4044,7 @@ fn cond(e: &Expr) -> Cond<String> {
 }
 
 /// A value as a number on its column's own scale (dates in days, times in seconds), for spans.
-fn number(v: &datafusion::common::ScalarValue) -> Option<f64> {
+pub(crate) fn number(v: &datafusion::common::ScalarValue) -> Option<f64> {
     use datafusion::common::ScalarValue as V;
     Some(match v {
         V::Int8(Some(x)) => *x as f64,
@@ -3994,6 +4126,7 @@ fn sized(plan: &LogicalPlan, weighed: bool) -> Option<Size> {
             input.cut((input.rows as f64 * kept(&input, &split_conjunction(&f.predicate))).ceil() as u64)
         }
         LogicalPlan::Projection(p) => size(&p.input)?,
+        LogicalPlan::Window(w) if weighed => size(&w.input)?,
         LogicalPlan::SubqueryAlias(a) => size(&a.input)?,
         LogicalPlan::Sort(s) => match (size(&s.input)?, s.fetch) {
             (input, Some(most)) => input.cut(input.rows.min(most as u64)),
@@ -4050,6 +4183,13 @@ mod tests {
         let two = options_in("datafusion.execution.time_zone = Asia/Karachi, x.y=a=b,,nothing");
         assert_eq!(two, [("datafusion.execution.time_zone".to_string(), "Asia/Karachi".to_string()), ("x.y".into(), "a=b".into())]);
         assert!(options_in("").is_empty());
+    }
+
+    /// The three rules that ask each step for its inputs' rows keep the answers while they run (`KeptCounts`).
+    #[test]
+    fn the_rules_that_count_keep_their_counts() {
+        let kept = physical_rules().into_iter().filter(|r| format!("{r:?}").starts_with("KeptCounts(")).map(|r| r.name().to_string()).collect::<Vec<_>>();
+        assert_eq!(kept, ["join_selection", "shared_builds", "EnsureRequirements"]);
     }
 
     /// A time's text given its seconds (`Seconds`) leaves its column the name that text gave it: an answer with no name of its
@@ -4510,7 +4650,7 @@ mod tests {
     /// column's scale in a ROLLUP's children (`rewrite_typed`) keeps the set's own name and answers.
     #[tokio::test]
     async fn a_decimal_product_is_the_same_answer_in_native_integers() {
-        use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int32Array, RecordBatch};
+        use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int16Array, Int32Array, Int64Array, RecordBatch};
         use datafusion::arrow::datatypes::{Field, Schema};
         let dec = |v: Vec<Option<i128>>, p: u8, s: i8| -> ArrayRef { Arc::new(Decimal128Array::from(v).with_precision_and_scale(p, s).unwrap()) };
         let table = |fields: Vec<Field>, columns: Vec<ArrayRef>| RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
@@ -4523,6 +4663,8 @@ mod tests {
                 Field::new("c", DataType::Decimal128(15, 4), false),
                 Field::new("n", DataType::Decimal128(10, 2), false),
                 Field::new("m", DataType::Decimal128(10, 2), false),
+                Field::new("h", DataType::Int16, false),
+                Field::new("q", DataType::Int64, true),
             ],
             vec![
                 Arc::new(Int32Array::from(vec![1, 1, 2, 2, 3])),
@@ -4531,6 +4673,8 @@ mod tests {
                 dec(vec![Some(5_000), Some(12_500), Some(-30_000), Some(1), Some(0)], 15, 4),
                 dec(vec![Some(1_234_567_890), Some(-150), Some(0), Some(5), Some(99)], 10, 2),
                 dec(vec![Some(-150), Some(200), Some(7), Some(5), Some(-99)], 10, 2),
+                Arc::new(Int16Array::from(vec![3, -4, i16::MAX, 0, i16::MIN])),
+                Arc::new(Int64Array::from(vec![Some(3), None, Some(i64::MAX), Some(-7), Some(i64::MIN)])),
             ],
         );
         let u = table(vec![Field::new("x", DataType::Decimal128(31, 4), true)], vec![dec(vec![Some(30_000), Some(-62_500), Some(3_086_419_725_308_500), Some(7)], 31, 4)]);
@@ -4544,6 +4688,11 @@ mod tests {
         }
         assert!(plan_of(&ctx, "SELECT a * b FROM t").await.contains("pondra_multiply"));
         assert!(!plan_of(&plain, "SELECT a * b FROM t").await.contains("pondra_multiply"));
+        // (a whole number is read as it is, with no cast; one cast to another DECIMAL than its type's keeps it)
+        for (sql, call) in [("SELECT q * n FROM t", "pondra_multiply(t.q, t.n)"), ("SELECT n * k FROM t", "pondra_multiply(t.n, t.k)"), ("SELECT CAST(k AS DECIMAL(12, 0)) * n FROM t", "pondra_multiply(CAST(t.k AS Decimal128(12, 0)), t.n)")] {
+            let plan = plan_of(&ctx, sql).await;
+            assert!(plan.contains(call), "{sql}: {call} in {plan}");
+        }
         let same = [
             "SELECT a * b FROM t ORDER BY k, a",
             "SELECT a * 1.5 FROM t ORDER BY k, a",
@@ -4560,6 +4709,9 @@ mod tests {
             "SELECT t.k, u.x FROM t JOIN u ON t.a * t.b = u.x ORDER BY t.k, u.x",
             "SELECT sum(a * b), avg(a * b) FROM t",
             "SELECT n * m FROM t ORDER BY k, a",
+            "SELECT q * b, b * q, k * n, h * a, q * 1.5, 2.25 * h, q * 0.5 * n FROM t ORDER BY k, a",
+            "SELECT sum(q * n), avg(k * a), sum(q * q * n) FROM t WHERE q BETWEEN -1000 AND 1000 AND h * a < 5000",
+            "SELECT CAST(q AS DECIMAL(20, 1)) * n, CAST(k AS DECIMAL(12, 0)) * n, CAST(q AS DECIMAL(20, 0)) * CAST(k AS DECIMAL(10, 0)) FROM t WHERE k < 3 AND q < 9 ORDER BY k, a",
         ];
         for sql in same {
             assert_eq!(answer(&ctx, sql).await, answer(&plain, sql).await, "{sql}: the types, names and answers without the rule");
@@ -4706,54 +4858,41 @@ mod tests {
         }
     }
 
-    /// A session that turns `enable_window_topn` on (it is off in `config`) keeps each partition's top K of a ranking's
-    /// filter as its rows come (`PartitionedTopKExec`), not a sort of them all, and answers as that sort does.
+    /// A filter for a ranking's first K answers as the ranking alone does, whatever a session's `enable_window_topn`: DataFusion's
+    /// rule of that name took the third's filter for the ranking's, gave the second six rows of each `c`, and panicked over the first.
     #[tokio::test]
-    async fn a_rank_filter_keeps_each_partitions_top_k_as_the_rows_come() {
-        let ctx = crate::engine::session(SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+    async fn a_rankings_first_rows_are_its_own_by_no_heap() {
+        let session = || crate::engine::session(SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        let ctx = session();
         ctx.sql("SET datafusion.optimizer.enable_window_topn = true").await.unwrap().collect().await.unwrap();
-        ctx.sql("CREATE TABLE s (c INT, v INT) AS SELECT x % 3, (x * 7) % 11 FROM generate_series(1, 300) AS t(x)").await.unwrap().collect().await.unwrap();
-        let sql = "SELECT c, v, rk FROM (SELECT c, v, rank() OVER (PARTITION BY c ORDER BY v DESC) AS rk FROM s) WHERE rk <= 2 ORDER BY c, v, rk";
-        let text = plan_text(&ctx, sql).await;
-        assert!(text.contains("PartitionedTopKExec"), "{text}");
-        let sorting = crate::engine::session(SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default())); // (`config`'s own: sorted)
-        sorting.register_table("s", ctx.table_provider("s").await.unwrap()).unwrap();
-        assert!(!plan_text(&sorting, sql).await.contains("PartitionedTopKExec"));
-        let rows = |ctx: &datafusion::prelude::SessionContext| { let ctx = ctx.clone(); async move { datafusion::arrow::util::pretty::pretty_format_batches(&ctx.sql(sql).await.unwrap().collect().await.unwrap()).unwrap().to_string() } };
-        assert_eq!(rows(&ctx).await, rows(&sorting).await);
-        // (a step with another function beside the ranking keeps its sort: each function over every row)
-        let beside = "SELECT c, v, rn, nx, n FROM (SELECT c, v, row_number() OVER w AS rn, lead(v) OVER w AS nx, count(*) OVER w AS n FROM s WINDOW w AS (PARTITION BY c ORDER BY v DESC)) WHERE rn <= 2 ORDER BY c, rn";
-        assert!(!plan_text(&ctx, beside).await.contains("PartitionedTopKExec"));
-        let rows = |ctx: &datafusion::prelude::SessionContext| { let ctx = ctx.clone(); async move { datafusion::arrow::util::pretty::pretty_format_batches(&ctx.sql(beside).await.unwrap().collect().await.unwrap()).unwrap().to_string() } };
-        assert_eq!(rows(&ctx).await, rows(&sorting).await);
-        // (a top 0 keeps its sort, and answers no rows: the rule's heaps refuse a K of 0 with an internal error; every
-        // column of the step is kept, as a filter that drops one holds a projection the rule leaves alone)
-        for none in ["SELECT * FROM (SELECT c, v, row_number() OVER (PARTITION BY c ORDER BY v) AS rn FROM s) WHERE rn < 1", "SELECT * FROM (SELECT c, v, row_number() OVER (PARTITION BY c ORDER BY v) AS rn FROM s) WHERE 1 > rn", "SELECT * FROM (SELECT c, v, rank() OVER (PARTITION BY c ORDER BY v) AS rk FROM s) WHERE rk < 1"] {
-            assert!(!plan_text(&ctx, none).await.contains("PartitionedTopKExec"), "{none}");
-            assert_eq!(ctx.sql(none).await.unwrap().collect().await.unwrap().iter().map(|b| b.num_rows()).sum::<usize>(), 0, "{none}");
+        ctx.sql("CREATE TABLE s (c INT, v INT, w INT) AS SELECT x % 3, (x * 7) % 2, x FROM generate_series(1, 300) AS t(x)").await.unwrap().collect().await.unwrap();
+        let rows = async |sql: &str| {
+            assert!(!plan_text(&ctx, sql).await.contains("TopKExec"), "{sql}");
+            ctx.sql(sql).await.unwrap().collect().await.unwrap().iter().map(|b| b.num_rows()).sum::<usize>()
+        };
+        for (ranking, cut, left) in [
+            ("row_number() OVER (PARTITION BY c)", "rk <= 5", 15),
+            ("row_number() OVER (PARTITION BY c, c ORDER BY v, w)", "rk <= 3", 9),
+            ("floor(random())::INT AS r, rank() OVER (PARTITION BY c ORDER BY w)", "r <= 5", 300),
+            ("rank() OVER (PARTITION BY c ORDER BY c)", "rk <= 5", 300),
+            ("rank() OVER (PARTITION BY c ORDER BY v)", "rk <= 2", 150),
+            ("row_number() OVER (PARTITION BY c ORDER BY v)", "1 > rk", 0),
+        ] {
+            assert_eq!(rows(&format!("SELECT * FROM (SELECT c, v, w, {ranking} AS rk FROM s) WHERE {cut}")).await, left, "{ranking}");
         }
     }
 
-    /// A ranking's filter over many partitions answers under a small pool by default: its top K by a sort, which spills.
-    /// With `enable_window_topn` on, each partition's heap costs KBs that never spill, and the pool refuses it: Nexmark's
-    /// q9 view, the winning bid of each of 600,000 auctions, was refused every run (GCP gate 12-20), its rows stale.
+    /// A ranking's filter over many partitions answers under a small pool. With a heap for each partition, KBs that never spill, the
+    /// pool refused it: Nexmark's q9 view, the winning bid of each of 600,000 auctions, was refused every run (GCP gate 12-20).
     #[tokio::test]
     async fn a_ranking_over_many_partitions_answers_under_a_small_pool() {
         // (four threads, each sort holding its 10 MB to merge: the pool fits the sort of 400,000 rows, not 200,000 heaps)
-        let small = || datafusion::execution::runtime_env::RuntimeEnvBuilder::new().with_memory_limit(64 << 20, 1.0).build_arc().unwrap();
-        let four = || SessionConfig::new().with_target_partitions(4);
-        // (the filter keeps every column of the window's step: one that dropped some would hold a projection the rule leaves alone)
+        let small = datafusion::execution::runtime_env::RuntimeEnvBuilder::new().with_memory_limit(64 << 20, 1.0).build_arc().unwrap();
         let sql = "SELECT * FROM (SELECT k, v, row_number() OVER (PARTITION BY k ORDER BY v DESC) AS rn \
                    FROM (SELECT x % 200000 AS k, (x * 7) % 1000 AS v FROM generate_series(1, 400000) AS t(x))) WHERE rn <= 1";
-        let ctx = crate::engine::session(four(), small());
-        assert!(!plan_text(&ctx, sql).await.contains("PartitionedTopKExec"), "sorted by default");
+        let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(4), small);
         let rows = ctx.sql(sql).await.unwrap().collect().await.unwrap();
         assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 200_000, "each partition's first row");
-        let heaps = crate::engine::session(four(), small());
-        heaps.sql("SET datafusion.optimizer.enable_window_topn = true").await.unwrap().collect().await.unwrap();
-        assert!(plan_text(&heaps, sql).await.contains("PartitionedTopKExec"));
-        let refused = heaps.sql(sql).await.unwrap().collect().await.expect_err("its heaps past the pool");
-        assert!(refused.to_string().contains("Resources exhausted"), "{refused}");
     }
 
     /// A query's physical plan as `displayable` shows it (inputs indented).
@@ -4900,7 +5039,7 @@ mod tests {
     /// TPC-DS q64's `cs_ui`, its catalog sales grouped by item, joined to the 72 items of a price and colour: the items'
     /// keys (`GroupOnlyJoined`) go down through the grouping's projection and join to the sales table, which they cut to
     /// fewer rows than the returns joined to it (`SemiJoinDown`'s `cuts`), not over the join of all 1.4 million returns.
-    /// Keys that keep most items stay over the join, as before.
+    /// Keys that keep many items stay over the join, as before, and those of most items are left out.
     #[tokio::test]
     async fn a_few_keys_cut_a_big_table_before_its_join() -> Result<()> {
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -4943,15 +5082,30 @@ mod tests {
         let few = ctx.sql(&sql(1)).await?.into_optimized_plan()?;
         let cut = probed(&few).expect("the items' keys");
         assert!(cut.starts_with("TableScan: sales"), "the cheap items' keys cut the sales before their join:\n{cut}\n{}", few.display_indent());
+        // (and the items under another name)
+        let named = ctx.sql(&sql(1).replace("FROM g, items", "FROM g, items i").replace("i_item AND i_price", "i.i_item AND i.i_price")).await?.into_optimized_plan()?;
+        let cut = probed(&named).expect("the keys of the items by another name");
+        assert!(cut.starts_with("TableScan: sales"), "{cut}\n{}", named.display_indent());
+        let drawn = ctx.sql(&sql(1).replace("FROM g, items", "FROM g, (SELECT * FROM items WHERE random() < 0.5) AS i")).await?.into_optimized_plan()?;
+        assert!(probed(&drawn).is_none(), "half of the items, drawn once: {}", drawn.display_indent());
+        let many = ctx.sql(&sql(45)).await?.into_optimized_plan()?;
+        let over = probed(&many).expect("the items' keys");
+        assert!(over.contains("Inner Join") && over.contains("TableScan: returns"), "keys of many items stay over the join:\n{over}");
+        // (those of most items are read once alone, and so are more keys than there are rows to group)
         let most = ctx.sql(&sql(90)).await?.into_optimized_plan()?;
-        let over = probed(&most).expect("the items' keys");
-        assert!(over.contains("Inner Join") && over.contains("TableScan: returns"), "keys of most items stay over the join:\n{over}");
+        assert!(probed(&most).is_none(), "{}", most.display_indent());
+        let more = ctx.sql("SELECT i_item, n FROM (SELECT i_item, count(*) AS n FROM items GROUP BY i_item) AS g, sales WHERE i_item = s_item AND s_price < 100").await?.into_optimized_plan()?;
+        assert!(probed(&more).is_none(), "{}", more.display_indent());
         // (TPC-DS q14's `cross_items`: of a DISTINCT that shows only items, a year's orders cut the sales before the join with every
         // item, which then only asks which items were sold)
         ctx.register_table("orders", table(1_600_000, &[("o_order", 1_600_000, 1_600_000), ("o_year", 5, 5)]))?;
         let sold = ctx.sql("SELECT DISTINCT i_price FROM sales, items, orders WHERE s_item = i_item AND s_order = o_order AND o_year = 3").await?.into_optimized_plan()?;
         let text = sold.display_indent().to_string();
         assert!(!text.contains("Inner Join") && text.matches("Semi Join").count() == 2, "{text}");
+        // (TPC-DS q25: a year's sales meet their returns, by two keys, before the items' names, which leave every one of them)
+        let named = ctx.sql("SELECT i_price, sum(s_price), sum(r_cash) FROM sales, items, orders, returns WHERE s_order = o_order AND o_year = 3 AND s_item = i_item AND s_item = r_item AND s_order = r_order GROUP BY i_price").await?.into_optimized_plan()?;
+        let text = named.display_indent().to_string();
+        assert!(text.find("TableScan: items") > text.find("TableScan: returns"), "the items are joined last: {text}");
         // (a LIMIT's rows are counted as what it says, over a sort that took it in too)
         for sql in ["SELECT i_item FROM items LIMIT 7", "SELECT i_item FROM items ORDER BY i_price LIMIT 7"] {
             assert_eq!(size(&ctx.sql(sql).await?.into_optimized_plan()?).map(|s| s.rows), Some(7), "{sql}");
@@ -5110,6 +5264,7 @@ mod tests {
             "SELECT p.id, l.n FROM p CROSS JOIN LATERAL (SELECT count(*) AS n FROM c WHERE c.id < p.id) l",         // Correlated, a LATERAL
             "SELECT v FROM (SELECT CASE WHEN id > 1 THEN price ELSE 0.5 END AS v FROM p) q WHERE EXISTS (SELECT 1 FROM c WHERE c.price > q.v)", // Mixed
             "SELECT CAST('2024-01-02' AS DATE) + x AS d FROM a GROUP BY ROLLUP (CAST('2024-01-02' AS DATE) + x)",  // SetMembers
+            "SELECT x FROM a GROUP BY x, 1",                                                                       // SetMembers, a key twice
             "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS e",                                                  // SqlOrder
             "SELECT x FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) v(x) ORDER BY x",                     // SqlOrder, a sort
             "SELECT x FROM (VALUES (1.5), (-0.0), (0.0)) v(x) ORDER BY x",                                         // SqlOrder

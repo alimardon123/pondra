@@ -237,7 +237,10 @@ fn dimensions(out: String) -> String {
     WRONG.replace_all(&out, "expected $1 dimensions, not $2").into_owned()
 }
 
-const POSTGRES_SAYS: &[(&str, &str)] = &[("Scalar subquery returned more than one row", "more than one row returned by a subquery used as an expression")];
+const POSTGRES_SAYS: &[(&str, &str)] = &[
+    ("Scalar subquery returned more than one row", "more than one row returned by a subquery used as an expression"),
+    ("pg_temp, public.", "public."), // (`text::TEMP_FIRST`: a table that isn't there, beside one of the session's own)
+];
 
 /// What a spill that is off says, in the setting a user can change: a page's query pool, `memory_gb`, or a node's `PONDRA_SPILL_GB`.
 #[cfg(target_arch = "wasm32")]
@@ -685,7 +688,9 @@ fn by_words(text: &str) -> &'static str {
         _ if has("inconsistent data length across values list") => "42601", // (a VALUES whose rows differ in width: Postgres says syntax_error too)
         _ if has("must appear in the group by clause") => "42803", // grouping_error (a column beside a GROUP BY: `dialect_fns::hinted`)
         _ if has("aggregate functions are not allowed in the where clause") => "42803", // grouping_error (an aggregate in a WHERE: Postgres's own code)
+        _ if has("aggregate function calls cannot be nested") => "42803", // grouping_error (`sum(sum(x))`: Postgres's own code)
         _ if has("for select distinct, order by expressions") => "42P10", // invalid_column_reference (a key the list doesn't have, in Postgres's words too)
+        _ if has("distinct on expressions must match initial order by") => "42P10", // invalid_column_reference (Postgres's own words and code)
         _ if has("order by column out of bounds") => "42P10", // invalid_column_reference (`ORDER BY 5` past the select list's columns, as Postgres has it)
         _ if has("the window ") && has(" is not defined") => "42704", // undefined_object (`OVER w` with no WINDOW clause)
         _ if has("ambiguous reference to unqualified field") => "42702",                        // ambiguous_column (DataFusion's words: `age` that both sides of a join have)
@@ -1130,6 +1135,7 @@ mod tests {
         assert_eq!(of("something else"), "XX000");
         assert_eq!(of("Aggregate functions are not allowed in the WHERE clause. Consider using HAVING instead"), "42803");
         assert_eq!(of("Order by column out of bounds, specified: 5, max: 2"), "42P10");
+        assert_eq!(of("SELECT DISTINCT ON expressions must match initial ORDER BY expressions"), "42P10");
         assert_eq!(of("Source table contains 2 columns but only 3 names given as column alias"), "42P10");
         assert_eq!(of("Source table contains 2 columns but only 1 names given as column alias"), "42P10");
         assert_eq!(of("table 'names given' not found"), "42P01"); // (a name of the user's own is no word for a code)

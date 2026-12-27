@@ -1,0 +1,237 @@
+---
+title: Coming from Kafka and Flink
+description: Keep your Kafka producers and consumers, read a topic as a table, and write the Flink SQL job as a view. See what Flink has that Pondra does not.
+setup: |
+  DROP MATERIALIZED VIEW IF EXISTS per_minute;
+  DROP MATERIALIZED VIEW IF EXISTS parcels_in;
+  DROP TABLE IF EXISTS parcels;
+---
+
+If you run Kafka for topics and Flink for SQL jobs, Pondra does both in one program. Each node speaks the Kafka
+protocol, so your producers and consumers keep their code. A topic is a table, and a Flink SQL job is a view.
+
+| You know | In Pondra |
+|---|---|
+| a topic | a table with the same name: each record's value is a row |
+| `bootstrap.servers` | the node's `--kafka` port, such as `localhost:9092` |
+| a topic from another cluster, read by a job | `ATTACH 'kafka://…' AS k (TYPE kafka)`, then a view over `k.topic` |
+| one job's SQL, from source to sink | a materialized view, read with `SELECT` |
+| partitions | one per topic: the log is one ordered sequence |
+
+## Point producers at Pondra
+
+Make the table first. Its columns are the fields of each record's JSON value. The producer below is your
+code, with one line changed: the address of the cluster becomes the node's Kafka port.
+
+```sql
+-- One row per parcel sent: its value's fields go into these columns, its key into _key
+CREATE TABLE parcels (
+  parcel  VARCHAR,
+  carrier VARCHAR,
+  grams   BIGINT,
+  sent_at TIMESTAMP,
+  _key    VARCHAR
+);
+```
+
+```python
+import json
+
+from confluent_kafka import Producer
+
+# Was: "bootstrap.servers": "kafka-1:9092", the address of the cluster
+producer = Producer(
+    {"bootstrap.servers": "localhost:9092", "enable.idempotence": True}
+)
+
+# Five parcels, with the time each was sent
+rows = [
+    ("p1", "ups", 120, "2026-09-29 10:00:05"),
+    ("p2", "dhl", 300, "2026-09-29 10:00:40"),
+    ("p3", "ups", 80, "2026-09-29 10:01:10"),
+    ("p4", "ups", 50, "2026-09-29 10:01:30"),
+    ("p5", "dhl", 500, "2026-09-29 10:02:20"),
+]
+for parcel, carrier, grams, sent_at in rows:
+    record = dict(parcel=parcel, carrier=carrier, grams=grams, sent_at=sent_at)
+    producer.produce("parcels", key=parcel, value=json.dumps(record))
+
+# Wait until the node has acknowledged them: the rows are in the table
+producer.flush(10)
+```
+
+Consumers keep working as they are ([Kafka guide](/pondra/guides/kafka/#read-it-with-a-consumer)).
+
+## Read a topic as a table
+
+A topic on another cluster, or on this node's own port, is a table. Attach it, then make a view over it. The
+view reads each record once and keeps its rows current:
+
+```sql
+-- This node's own Kafka port, attached as k
+ATTACH 'kafka://localhost:9092' AS k (TYPE kafka);
+
+-- The parcels from the topic, with their fields as columns
+CREATE MATERIALIZED VIEW parcels_in WITH (start = 'earliest') AS
+SELECT json_get_str(value, 'parcel') AS parcel,
+  json_get_str(value, 'carrier') AS carrier,
+  json_get_int(value, 'grams') AS grams,
+  CAST(json_get_str(value, 'sent_at') AS TIMESTAMP) AS sent_at
+FROM k.parcels;
+```
+
+The view fills in the background, so this waits until it has all five parcels:
+
+```python
+import time
+
+import pondra
+
+# Connect to the node on this machine
+db = pondra.connect("http://localhost:8080")
+
+# Wait until the view has the five parcels
+while db.sql("SELECT count(*) AS n FROM parcels_in").rows()[0]["n"] < 5:
+    time.sleep(0.2)
+```
+
+`start = 'earliest'` reads from the first record. Without it, the view reads only what comes next. A cluster
+with a sign-in needs a secret, as the [Kafka guide](/pondra/guides/kafka/#feed-a-table-from-another-kafka) shows.
+
+## A Flink job as a view
+
+A Flink job reads a source table and writes to a sink, and its `INSERT` runs for as long as the job lives. This one counts the parcels sent each minute, by carrier:
+
+```sql norun
+-- The topic as a table, with the time each parcel was sent
+CREATE TABLE parcels (
+  parcel  STRING,
+  carrier STRING,
+  grams   BIGINT,
+  sent_at TIMESTAMP(3),
+  WATERMARK FOR sent_at AS sent_at - INTERVAL '10' SECOND
+) WITH (
+  'connector' = 'kafka',
+  'topic' = 'parcels',
+  'properties.bootstrap.servers' = 'localhost:9092',
+  'properties.group.id' = 'per-minute',
+  'scan.startup.mode' = 'earliest-offset',
+  'format' = 'json'
+);
+
+-- Where the counts go: printed to the job's log
+CREATE TABLE per_minute (
+  window_start TIMESTAMP(3),
+  window_end   TIMESTAMP(3),
+  carrier      STRING,
+  parcels      BIGINT
+) WITH (
+  'connector' = 'print'
+);
+
+-- Each minute and carrier, counted once the minute is over
+INSERT INTO per_minute
+SELECT window_start, window_end, carrier, COUNT(*) AS parcels
+FROM TABLE(
+  TUMBLE(TABLE parcels, DESCRIPTOR(sent_at), INTERVAL '1' MINUTE))
+GROUP BY window_start, window_end, carrier;
+```
+
+The same job in Pondra is a view over the feed. It keeps each minute once the newest time has passed its end:
+
+```sql
+-- Parcels per minute and carrier, each minute kept once it is over
+CREATE MATERIALIZED VIEW per_minute AS
+SELECT date_bin(INTERVAL '1 minute', sent_at) AS minute,
+  carrier,
+  count(*) AS parcels
+FROM parcels_in
+GROUP BY 1, 2
+EMIT FINAL;
+```
+
+There is no sink or job to start. The view fills in the background, so this waits for its three rows first:
+
+```python
+# Wait until the minutes that are over are in the view
+while db.sql("SELECT count(*) AS n FROM per_minute").rows()[0]["n"] < 3:
+    time.sleep(0.2)
+
+# Read them
+db.sql("SELECT minute, carrier, parcels FROM per_minute ORDER BY 1, 2").show()
+```
+
+```text
++---------------------+---------+---------+
+| minute              | carrier | parcels |
++---------------------+---------+---------+
+| 2026-09-29T10:00:00 | dhl     | 1       |
+| 2026-09-29T10:00:00 | ups     | 1       |
+| 2026-09-29T10:01:00 | ups     | 2       |
++---------------------+---------+---------+
+```
+
+The 10:02 minute is still open, so it isn't in the view yet. The [windows guide](/pondra/guides/windows/)
+covers `EMIT FINAL`.
+
+| Flink | In Pondra |
+|---|---|
+| `'connector' = 'kafka'` table, read by a job | `ATTACH 'kafka://…' AS k (TYPE kafka)` and a view over `k.topic` |
+| `'scan.startup.mode' = 'earliest-offset'` | `WITH (start = 'earliest')` |
+| `'connector' = 'print'` sink, and `INSERT INTO` it | a view, read with `SELECT` |
+| `TUMBLE(TABLE t, DESCRIPTOR(ts), size)` | `date_bin(size, ts)` in `GROUP BY`, with `EMIT FINAL` |
+| `HOP(TABLE t, DESCRIPTOR(ts), slide, size)` | `HOP(ts, slide, size)` in `GROUP BY`, with `EMIT FINAL` |
+| `WATERMARK FOR ts AS ts - INTERVAL '10' SECOND` | `WITH (lateness = '10 seconds')` |
+
+## Windows and late rows
+
+A late row is one whose minute was kept before it came. Flink's `WATERMARK` line and Pondra's `lateness` both
+take the newest time and subtract a delay. This view has no `lateness`, so a late row only shows in a counter.
+A parcel sent at 10:00:59 arrives after the 10:00 minute was kept:
+
+```sql
+-- A parcel whose minute was kept already
+INSERT INTO parcels VALUES
+  ('p6', 'ups', 70, '2026-09-29 10:00:59', 'p6');
+```
+
+```python
+late = "SELECT name, late_rows FROM pondra.flows WHERE name = 'per_minute'"
+
+# Wait until the view has seen the late row, then show its count
+while not db.sql(late).rows()[0]["late_rows"]:
+    time.sleep(0.2)
+db.sql(late).show()
+```
+
+```text
++------------+-----------+
+| name       | late_rows |
++------------+-----------+
+| per_minute | 1         |
++------------+-----------+
+```
+
+The view keeps the minute it had, and `pondra.flows` counts the late rows. To let them count, give the view a
+`lateness`, as the [windows guide](/pondra/guides/windows/#late-rows) shows. Check Flink's docs for its late records.
+
+## What Flink has that Pondra does not
+
+- **Timers and process functions.** Flink runs code when a time passes. Pondra has no timers.
+- **Top-N by event time.** Flink keeps the top rows as time moves. Pondra keeps a top ten as a query, not by event time.
+- **A watermark per partition.** Flink tracks each partition's time. Pondra has one watermark per source table.
+- **Very large keyed state, across many machines.** Flink is proven on thousands of machines. Pondra's biggest
+  measured cluster is three.
+- **Exactly-once into Kafka.** Flink's sinks commit with Kafka transactions. Pondra refuses them.
+- **DataStream APIs and connectors.** Flink has them in Java, Scala and Python. Pondra has SQL, Python,
+  JavaScript and the Kafka protocol.
+
+Pondra has patterns in rows (`MATCH_RECOGNIZE`, as Flink's CEP library does), and no cluster, checkpoints or
+Kafka to run beside it. The [comparison with Flink](/pondra/concepts/compared/#flink) says which fits your job.
+
+## Related
+
+- [Take rows from Kafka clients](/pondra/guides/kafka/): producers, consumers, the feed and the token sign-in.
+- [Count in time windows](/pondra/guides/windows/): fixed, sliding and session windows, with late rows.
+- [Keep a view current](/pondra/guides/views/): how a view is kept, and when it may be behind.
+- [Row patterns](/pondra/sql/row-patterns/): `MATCH_RECOGNIZE`, for what Flink's CEP library does.

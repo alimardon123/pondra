@@ -175,9 +175,10 @@ def where_it_waits(pid, e):
     for n in NODES:
         if n.p.poll() is None:
             # (a query, and a change that needs the lake's lock at its leader: which of the two still go through)
+            owner = {"x-pondra-owner": n.env["PONDRA_OWNER_KEY"]} if n.env.get("PONDRA_OWNER_KEY") else None  # (a node that answers its program only)
             for ask in ("SELECT pid, state, query FROM pg_stat_activity", "CREATE OR REPLACE VIEW where_it_waits AS SELECT 1 AS one"):
                 try:
-                    answer = call(n.port, "POST", "/sql", ask.encode(), timeout=5)
+                    answer = call(n.port, "POST", "/sql", ask.encode(), timeout=5, headers=owner)
                 except Exception as why:
                     answer = f"no answer: {why}"
                 out.append(f"node :{n.port}, asked {ask}: {str(answer)[:1000]}")
@@ -2210,7 +2211,9 @@ def compacting():
     outside the lake's lock and takes it only to swap the files in (`tier::maintain`, R1b): before, every COMMIT, UPDATE,
     COPY and DDL waited out the whole compaction under the round's lock. A compaction that starts beside them plans on the
     background's share of the partitions (`pace::partitions`, R1c), so they keep about 3/4 of the cores. A commit's median
-    beside it stays within 10% of its median alone (or 5 ms), and no commit beside it waits half the compaction (or 1 s;
+    beside it stays within 10% of its median alone (or 5 ms), but for what the disk's own syncs take longer meanwhile
+    (`synced`: a round of 20 s takes 0.9 s now, all of it writing, and a CI runner's disk put 6 to 30 ms on the median of the 15 to 18
+    commits beside it, 2.7 and 3.1 ms where the disk keeps up), and no commit beside it waits half the compaction (or 1 s;
     the wait it guards against was all of it, one commit held for the whole round: a tenth failed now and then on a CI
     runner, whose disk once held one commit 2.7 s of a 20.5 s round, #1254). Not its p99: on a folder lake the compaction's files and the
     catalog's WAL share one disk, and a commit's sync waits behind the compaction's writes there now and then. A CI
@@ -2233,7 +2236,7 @@ def compacting():
     for g in range(7):  # (seven generations, no run of 4 among them: the table compacts at its eighth, `tier::merge`)
         fill(g, sizes[g])
         call(A.port, "POST", "/tier", timeout=600)
-    stop, times, wrong = threading.Event(), {"commit": [], "point": [], "dashboard": []}, []
+    stop, times, wrong = threading.Event(), {"commit": [], "point": [], "dashboard": [], "disk": []}, []
     want = q("SELECT g, count(*) AS n, sum(x) AS s FROM d GROUP BY g ORDER BY g")
 
     def timed(kind, statement, check=None, gap=0.02):
@@ -2248,7 +2251,24 @@ def compacting():
                 wrong.append((kind, str(got)[:200]))
             time.sleep(gap)
 
-    threads = [
+    def synced():
+        """What a folder lake's disk takes for a commit's syncs: a small new file, and then its folder."""
+        beside, n = tempfile.mkdtemp(prefix="pondra-"), 0
+        folder = os.open(beside, os.O_RDONLY)
+        while not stop.is_set():
+            t, n = time.time(), n + 1
+            with open(os.path.join(beside, str(n)), "wb") as f:
+                f.write(b"x" * 1000)
+                f.flush()
+                os.fsync(f.fileno())
+            os.fsync(folder)
+            times["disk"].append((t, (time.time() - t) * 1000))
+            time.sleep(0.02)
+        os.close(folder)
+        shutil.rmtree(beside, ignore_errors=True)
+
+    threads = [] if A.s3 else [threading.Thread(target=synced, daemon=True)]
+    threads += [
         threading.Thread(target=timed, args=("commit", lambda: "UPDATE s SET n = n + 1 WHERE id = 1", lambda a: isinstance(a, dict) and a.get("rows") == 1), daemon=True),
         threading.Thread(target=timed, args=("point", lambda: f"SELECT v FROM k WHERE id = {random.randrange(1, N)}", lambda a: len(a) == 1), daemon=True),
         threading.Thread(target=timed, args=("dashboard", lambda: f"SELECT g, count(*) AS n, sum(x) AS s FROM d GROUP BY g ORDER BY g -- {uuid.uuid4()}", lambda a: a == want, 0.1), daemon=True),
@@ -2270,10 +2290,11 @@ def compacting():
     alone = {k: [ms for t, ms in v if t < began - 0.5] for k, v in times.items()}
     beside = {k: [ms for t, ms in v if began <= t <= ended] for k, v in times.items()}
     said = {k: f"{k} p50 {p(alone[k], 0.5):.1f}/{p(beside[k], 0.5):.1f} ms, p99 {p(alone[k], 0.99):.1f}/{p(beside[k], 0.99):.1f} ms ({len(alone[k])}/{len(beside[k])})" for k in times}
+    disk = 0 if A.s3 else max(0, p(beside["disk"], 0.5) - p(alone["disk"], 0.5))
     checks = {
         "every answer is right, and the table reads right after its compaction": not wrong and rows == N + 1000,
         "the compaction ran as paced work beside them": compacted > 0,
-        "a commit's median beside a big compaction stays within 10% of its median alone (or 5 ms)": p(beside["commit"], 0.5) <= max(1.1 * p(alone["commit"], 0.5), p(alone["commit"], 0.5) + 5),
+        "a commit's median beside a big compaction stays within 10% of its median alone (or 5 ms), but for the disk's own wait": p(beside["commit"], 0.5) - disk <= max(1.1 * p(alone["commit"], 0.5), p(alone["commit"], 0.5) + 5),
         "no commit beside it waits half the compaction (or 1 s)": max(beside["commit"], default=0) < max(1000, (ended - began) * 500),
         "key lookups' and the dashboard's p99s beside it stay within 2x (or 50 ms)": all(p(beside[k], 0.99) <= max(2 * p(alone[k], 0.99), p(alone[k], 0.99) + 50) for k in ("point", "dashboard")),
     }
@@ -4014,6 +4035,29 @@ def outbox():
     return f"outbox: a transaction's events reach Kafka only at COMMIT, never at ROLLBACK, both tables or neither through kill -9, a group's offset holds the log: all {len(checks)} checks pass"
 
 
+def lacked(port, q):
+    """A name the table has no column for is refused by /append (JSON, Arrow, Python's client), and nothing of its batch is written;
+    `ignore_unknown` leaves it out (ADR-177)."""
+    import pyarrow as pa
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "python"))
+    import pondra
+    db = pondra.connect(f"http://127.0.0.1:{port}")
+    q("CREATE TABLE lacks (id BIGINT, amount BIGINT, s STRUCT<a BIGINT>)")
+    typo, deep, good = {"id": 2, "amuont": 5}, {"id": 3, "s": {"a": 1, "b": 2}}, {"id": 1, "amount": 5, "s": {"a": 1}}
+    forms = {"JSON": lambda rows: rows, "Arrow": pondra.client._arrow}  # (every row's keys: pyarrow's own `from_pylist` reads the first's)
+    said = {(form, name): _raises_text(lambda: db.append("lacks", of([good, {**good, **row}])))
+            for form, of in forms.items() for name, row in (("amuont", typo), ("b", deep))}
+    checks = {f"{form}: {name} is refused": f'column or field "{name}" of relation "lacks" does not exist' in str(e) and "ignore_unknown=true" in str(e) or e
+              for (form, name), e in said.items()}
+    checks["nothing of a refused batch is written"] = q("SELECT count(*) AS n FROM lacks")[0]["n"] == 0
+    for of in forms.values():
+        db.append("lacks", of([typo, deep]), ignore_unknown=True)
+    checks["ignore_unknown leaves the name out"] = q("SELECT id, amount, s FROM lacks ORDER BY id") == [{"id": 2}, {"id": 2}, {"id": 3, "s": {"a": 1}}, {"id": 3, "s": {"a": 1}}]
+    db.write_table("uneven", [{"a": 1}, {"a": 2, "b": 3}])
+    checks["rows of dicts make every column any of them names"] = q("SELECT a, b FROM uneven ORDER BY a") == [{"a": 1}, {"a": 2, "b": 3}]
+    return checks
+
+
 def alter():
     """ALTER TABLE … ADD COLUMN under load: producers keep writing the old columns while a column
     is added; old rows (log and Parquet) read it as null, new ones carry it; keyed tables, views,
@@ -4058,6 +4102,7 @@ def alter():
         "lookup": call(A.port, "GET", "/lookup/users/1")[0].get("email") == "ann@x.io",
         "IF NOT EXISTS": again == {"table": "users", "unchanged": True},
         "a clash is refused": _raises(lambda: q("ALTER TABLE users ADD COLUMN name VARCHAR")),
+        **lacked(A.port, q),
     }
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import open_check
@@ -6341,6 +6386,8 @@ def flight():
         read_token_refused = False
     except (fl.FlightUnauthenticatedError, fl.FlightUnauthorizedError):  # (signed in, not allowed: unauthorized)
         read_token_refused = True
+    q("CREATE TABLE fewer (user VARCHAR, amount BIGINT)")
+    lacking = str(_raises_text(lambda: put(["fewer"], [batch(0)])))
     sql_ticket = fl.Ticket(json.dumps({"sql": "SELECT user, sum(amount) AS s FROM ev GROUP BY user ORDER BY user"}))
     by_user = client.do_get(sql_ticket, options=opts("r")).read_all()
     info = client.get_flight_info(fl.FlightDescriptor.for_command(json.dumps({"sql": "SELECT count(*) AS n FROM ev"})), opts("r"))
@@ -6387,6 +6434,7 @@ def flight():
         "a retried stream is applied once": len(again) == 10 and all(a["duplicate"] for a in again) and after_retry == {"n": 10000, "s": 1000 * sum(range(10))},
         "DoPut to a follower": len(via_follower) == 1 and not via_follower[0]["duplicate"],
         "a read token can't write": read_token_refused,
+        "a column the table lacks is refused, and nothing is written (ADR-177)": 'column "ts" of relation "fewer" does not exist' in lacking and q("SELECT count(*) AS n FROM fewer") == [{"n": 0}] or lacking,
         "DoGet SQL": by_user.num_rows == 10 and by_user.column_names == ["user", "s"],
         "GetFlightInfo + DoGet": info.schema.names == ["n"] and via_info == [{"n": 11000}],
         "ListFlights": "ev" in listed,
@@ -7612,8 +7660,8 @@ def streams():
 def columns():
     """The rest of ALTER TABLE (ADR-022): RENAME COLUMN, DROP COLUMN, a dropped name added again,
     ALTER COLUMN … TYPE (widening), while rows stream into two nodes and tiering runs; a writer
-    still using a renamed column's old name has it left out, never taken for the column now stored
-    under it. Against a model: every node, a query spread over three nodes, a bulk INSERT, UPDATE,
+    still using a renamed column's old name is refused, or has it left out with `ignore_unknown` (ADR-177), and is
+    never taken for the column now stored under it. Against a model: every node, a query spread over three nodes, a bulk INSERT, UPDATE,
     a keyed table and its lookups, Delta and Iceberg readers; the table renamed and back. Refused:
     key and partition columns, columns a view reads, narrowing."""
     lake = new_lake()
@@ -7623,7 +7671,7 @@ def columns():
     q("CREATE TABLE events (id BIGINT, user VARCHAR, amount INT, note VARCHAR)")
     model, now = {}, {"total": "amount", "note": "note", "big": False}  # (the names writers use now)
     pause, paused, stop, seq = threading.Event(), threading.Event(), threading.Event(), [0]
-    def send(port, names=None, n=50):
+    def send(port, names=None, n=50, how=""):
         names = names or now
         seq[0] += 1
         rows = []
@@ -7636,7 +7684,7 @@ def columns():
             rows.append(json.dumps(r) + "\n")
             # (an old name is left out: its column reads null)
             model[i] = {"total": v if names["total"] == now["total"] else None, "note": r.get(now["note"]) if names["note"] == now["note"] and now["note"] else None}
-        call(port, "POST", f"/append/events?producer=p&seq={seq[0]}", "".join(rows).encode())
+        call(port, "POST", f"/append/events?producer=p&seq={seq[0]}{how}", "".join(rows).encode())
     def produce():
         k = 0
         while not stop.is_set():
@@ -7652,7 +7700,8 @@ def columns():
     time.sleep(1.5)
     alter("ALTER TABLE events RENAME COLUMN amount TO total", ["id", "user", "total", "note"])
     now["total"] = "total"
-    send(ports[0], {"total": "amount", "note": "note", "big": False})  # (a writer from before the rename)
+    old_name = _raises_text(lambda: call(ports[0], "POST", "/append/events", b'{"id": 0, "amount": 1}\n'))  # (a writer from before the rename)
+    send(ports[0], {"total": "amount", "note": "note", "big": False}, how="&ignore_unknown=true")
     pause.clear(); time.sleep(1.2)
     alter("ALTER TABLE events DROP COLUMN note", ["id", "user", "total"])
     now["note"] = None
@@ -7684,6 +7733,7 @@ def columns():
     q("CREATE TABLE clicks (user VARCHAR, ts TIMESTAMP) WITH (partition_by = 'day(ts)')")
     q("CREATE MATERIALIZED VIEW per_user AS SELECT user, count(*) AS n FROM clicks GROUP BY user")
     refused = {
+        "a renamed column's old name": 'column "amount" of relation "events" does not exist' in old_name,
         "a key column": _raises(lambda: q("ALTER TABLE users DROP COLUMN id")),
         "narrowing to a text too short": _raises(lambda: q("ALTER TABLE events ALTER COLUMN total TYPE VARCHAR(1)")),
         "a column a view reads": _raises(lambda: q("ALTER TABLE clicks RENAME COLUMN user TO who")),
@@ -10259,6 +10309,12 @@ def followers():
     [x.kill() for x in (lead, fol)]
     checks["a node just started reads what it made through its leader: three CREATE TABLE … AS of a file, and a CREATE TABLE, its INSERT and a count"] = \
         made == [{"rows": 3000}] * 3 and plain[2] == [{"n": 2}]
+    q("CREATE TABLE widens (id BIGINT)")
+    for i in range(10):  # (a column the follower may not have heard of yet: `Writer::as_now`)
+        q(f"ALTER TABLE widens ADD COLUMN c{i} BIGINT")
+        call(A.port + 1, "POST", "/append/widens", json.dumps({"id": i, f"c{i}": 1}).encode())
+    checks["a column just added on the leader takes the rows a follower is sent for it"] = \
+        q("SELECT " + " + ".join(f"count(c{i})" for i in range(10)) + " AS n FROM widens") == [{"n": 10}]
     io = {"s3.endpoint": os.environ.get("AWS_ENDPOINT"), "s3.access-key-id": os.environ.get("AWS_ACCESS_KEY_ID"), "s3.secret-access-key": os.environ.get("AWS_SECRET_ACCESS_KEY"),
           "s3.region": os.environ.get("AWS_REGION", "auto"), "py-io-impl": "pyiceberg.io.fsspec.FsspecFileIO"} if A.s3 else {}
     cat = load_catalog("pondra", type="rest", uri=f"http://127.0.0.1:{A.port + 1}", **io)  # (the follower)
@@ -10311,6 +10367,7 @@ def followers():
     until(lambda: _try(lambda: cat.load_table("default.src")) is not None, True, 30)
     cat.load_table("default.src").append(pa.table({"id": pa.array([11, 12], pa.int64()), "v": ["iceberg", "iceberg"]}))
     task = until(lambda: q("SELECT count(*) AS n, sum(id) AS s FROM dst"), [{"n": 12, "s": 78}], 20)
+    q("CHECKPOINT")  # (as above: the bulk rows still in the log are in no file, so a DELETE of one of them changes nothing and is refused nothing)
     refused = _raises_text(lambda: cat.load_table("default.src").delete("id = 1"))
     checks["a streaming task takes a bulk INSERT's rows and PyIceberg's; a change it can't follow is refused by name"] = task == [{"n": 12, "s": 78}] \
         and "task copy_src" in refused and q("SELECT count(*) AS n FROM src") == [{"n": 12}]
@@ -10322,13 +10379,13 @@ def followers():
     q("INSERT INTO orders SELECT value, value * 1.0 FROM generate_series(51, 60)")
     pairs = until(lambda: q("SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM paid"), [{"n": 35, "lo": 26, "hi": 60}], 20)
     checks["a stream join pairs the rows bulk INSERTs wrote on either side, each pair once"] = pairs == [{"n": 35, "lo": 26, "hi": 60}]
-    [x.kill() for x in (a, b)]
     ok = all(checks.values())
     print(json.dumps({"followers": checks, "ok": ok}, indent=1))
     if not ok:
-        print(json.dumps({"made": made, "plain": plain}, default=str))  # (before the next, whose `want()` asks a node killed above)
-        print(json.dumps({"appended": appended, "versions": versions, "files": files[:3], "deleted": deleted, "want": want(), "kinds": sorted(kinds), "state": len(state), "kafka": [len(got), got[:3], got[-3:]],
+        print(json.dumps({"made": made, "plain": plain, "appended": appended, "versions": versions, "files": files[:3], "deleted": deleted, "want": want(), "kinds": sorted(kinds), "state": len(state), "kafka": [len(got), got[:3], got[-3:]],
                           "task": task, "refused": refused[:300], "pairs": pairs}, default=str))
+    [x.kill() for x in (a, b)]
+    if not ok:
         sys.exit(1)
     return f"followers: file commits followed as the log's rows are (views, the change feed, Kafka, tasks, a stream join): all {len(checks)} checks pass"
 
@@ -14419,12 +14476,12 @@ def _users_every_door_errors(checks, port, passwords):
         finally:
             c.close()
 
-    project = json.dumps({"files": {"pondra.toml": '[project]\nname = "doors"\n', "tests/trips.sql": trips + "\n"}})
+    project = json.dumps({"files": {"pondra.toml": '[project]\nname = "doors"\n', "tests/trips.sql": grouped + "\n"}})  # (a test only reads: no CALL)
     doors = {"HTTP /sql": lambda u: http_(u, trips), "Postgres": pg, "Flight": flight, "MCP": mcp,
              "a script's handler": lambda u: http_(u, f"BEGIN {trips}; EXCEPTION WHEN OTHERS THEN SELECT $error AS e; END"),
              "an apply's test": lambda u: http_(u, project, "/test", "application/json"), "a live query": live}
     said = {door: {u: text(lambda: f(u)) for u in (ann, boss)} for door, f in doors.items()}
-    marker = {door: "hidden_marker_f" if door == "a live query" else "hidden_marker_p" for door in doors}
+    marker = {door: "hidden_marker_f" if door in ("a live query", "an apply's test") else "hidden_marker_p" for door in doors}
     cut = {door: "line 3" in s[ann] and marker[door] not in s[ann] and marker[door] in s[boss] for door, s in said.items()}
     checks["one Python routine's error through every door is worded for its door's caller: ann's names line 3 without its text, boss's quotes it, at HTTP, Postgres, Flight, MCP, a script's handler, an apply's test and a live query (M8, S27)"] = \
         all(cut.values())
@@ -21256,8 +21313,8 @@ def begin():
     def same_code(k):
         with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
             try:
-                c.execute(f"INSERT INTO gc_unique VALUES ({k}, 'one')")
                 barrier.wait(timeout=60)
+                c.execute(f"INSERT INTO gc_unique VALUES ({k}, 'one')")  # (the value is one transaction's: the others wait for its end)
                 c.commit()
                 ends.append("ok")
             except psycopg.errors.UniqueViolation:
@@ -21266,7 +21323,7 @@ def begin():
                 c.rollback(); ends.append(str(e)[:200])
     ts = [threading.Thread(target=same_code, args=(k,)) for k in range(8)]
     [t.start() for t in ts]; [t.join() for t in ts]
-    checks["group commit: 8 transactions giving one UNIQUE value under 8 keys commit at once: one commits, 7 are 23505"] = \
+    checks["group commit: 8 transactions give one UNIQUE value under 8 keys at once: one commits, 7 are 23505"] = \
         sorted(ends) == ["23505"] * 7 + ["ok"] and q("SELECT count(*) AS n FROM gc_unique") == [{"n": 1}]
     # Python: with con.transaction().
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
@@ -22173,9 +22230,9 @@ def begin():
     want_idx = lambda n: sorted([f"{n['m']}_email_idx", f"{n['m']}_named", f"{n['m']}_pkey", f"{n['p']}_a_idx"])
     def t11_ok(d):
         r, n = t11[d]["r"], t11[d]["n"]
-        return r["own_inside"] == [f"{n['m']}_pkey"] and r["other_before"] == ([], []) and r["other_after"] == (want_idx(n), sorted([n["m"], n["p"]])) \
+        return r["own_inside"] == want_idx(n) and r["other_before"] == ([], []) and r["other_after"] == (want_idx(n), sorted([n["m"], n["p"]])) \
             and r["rows"] == (["x"], [1])
-    checks["CREATE INDEX in a transaction takes effect at COMMIT (T11, leader and follower): a migration's tables and indexes (SERIAL, an unnamed and a named index, rows) are one commit: another session sees neither until COMMIT, and after it both are there, with their rows; the transaction's own catalog listing shows its index from COMMIT, as the docs say"] = \
+    checks["CREATE INDEX in a transaction takes effect at COMMIT (T11, leader and follower): a migration's tables and indexes (SERIAL, an unnamed and a named index, rows) are one commit: another session sees neither until COMMIT, and after it both are there, with their rows; the transaction's own catalog listing shows them meanwhile"] = \
         all(t11_ok(d) for d in ("leader", "follower"))
     checks["… ROLLBACK leaves no table and no index, and the lake's table count goes back"] = \
         all(t11[d]["r"]["rolled"] == ([], []) and t11[d]["r"]["rolled_count"] for d in ("leader", "follower"))
@@ -23031,7 +23088,7 @@ def round7():
 
 def waits():
     """ADR-067 (transactions that wait): READ COMMITTED is the default, and a write locks the rows it
-    changes on the leader until its transaction ends. Checked: SHOW says what runs, and SERIALIZABLE is
+    changes on the leader until its transaction ends, whatever its table is (ADR-173). Checked: SHOW says what runs, and SERIALIZABLE is
     refused by name; a write waits for another transaction's keyed row and append row, and writers
     queued for one row are served first come, first served; a READ COMMITTED statement reads a commit
     made after BEGIN, a REPEATABLE READ one doesn't; two transactions each waiting for the other's row:
@@ -23157,6 +23214,83 @@ def waits():
     waiting = th.is_alive()
     c1.execute("COMMIT"); th.join(30); c2.execute("COMMIT")
     checks["an append row: the same wait, by its _row_id, and the balance left: 1000 + 5 + 5"] = waiting and w["code"] == "ok" and bal(4) == 1010
+
+    # A held row is waited for whatever its table is, in a transaction and outside one, through the leader and a follower (ADR-173):
+    # one with a UNIQUE, one with no key. The holder read it FOR UPDATE and writes what it worked out from that; the other's change
+    # comes after it, so neither is lost. All at once, a table each; a change under a lock_timeout is 55P03.
+    held_rows = {}
+    def beside(made, door, port, inside):
+        t, a, b = f"held_{len(made)}_{door}_{int(inside)}", pg(), pg(port)
+        a.execute(f"CREATE TABLE {t} ({made})"); a.execute(f"INSERT INTO {t} VALUES (1, 'a', 100), (2, 'b', 100)")
+        a.execute("BEGIN")
+        v = a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE").fetchone()[0]
+        b.execute("SET lock_timeout = '200ms'"); timed = code(b, f"UPDATE {t} SET v = v - 50 WHERE id = 1"); b.execute("SET lock_timeout = 0")
+        free = code(b, f"UPDATE {t} SET v = v + 1 WHERE id = 2")
+        if inside:
+            b.execute("BEGIN")
+        th, w = in_thread(b, f"UPDATE {t} SET v = v - 50 WHERE id = 1")
+        time.sleep(0.5)
+        waiting = th.is_alive()
+        a.execute(f"UPDATE {t} SET v = {v - 10} WHERE id = 1"); ends = [code(a, "COMMIT")]
+        th.join(30)
+        ends += [code(b, "COMMIT")] if inside else []
+        held_rows[(made, door, inside)] = (timed, free, waiting, w.get("code"), set(ends), [r[0] for r in a.execute(f"SELECT v FROM {t} ORDER BY id").fetchall()])
+    ths = [threading.Thread(target=beside, args=(made, door, port, inside)) for made in ("id BIGINT PRIMARY KEY, u TEXT UNIQUE, v BIGINT", "id BIGINT, u TEXT UNIQUE, v BIGINT", "id BIGINT, u TEXT, v BIGINT")
+           for door, port in (("leader", pga), ("follower", pgb)) for inside in (False, True)]
+    [t.start() for t in ths]; [t.join(60) for t in ths]
+    info["held_rows"] = {" / ".join(map(str, k)): str(v) for k, v in held_rows.items()}
+    checks["a row held FOR UPDATE is waited for whatever its table is (a UNIQUE, no key), by an UPDATE in a transaction and outside one, on the leader and a follower: no update is lost, another row's goes in at once, and lock_timeout is 55P03"] = \
+        len(held_rows) == 12 and all(v == ("55P03", "ok", True, "ok", {"ok"}, [40, 101]) for v in held_rows.values())
+
+    # Two that give a UNIQUE one new value: the second waits at its INSERT, is refused there (23505, which a savepoint takes back:
+    # Django's get_or_create in one transaction) once the first commits, and goes in where that rolls back (ADR-174).
+    given = {}
+    def gives(made, door, port, inside, end):
+        t, a, b = f"given_{len(made)}_{door}_{int(inside)}_{end}".lower(), pg(), pg(port)
+        a.execute(f"CREATE TABLE {t} ({made})"); a.execute(f"INSERT INTO {t} (id, u) VALUES (1, 'there')")
+        a.execute("BEGIN"); a.execute(f"INSERT INTO {t} (id, u) VALUES (2, 'new')")
+        if inside:
+            b.execute("BEGIN"); b.execute("SAVEPOINT s")
+        there = code(b, f"INSERT INTO {t} (id, u) VALUES (3, 'there')")
+        if inside:
+            b.execute("ROLLBACK TO s")
+        th, w = in_thread(b, f"INSERT INTO {t} (id, u) VALUES (4, 'new')")
+        time.sleep(0.5)
+        waiting = th.is_alive()
+        a.execute(end)
+        th.join(30)
+        if inside and w.get("code") != "ok":
+            b.execute("ROLLBACK TO s")
+        found = [r[0] for r in b.execute(f"SELECT id FROM {t} WHERE u = 'new'").fetchall()]
+        given[(made, door, inside, end)] = (there, waiting, w.get("code"), found, code(b, "COMMIT") if inside else "ok")
+    ths = [threading.Thread(target=gives, args=(made, door, port, inside, end)) for made in ("id BIGINT PRIMARY KEY, u TEXT UNIQUE", "id BIGINT, u TEXT UNIQUE") for door, port in (("leader", pga), ("follower", pgb))
+           for inside in (False, True) for end in ("COMMIT", "ROLLBACK")]
+    [t.start() for t in ths]; [t.join(60) for t in ths]
+    info["given"] = {" / ".join(map(str, k)): str(v) for k, v in given.items()}
+    checks["a new value of a UNIQUE is waited for, on the leader and a follower, in a transaction and outside one: refused at its statement once the other commits (a savepoint takes it back and reads the row), in where that rolls back; a value that is there is refused at once"] = \
+        len(given) == 16 and all(v == ("23505", True, *(("23505", [2]) if k[3] == "COMMIT" else ("ok", [4])), "ok") for k, v in given.items())
+
+    # A lock no kept row was changed under is let go of before its transaction ends, on the leader and through a follower (ADR-184): of
+    # a row that a DO NOTHING finds there, and of what was locked since a savepoint that ROLLBACK TO goes back to.
+    c1.execute("CREATE TABLE kept (id BIGINT PRIMARY KEY, v BIGINT)")
+    c1.execute("INSERT INTO kept VALUES (1, 0), (2, 0), (3, 0)")
+    locked = lambda c: [code(c, f"SELECT v FROM kept WHERE id = {i} FOR UPDATE NOWAIT") for i in (1, 2, 3)]
+    went = {}
+    for door, port, other in (("leader", pga, pgb), ("follower", pgb, pga)):
+        with pg(port) as h, pg(other) as o:
+            h.execute("BEGIN")
+            h.execute("INSERT INTO kept VALUES (1, 9) ON CONFLICT DO NOTHING")
+            h.execute("UPDATE kept SET v = v + 1 WHERE id = 2")
+            h.execute("SAVEPOINT p")
+            h.execute("UPDATE kept SET v = v + 1 WHERE id IN (2, 3)")
+            before = locked(o)
+            refused = code(h, "INSERT INTO kept VALUES (1, 9)")
+            h.execute("ROLLBACK TO p")
+            went[door] = (before, refused, locked(o))
+            h.execute("COMMIT")
+    checks["ROLLBACK TO a savepoint lets go of the rows locked since, a refused INSERT's too, and a DO NOTHING keeps no lock on a row that is there, on the leader and a follower"] = \
+        set(map(str, went.values())) == {str((["ok", "55P03", "55P03"], "23505", ["ok", "55P03", "ok"]))} and q("SELECT sum(v) AS n FROM kept")[0]["n"] == 2
+    info["let go"] = went
 
     # What a statement reads: READ COMMITTED reads what committed after BEGIN; REPEATABLE READ doesn't.
     c1.execute("BEGIN")
@@ -23395,11 +23529,31 @@ def waits():
     c1.execute("COMMIT")
     checks["SELECT … FOR UPDATE NOWAIT: a row another transaction holds is refused at once (55P03)"] = nowait == "55P03" and nowait_secs < 1
 
-    c2.execute("BEGIN")
-    skip_in = code(c2, "SELECT balance FROM accounts WHERE id = 19 FOR UPDATE SKIP LOCKED")
-    c2.execute("ROLLBACK")
-    skip_out = code(c2, "SELECT balance FROM accounts WHERE id = 19 FOR UPDATE SKIP LOCKED")
-    checks["SKIP LOCKED is refused by name (0A000), in a transaction and outside one"] = skip_in == "0A000" and skip_out == "0A000"
+    # SKIP LOCKED (ADR-166, invariant 646): the leader and a follower pass over a row held on the leader, and of six workers on
+    # the two nodes each job goes to one, by the statement a job queue sends.
+    c1.execute("BEGIN"); c1.execute("SELECT balance FROM accounts WHERE id = 18 FOR UPDATE")
+    skips = "SELECT id FROM accounts WHERE id IN (18, 19) ORDER BY id FOR UPDATE SKIP LOCKED"
+    passed_over = [c.execute(skips).fetchall() for c in (c2, pg(pgb))]
+    c1.execute("ROLLBACK")
+    checks["SELECT … FOR UPDATE SKIP LOCKED passes over a row another transaction holds, on the leader and through a follower"] = passed_over == [[(19,)]] * 2
+    q("CREATE TABLE queued (id BIGINT PRIMARY KEY, state TEXT DEFAULT 'new', tries INT DEFAULT 0)")
+    q("INSERT INTO queued (id) SELECT value FROM range(1, 121)")
+    took = []
+
+    def works(port):
+        c = pg(port)
+        while got := c.execute("WITH next AS MATERIALIZED (SELECT id FROM queued WHERE state = %s ORDER BY id LIMIT 4 FOR UPDATE SKIP LOCKED) "
+                               "UPDATE queued AS j SET state = 'on', tries = j.tries + 1 FROM next WHERE j.id = next.id RETURNING j.id", ("new",)).fetchall():
+            took.extend(r[0] for r in got)
+    crew = [threading.Thread(target=works, args=(port,)) for port in (pga, pgb) * 3]
+    for th in crew:
+        th.start()
+    for th in crew:
+        th.join()
+    left = q("SELECT state, tries, count(*) AS n FROM queued GROUP BY state, tries")
+    info["jobs taken"], info["jobs left"] = len(took), left
+    checks["a queue's workers on both nodes take each of 120 jobs once (WITH … FOR UPDATE SKIP LOCKED, then UPDATE … RETURNING)"] = \
+        sorted(took) == list(range(1, 121)) and left == [{"state": "on", "tries": 1, "n": 120}]
 
     # Shared advisory locks and LISTEN/NOTIFY are Postgres's, not built here yet: a migration tool sends them first, so each is refused
     # by name (0A000, with the feature's words in the message), in a transaction of its own and outside one.
@@ -23444,7 +23598,7 @@ def waits():
     checks["FOR NO KEY UPDATE and FOR KEY SHARE take the same lock here (exclusive, unlike Postgres's shared key lock): a NOWAIT of either is 55P03"] = no_key == "55P03" and key_share == "55P03"
 
     refused_shapes = []
-    for stmt in ("SELECT a.balance FROM accounts a JOIN prices p ON true WHERE a.id = 24 FOR UPDATE",
+    for stmt in ("SELECT a.balance FROM accounts a JOIN prices p ON true WHERE a.id = 24 GROUP BY a.balance FOR UPDATE",
                  "SELECT count(*) FROM accounts WHERE id = 24 GROUP BY id FOR UPDATE",
                  "SELECT DISTINCT balance FROM accounts WHERE id = 24 FOR UPDATE"):
         c2.execute("BEGIN")
@@ -23455,7 +23609,7 @@ def waits():
     sub_shape = code(c2, "SELECT balance FROM accounts WHERE id IN (SELECT id FROM accounts WHERE id = 24) FOR UPDATE")
     c2.execute("ROLLBACK")
     info["refused_shapes"] = refused_shapes + [sub_shape]
-    checks["SELECT … FOR UPDATE over a join, GROUP BY or DISTINCT is refused by name (0A000); a WHERE subquery runs"] = refused_shapes == ["0A000"] * 3 and sub_shape == "ok"
+    checks["SELECT … FOR UPDATE over a GROUP BY or DISTINCT is refused by name (0A000); a WHERE subquery runs"] = refused_shapes == ["0A000"] * 3 and sub_shape == "ok"
 
     orm = psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake")  # (not autocommit: psycopg opens each transaction)
     before25 = bal(25)
@@ -26981,7 +27135,9 @@ def extensions():
         checks["a node without PONDRA_ALLOW_UNSIGNED_EXTENSIONS runs no extension another node installed (0A000)"] = "0A000" in e and "PONDRA_ALLOW_UNSIGNED_EXTENSIONS" in e
         # (a clause is read on the node asked, before its write goes to the leader: a leader that may load no extension still writes it)
         q(f"SET ack = 'durable'; INSTALL sessions FROM '{fixtures}/sessions-0.1.wasm'")  # (in the bucket: every node is killed next)
-        for n in nodes:
+        # (the leader last: killed first, on a busy machine another node leads before it is killed too, and as that one never starts
+        # again the next two wait for its term to end, longer than a statement is held: 503, CI 12-26)
+        for n in reversed(nodes):
             n.kill()
         nodes[0] = Node(lake, A.port, env={k: v for k, v in env.items() if k != "PONDRA_ALLOW_UNSIGNED_EXTENSIONS"}, admin_token="a", read_token="rtok").start()
         nodes[1] = Node(lake, A.port + 1, env=env, admin_token="a", read_token="rtok").start()
@@ -27663,8 +27819,8 @@ def uuids():
     INSERT … SELECT, UPDATE, POST /append, the Postgres port, `pondra sql`) refuses what isn't a uuid ('nope', a
     digit short) with 22P02, writing nothing, and takes a canonical value and reads it back. SQL reads the other
     spellings Postgres takes (upper case, braces, no hyphens) as it does: written into a uuid column, the canonical
-    form is kept, and compared with one, `id = 'A0EE…'` finds the row (a key lookup too); so does the Postgres port's
-    COPY, while POST /append, a loading door of Pondra's own, refuses them. CREATE TABLE … AS keeps a uuid column one. Casts normalize upper case and refuse 'nope' (CAST is 22P02, TRY_CAST NULL); uuidv7() is version
+    form is kept, and compared with one, `id = 'A0EE…'` finds the row (a key lookup too); so do the Postgres port's
+    COPY and POST /append. CREATE TABLE … AS keeps a uuid column one. Casts normalize upper case and refuse 'nope' (CAST is 22P02, TRY_CAST NULL); uuidv7() is version
     7, distinct and time-ordered (its first 48 bits are the Unix milliseconds); pg_typeof says 'uuid' over HTTP and
     the Postgres port. The Postgres port sends uuid columns as Postgres's uuid (oid 2950), so psycopg returns
     uuid.UUID (text, binary, RETURNING, DECLARE and named cursors) and takes them as parameters; asyncpg and
@@ -27787,17 +27943,12 @@ def uuids():
                 refused = attempt(b)
                 if not refused or snap() != before:
                     failed[f"{door} {b}"] = refused
-        for spell in SPELLED:  # (a loading door takes the column's own form only)
-            before = snap()
-            b = spell(fresh())
-            if not attempts["POST /append"](b) or snap() != before:
-                failed[f"POST /append {b}"] = False
         info["refusals that failed (door and value: refused)"] = failed
         return not failed
 
     def spelled_as_postgres():
         """Each SQL door writes another spelling as the canonical form, compares it as one, and leaves text alone."""
-        ids = {door: fresh() for door in ("INSERT", "INSERT … SELECT", "Postgres INSERT", "pondra sql INSERT", "UPDATE", "Postgres UPDATE", "pondra sql UPDATE")}
+        ids = {door: fresh() for door in ("INSERT", "INSERT … SELECT", "Postgres INSERT", "pondra sql INSERT", "UPDATE", "Postgres UPDATE", "pondra sql UPDATE", "POST /append")}
         sent = {}
         for i, (door, u) in enumerate(ids.items()):
             s = SPELLED[i % len(SPELLED)](u)
@@ -27810,6 +27961,8 @@ def uuids():
                 sent[door] = pg_write(f"INSERT INTO u (id, name) VALUES ('{s}', '{name}')") is None
             elif door == "pondra sql INSERT":
                 sent[door] = cli_ok(f"INSERT INTO u (id, name) VALUES ('{s}', '{name}')")
+            elif door == "POST /append":
+                sent[door] = err(f'{{"id": "{s}", "name": "{name}"}}\n', "/append/u")[0] == 200
             else:  # an UPDATE: a row of its own first, then its ref set the other way
                 q(f"INSERT INTO u (id, name) VALUES ('{fresh()}', '{name}')")
                 stmt = f"UPDATE u SET ref = '{s}' WHERE name = '{name}'"
@@ -28087,10 +28240,10 @@ def uuids():
         q("CREATE TABLE u (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), name VARCHAR, ref UUID)")
         check("DEFAULT gen_random_uuid() as PRIMARY KEY: two INSERTed rows get two distinct version-4 ids", default_ids)
         check("what isn't a uuid ('nope', a digit short) is refused 22P02 by every write door, and nothing is written: "
-              "INSERT, INSERT … SELECT, UPDATE, POST /append, Postgres, pondra sql; POST /append refuses the other spellings too", refused_everywhere)
+              "INSERT, INSERT … SELECT, UPDATE, POST /append, Postgres, pondra sql", refused_everywhere)
         check("every write door takes a canonical uuid and the rows read back with their ids and refs", accepted_everywhere)
-        check("SQL reads upper case, braces and no hyphens as Postgres does: written canonical by every SQL door (INSERT, "
-              "INSERT … SELECT, UPDATE, Postgres, pondra sql), found by id = 'A0EE…' (HTTP, Postgres) and by id = $1 sent so (HTTP's params; "
+        check("SQL reads upper case, braces and no hyphens as Postgres does: written canonical by every door (INSERT, "
+              "INSERT … SELECT, UPDATE, Postgres, pondra sql, POST /append), found by id = 'A0EE…' (HTTP, Postgres) and by id = $1 sent so (HTTP's params; "
               "'nope' finds no row, as written in), text left alone", spelled_as_postgres)
         check("COPY FROM STDIN reads them as Postgres's does ('nope' refused 22P02); CREATE TABLE … AS SELECT keeps its uuid columns "
               "(psycopg gets uuid.UUID, 'nope' refused, SHOW CREATE says UUID)", copy_and_ctas)
@@ -28931,7 +29084,11 @@ def jsons():
         ported = [pg_same(f"{name}, the port", port_cells(as_text(sql)), name) for name, sql in queries]
         ported.append(pg_same("to_json and row_to_json per row, the port", port_cells(
             "SELECT id, (to_json(t))::text, (row_to_json(t))::text FROM (SELECT id, name, doc FROM d_json) t ORDER BY id"), "ROWS"))
-        return all(http) and all(ported)
+        # (an item with no name of its own is keyed as the door heads its column: at the port as Postgres does)
+        unnamed = "SELECT json_agg(t) AS v FROM (SELECT upper(name), id + 1 FROM d_json WHERE id = 1) t"
+        keyed = [json.loads(q(unnamed)[0]["v"]), json.loads(port_cells(as_text(unnamed))[0][0])]  # (HTTP heads it with its text)
+        info["json_agg of a subquery whose items have no names, over HTTP and the port"] = keyed
+        return all(http) and all(ported) and keyed == [[{"upper(name)": "ANN", "id + 1": 2}], [{"upper": "ANN", "?column?": 2}]]
 
     def wholes_typed():
         """psycopg hands json_agg's answer over as a list typed json (114); the port names the columns as Postgres does."""
@@ -29065,14 +29222,13 @@ def jsons():
         return all(http) and all(ported)
 
     def wholes_refusals():
-        """A whole row Pondra can't make is refused by name with its SQLSTATE, over HTTP and the port: a subquery's item with no name
-        (Postgres answers it, keyed 'upper'), a file's columns, DISTINCT over json (42883) and a json key (22023)."""
+        """A whole row Pondra can't make is refused by name with its SQLSTATE, over HTTP and the port: a file's columns, DISTINCT over
+        json (42883) and a json key (22023)."""
         import tempfile
         csv_path = os.path.join(tempfile.mkdtemp(prefix="pondra-csv-"), "wholes.csv")
         with open(csv_path, "w") as f:
             f.write("id,name\n1,ann\n")
-        cases = [("SELECT json_agg(t) FROM (SELECT upper(name) FROM d_json) t", "0A000", "needs a name for each of t's columns: give upper(name) an alias"),
-                 (f"SELECT json_agg(f) FROM read_csv('{csv_path}') f", "0A000", "needs f's columns: name them"),
+        cases = [(f"SELECT json_agg(f) FROM read_csv('{csv_path}') f", "0A000", "needs f's columns: name them"),
                  ("SELECT json_agg(DISTINCT doc) FROM d_json", "42883", None),
                  ("SELECT json_object_agg(doc, name) FROM d_json", "22023", None)]
         http, port = [], []
@@ -29080,7 +29236,7 @@ def jsons():
             status, got, body = err(sql)
             http.append(got == code and (words is None or words in body))
             port.append(port_error(sql) == code)
-        info["refusals: HTTP's SQLSTATE and the port's, per case (0A000 file, unnamed item; 42883; 22023)"] = [http, port]
+        info["refusals: HTTP's SQLSTATE and the port's, per case (0A000 file; 42883; 22023)"] = [http, port]
         return all(http) and all(port)
 
     def wholes_spread():
@@ -29586,7 +29742,7 @@ def jsons():
         check("a jsonb column with keys out of order and a duplicate key, nested by json_build_object, json_agg and jsonb_build_object, prints as jsonb does", wholes_jsonb)
         check("a jsonb column holds jsonb's text from every door (VALUES, SELECT, an append, COPY, UPDATE, a transaction): DISTINCT and GROUP BY count as Postgres 16 does", jdoor_doors)
         check("a maker in a WHERE clause and in a scalar subquery answers Postgres 16's rows, over HTTP and the port", wholes_nested)
-        check("a whole row Pondra can't make is refused by name: 0A000 for an unnamed item and a file's columns, 42883 for DISTINCT over json, 22023 for a json key", wholes_refusals)
+        check("a whole row Pondra can't make is refused by name: 0A000 for a file's columns, 42883 for DISTINCT over json, 22023 for a json key", wholes_refusals)
         check("json_agg over 3,000 rows in seven groups, on three nodes (spread=1) and one (spread=0): equal to each other and to Postgres 16's text", wholes_spread)
         check("a materialized view of json_agg(v ORDER BY v) GROUP BY k is filled, then answers what the query answers after an INSERT and after an UPDATE", wholes_materialized)
         check("setup: p (three parents) and c (four children, an orphan, a NULL document)", padding_setup)
@@ -31055,11 +31211,17 @@ def whole_rules():
             "CHECK": pg_err(ca, "CREATE TABLE z (a BIGINT, CHECK (sum(a) > 0))"),
             "outside": pg_err(ca, "CREATE TABLE z2 (a BIGINT, EXPECT (sum(a) > a))"),
             "DISTINCT": pg_err(ca, "CREATE TABLE z3 (a BIGINT, EXPECT (count(DISTINCT a) > 0))"),
-            "type": pg_err(ca, "CREATE TABLE w (a INT, EXPECT (sum(a) > 0))") or pg_err(ca, "ALTER TABLE w ALTER COLUMN a TYPE BIGINT"),
         }
-    info["refused"] = refused
-    checks["refused in Postgres's codes: a keyed table's (0A000), an aggregate in a CHECK (42803), a column outside an aggregate (42803), count(DISTINCT) (0A000), a type change of a column one reads (0A000)"] = \
-        refused == {"keyed": "0A000", "CHECK": "42803", "outside": "42803", "DISTINCT": "0A000", "type": "0A000"}
+        info["refused"] = refused
+        checks["refused in Postgres's codes: a keyed table's (0A000), an aggregate in a CHECK (42803), a column outside an aggregate (42803), count(DISTINCT) (0A000)"] = \
+            refused == {"keyed": "0A000", "CHECK": "42803", "outside": "42803", "DISTINCT": "0A000"}
+        # (a type change of a column one reads writes the rows again: its totals start at them, in the column's new type)
+        retyped = [pg_err(ca, s) for s in ("CREATE TABLE w (a INT, CONSTRAINT below EXPECT (sum(a) < 3000000000))", "INSERT INTO w VALUES (5)", "ALTER TABLE w ALTER COLUMN a TYPE BIGINT")]
+        for s in ("SELECT 1", "INSERT INTO w VALUES (3000000000)", "UPDATE w SET a = a - 6 WHERE a = 5", "DELETE FROM w WHERE a > 5"):
+            retyped.append(pg_err(ca, s) if s.startswith("SELECT") else pg_err(ca, s) or of("w").get("below"))
+    info["retyped"] = retyped
+    checks["a type change of a column a whole-table rule reads: its totals start at the rows as they are then, and follow the writes after, past the old type's range"] = \
+        retyped == [None] * 4 + [False, True, True]
     # Step 9 Q1b-3: a materialized view's whole-table rules, kept as its rows come and go: a row view (its filling brings the
     # rows there; a row its CHECK leaves out counts for nothing) and a row view over a join (a write to the joined table
     # takes rows out of it and puts them back). After every step each rule holds as the same condition over the view says,
@@ -31134,11 +31296,12 @@ def whole_rules():
     q("CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER")
     for s in ["CREATE USER ann PASSWORD 'ann-password-1'", "CREATE USER bob PASSWORD 'bob-password-1'", "GRANT SELECT (id) ON t TO ann", "GRANT SELECT ON t TO bob"]:
         ask(boss, s)
+    ask(boss, "ALTER TABLE t ADD CONSTRAINT ids EXPECT (max(id) > 0)")  # (the one that reads no column but ann's)
     seen_bob = ask(bob, "SELECT rule, failed_rows, holds FROM pondra.checks WHERE object = 't' ORDER BY rule")
     seen_ann = ask(ann, "SELECT rule, holds FROM pondra.checks WHERE object = 't' ORDER BY rule")
     info["seen"] = {"bob": seen_bob, "ann": seen_ann}
-    checks["a reader of the whole table sees whether a whole-table rule holds; a reader of part of it, the rule but not that"] = \
-        norm(seen_bob) == now and isinstance(seen_ann, list) and [{"rule": r["rule"], "holds": r.get("holds")} for r in seen_ann] == [{"rule": r["rule"], "holds": None} for r in now]
+    checks["a reader of the whole table sees whether a whole-table rule holds; a reader of some of its columns, the rules that name no other column, but not that"] = \
+        norm(seen_bob) == sorted(now + [{"rule": "ids", "failed_rows": None, "holds": True}], key=lambda r: r["rule"]) and seen_ann == [{"rule": "ids"}]
     # (what they cost: COPY of 1,000,000 rows into a table with a whole-table rule against one without; best of two each)
     data = "".join(f"{i}\t{i % 1000000}\n" for i in range(1_000_000)).encode()
     took = {"plain": [], "whole": []}
@@ -38674,7 +38837,7 @@ def friendly():
     checks["TRY_CONVERT(INT, a column): refused by name, TRY_CAST named (SQL Server and MySQL put CONVERT's type on either side), 0A000"] = hd2 == "0A000" and "TRY_CAST(x AS type)" in body2
     checks["MySQL's TIMESTAMPDIFF: refused by name (whole units in MySQL, boundaries in Snowflake), date_diff named, 42883"] = st == 404 and hd == "42883" and "date_diff('hour', ts, ts)" in body
     # (11-01 audit L1, M6, M7: each refusal with its SQLSTATE, never XX000)
-    coded = {"SELECT TOP 10 PERCENT id FROM t": "0A000", "SELECT id FROM t FETCH FIRST 10 PERCENT ROWS ONLY": "0A000", "SELECT TOP 2 id FROM t LIMIT 3": "42601",
+    coded = {"SELECT TOP 101 PERCENT id FROM t": "22003", "SELECT id FROM t FETCH FIRST 2 ROWS WITH TIES": "42601", "SELECT TOP 2 id FROM t LIMIT 3": "42601",
              "SELECT string_agg(g, ',' ORDER BY id) WITHIN GROUP (ORDER BY id) AS s FROM t": "42601", "SELECT DATEDIFF(week, ts, ts) AS w FROM t": "22023",
              "SELECT strftime(ts, '%F') AS f FROM t": "22023", "UPSERT INTO t VALUES (1)": "0A000", "SELECT DATE_FORMAT(ts, '%Y %u') AS f FROM t": "22023",
              # (other databases' statements for what Pondra writes otherwise: `dialect_stmts.rs`)
@@ -38688,7 +38851,7 @@ def friendly():
         r = c.getresponse()
         r.read()
         got_codes[q_] = (r.status, r.getheader("x-pondra-sqlstate"))
-    checks["refused with their codes: TOP … PERCENT and FETCH … PERCENT 0A000, TOP with LIMIT and two ORDER BYs of WITHIN GROUP 42601, DATEDIFF(week, …) and a code DuckDB hasn't (%F) 22023"] = \
+    checks["refused with their codes: a share past 100% 22003, WITH TIES without ORDER BY, TOP with LIMIT and two ORDER BYs of WITHIN GROUP 42601, DATEDIFF(week, …) and a code DuckDB hasn't (%F) 22023"] = \
         all(st_ != 200 and hd_ == coded[q_] for q_, (st_, hd_) in got_codes.items())
     if not checks[list(checks)[-1]]:
         failed["coded refusals"] = got_codes
@@ -38788,8 +38951,7 @@ def friendly():
     share = [count("SELECT count(*) AS n FROM t USING SAMPLE 10%"), count("SELECT count(*) AS n FROM (SELECT * FROM t TABLESAMPLE SYSTEM (10)) s"),
              count("SELECT count(*) AS n FROM (SELECT * FROM t TABLESAMPLE (5 ROWS)) s")]
     checks["USING SAMPLE n ROWS / n%, TABLESAMPLE (n) / (n ROWS): samples of those sizes (TABLESAMPLE was ignored)"] = len(ids) == 7 and ids <= set(range(2000)) and 100 < share[0] < 320 and 100 < share[1] < 320 and share[2] == 5
-    refused = [_raises_text(lambda q=q: sql(A.port, q)) for q in ("SELECT id FROM t FETCH FIRST 10 PERCENT ROWS ONLY", "SELECT max_by(id, x) OVER (ORDER BY id) FROM t")]
-    checks["refused by name: FETCH … PERCENT, max_by(…) OVER (ORDER BY …)"] = "PERCENT" in refused[0] and "first_value" in refused[1]
+    checks["refused by name: max_by(…) OVER (ORDER BY …)"] = "first_value" in _raises_text(lambda: sql(A.port, "SELECT max_by(id, x) OVER (ORDER BY id) FROM t"))
     # json_extract with a column as its path: g names the key ('a' reads an object, 'b' and 'c' find none), JSON compared as parsed
     jp = "SELECT id, json_extract(j, g) AS v FROM t ORDER BY id LIMIT 20"
     (jcn, jgot), (jdn, jwant) = ours(jp), theirs(jp)
@@ -38895,11 +39057,11 @@ def friendly():
     files.shutdown()
     files.server_close()
     shutil.rmtree(pq_dir, ignore_errors=True)
-    # the docs name the built-in names extension.rs has, each one (sql/index.mdx)
+    # the docs name the built-in names extension.rs has, each one (sql/install.mdx)
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
     built = re.findall(r'\("([a-z_]+)", "', open(os.path.join(root, "src", "extension.rs")).read().split("const BUILT_IN")[1].split("];")[0])
-    docs = open(os.path.join(root, "site", "src", "content", "docs", "sql", "index.mdx")).read().split("DuckDB scripts that begin with")[1].split("## The reference")[0]
-    checks["sql/index.mdx names every built-in extension in extension.rs"] = len(built) > 0 and all(f"`{n}`" in docs for n in built)
+    docs = open(os.path.join(root, "site", "src", "content", "docs", "sql", "install.mdx")).read().split("\n### DuckDB's names\n")[1].split("\n### ")[0]
+    checks["sql/install.mdx names every built-in extension in extension.rs"] = len(built) > 0 and all(f"`{n}`" in docs for n in built)
     for n in nodes:
         n.kill()
     ok = all(checks.values())
