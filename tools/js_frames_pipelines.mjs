@@ -35,6 +35,7 @@ const PIPELINES = [
   ["group_by: sum mean min max count n_unique len", (o) => o.groupBy("user").agg(
     col("qty").sum().alias("s"), col("price").mean().alias("m"), col("price").min().alias("lo"), col("price").max().alias("hi"),
     col("qty").count().alias("c"), col("item").nUnique().alias("items"), len())],
+  ["select: count n_unique len, of no rows", (o) => o.filter(col("qty").gt(1000)).select(col("qty").count().alias("c"), col("item").nUnique().alias("items"), len())],
   ["group_by two keys, std and var", (o) => o.groupBy("user", "item").agg(col("price").std().alias("sd"), col("price").var().alias("v"))],
   ["sort desc (nulls first) + limit", (o) => o.sort("price", "id", { descending: [true, false] }).limit(15), true],
   ["sort nulls_last, then filter and select (the sort kept)", (o) => o.sort("qty", "id", { nullsLast: true }).filter(col("price").gt(20)).select("id", "qty").head(20), true],
