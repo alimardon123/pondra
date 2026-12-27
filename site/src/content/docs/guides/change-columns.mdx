@@ -1,0 +1,233 @@
+---
+title: Change a table's columns
+description: Add, rename, move, retype and drop columns while rows keep arriving, without copying the table.
+setup: |
+  DROP VIEW IF EXISTS warm;
+  DROP TABLE IF EXISTS readings PURGE;
+  CREATE TABLE readings (sensor VARCHAR, value INT, note VARCHAR);
+  INSERT INTO readings VALUES
+    ('s1', 20, 'first'),
+    ('s2', 21, 'second'),
+    ('s3', 26, 'third')
+after:
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`ALTER TABLE` changes a table's columns while rows keep arriving. A rename, a move or a widening change writes no row,
+and a new column reads as `NULL` in the rows already there. [ALTER TABLE](/pondra/sql/alter-table/) lists every change.
+
+| You have | Use |
+|---|---|
+| a new field for the rows there are | [Add a column](#add-a-column) |
+| a name, or a place in the list, that is wrong | [Rename or move one](#rename-or-move-one) |
+| a value that no longer fits its type | [Change a type](#change-a-type) |
+| a field that nothing reads any more | [Drop one](#drop-one) |
+
+The examples start from three sensor readings:
+
+```sql
+-- Each reading has a sensor, a value and a note
+SELECT * FROM readings ORDER BY sensor;
+```
+
+```text
++--------+-------+--------+
+| sensor | value | note   |
++--------+-------+--------+
+| s1     | 20    | first  |
+| s2     | 21    | second |
+| s3     | 26    | third  |
++--------+-------+--------+
+```
+
+<Connect />
+
+## Add a column
+
+`ADD COLUMN` adds a column last, or `FIRST`, or `AFTER` a column you name. The rows already there read it as `NULL`,
+unless the column has a `DEFAULT`, which gives each of them its value.
+
+**When to use it:** a new field, such as the unit of each reading, that the rows you already have don't fill in.
+
+<Ways sql={`-- Each reading gets a unit column
+ALTER TABLE readings ADD COLUMN unit VARCHAR`} then={`-- The rows, with the new column empty for them
+SELECT *
+FROM readings
+ORDER BY sensor`} />
+
+```text
++--------+-------+--------+------+
+| sensor | value | note   | unit |
++--------+-------+--------+------+
+| s1     | 20    | first  |      |
+| s2     | 21    | second |      |
+| s3     | 26    | third  |      |
++--------+-------+--------+------+
+```
+
+## Rename or move one
+
+`RENAME COLUMN` gives a column a new name. The column's key, rules and grants follow it.
+
+**When to use it:** a name that no longer says what the column holds.
+
+<Ways sql={`-- The value is in degrees Celsius
+ALTER TABLE readings RENAME COLUMN value TO celsius`} then={`-- The rows, under the new name
+SELECT *
+FROM readings
+ORDER BY sensor`} />
+
+```text
++--------+---------+--------+
+| sensor | celsius | note   |
++--------+---------+--------+
+| s1     | 20      | first  |
+| s2     | 21      | second |
+| s3     | 26      | third  |
++--------+---------+--------+
+```
+
+`ALTER COLUMN … FIRST` lists a column first, and `AFTER` lists it right after another column. Only the order of the
+columns changes. No row is rewritten, and `SELECT *` lists the columns in the new order.
+
+<Ways ours sql={`-- The note sits right after the sensor
+ALTER TABLE readings ALTER COLUMN note AFTER sensor`} then={`-- Every column, in the new order
+SELECT *
+FROM readings
+ORDER BY sensor`} />
+
+```text
++--------+--------+-------+
+| sensor | note   | value |
++--------+--------+-------+
+| s1     | first  | 20    |
+| s2     | second | 21    |
+| s3     | third  | 26    |
++--------+--------+-------+
+```
+
+## Change a type
+
+`ALTER COLUMN … TYPE` gives a column another type. A change that widens it, such as `INT` to `BIGINT`, writes no row.
+Any other change writes each value again, cast to the new type.
+
+**When to use it:** a number that has grown past its type, such as a count that is now too big for an `INT`.
+
+<Ways sql={`-- Values may now go past the INT range
+ALTER TABLE readings ALTER COLUMN value TYPE BIGINT`} then={`-- The same values, now as big integers
+SELECT sensor, value
+FROM readings
+ORDER BY sensor`} />
+
+```text
++--------+-------+
+| sensor | value |
++--------+-------+
+| s1     | 20    |
+| s2     | 21    |
+| s3     | 26    |
++--------+-------+
+```
+
+A change that doesn't widen the type writes each row again. `USING` says how to work out the new value from the old one:
+
+```sql
+-- Each value becomes text, with its unit after it
+ALTER TABLE readings ALTER COLUMN value TYPE VARCHAR USING value || ' C';
+
+-- The values, as text now
+SELECT sensor, value FROM readings ORDER BY sensor;
+```
+
+```text
++--------+-------+
+| sensor | value |
++--------+-------+
+| s1     | 20 C  |
+| s2     | 21 C  |
+| s3     | 26 C  |
++--------+-------+
+```
+
+## Drop one
+
+`DROP COLUMN` removes a column and the values in it. `IF EXISTS` does nothing when the column isn't there.
+
+**When to use it:** a field that nothing reads any more.
+
+<Ways sql={`-- The notes are no longer kept
+ALTER TABLE readings DROP COLUMN note`} then={`-- The rows, without the note
+SELECT *
+FROM readings
+ORDER BY sensor`} />
+
+```text
++--------+-------+
+| sensor | value |
++--------+-------+
+| s1     | 20    |
+| s2     | 21    |
+| s3     | 26    |
++--------+-------+
+```
+
+## What happens to views
+
+A view that names a column stops that column from being dropped or retyped. A view that doesn't name it doesn't stop the
+change. When a view names the column, drop the view or change it first.
+
+```sql
+-- The warm readings, which name sensor and value
+CREATE VIEW warm AS
+SELECT sensor, value
+FROM readings
+WHERE value > 20;
+
+-- The view does not name the note, so the note can go
+ALTER TABLE readings DROP COLUMN note;
+
+-- The view still reads the warm rows
+SELECT * FROM warm ORDER BY sensor;
+```
+
+```text
++--------+-------+
+| sensor | value |
++--------+-------+
+| s2     | 21    |
+| s3     | 26    |
++--------+-------+
+```
+
+Dropping `value` is refused, since the view names it. The error has the SQLSTATE `2BP01`:
+
+```python
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# The view warm names value, so it can't go
+try:
+    db.sql("ALTER TABLE readings DROP COLUMN value")
+except pondra.PondraError as e:
+    print("refused:", e.sqlstate)
+```
+
+```text
+refused: 2BP01
+```
+
+## Good to know
+
+- A change that writes every row again is one commit. A write to the table meanwhile refuses it with `40001`: run it again.
+- `ADD COLUMN … NOT NULL` with no `DEFAULT` is refused with `23502` while the table has rows, since they would have no value.
+- Inside a transaction, a `ROLLBACK` undoes a new column and its values too, so a migration that fails halfway leaves nothing.
+
+## Related
+
+- [Make a table](/pondra/guides/tables/): the columns a table starts with.
+- [Refuse bad rows](/pondra/guides/rules/): the rules a column can have, and how a new one is checked.
+- [ALTER TABLE](/pondra/sql/alter-table/): every change, with its errors and the answer each gives over HTTP.
+- [Keep a view current](/pondra/guides/views/): views and materialized views that read a table.

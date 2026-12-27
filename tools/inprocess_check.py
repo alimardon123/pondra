@@ -36,14 +36,14 @@ n. "Bun: connect() answers SQL" (Bun, when it is installed)
 o. "the library defines its ABI, and needs only glibc and libgcc by version: nothing of a host binds to it" (Linux, nm)
 p. "a node in a library prints nothing while all goes well, every statement slow (slow_ms=1)" (Linux and macOS)
 q. "rows over a table in the caller's memory (pyarrow, pandas and numpy): the same both ways, in process and over HTTP, and the values the table's; its memory freed after each statement; a change of the array changes no row; a closed connection refused"
-r. "a public bucket is read with no keys here, any other refuses at once, and keys set later are used; a lake whose bucket refuses the
+r. "a public bucket is read with no keys here, any other refuses at once, and keys set later are used, while a thread goes on changing the environment too; a lake whose bucket refuses the
    keys refuses connect() at once" (a bucket's stand-in on this machine)
 
 --bench also prints, not asserted: the time to the first answer and the idle memory, against
 a node beside the process (what pondra.local() was) and DuckDB, and 10 M rows into pandas. Only the standard library is needed; the checks
 that use pandas, pyarrow, Polars or DuckDB are skipped when one of them isn't installed.
 """
-import argparse, importlib.util, json, os, re, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, importlib.util, itertools, json, os, re, shutil, statistics, subprocess, sys, tempfile, threading, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LINUX, FORK = sys.platform.startswith("linux"), hasattr(os, "fork")
@@ -284,6 +284,7 @@ def bucket(asked):
 
     class Bucket(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True  # (the head and the body are two writes: the second would wait 40 ms)
 
         def answer(self, code, body, **headers):
             self.send_response(code)
@@ -341,8 +342,33 @@ def child_buckets():
     found = {"open": told(total("open")), "shut": told(total("shut"))}
     os.environ.update(AWS_ACCESS_KEY_ID="good", AWS_SECRET_ACCESS_KEY="s")
     found["keys"] = told(total("shut"))
+    done = threading.Event()
+
+    def changes():  # (a thread that goes on adding variables: each may move the list of them all, which the library's threads read)
+        for i in itertools.count():  # (a name of its own each: one that is there already moves nothing)
+            if done.is_set():
+                return
+            os.environ[f"PLACE_{i}"] = "x" * (i % 60)
+            if i % 20 == 0:
+                time.sleep(0)  # (the other threads' turn)
+
+    beside = threading.Thread(target=changes)
+    beside.start()
+    try:
+        found["beside"] = told(lambda: [total("shut")() for _ in range(150)])
+    finally:
+        done.set()
+        beside.join()
+        for name in [name for name in os.environ if name.startswith("PLACE_")]:  # (a program started below takes only so many)
+            del os.environ[name]
+    del os.environ["AWS_ACCESS_KEY_ID"]
+    found["half"] = told(total("shut"))
     db.close()
-    os.environ["AWS_ACCESS_KEY_ID"] = "bad"
+    del os.environ["AWS_SECRET_ACCESS_KEY"]
+    if RUNTIMES["node"]:
+        js = subprocess.run([RUNTIMES["node"], MJS, "js_keys"], capture_output=True, text=True, timeout=120)
+        found["js"] = next((json.loads(line[6:]) for line in js.stdout.splitlines() if line.startswith("FACTS ")), js.stderr[-500:])
+    os.environ.update(AWS_ACCESS_KEY_ID="bad", AWS_SECRET_ACCESS_KEY="s")
     return {**found, "lake": told(lambda: refusal("s3://shut/lake"))}
 
 
@@ -779,6 +805,13 @@ def judge_buckets(f):
     yield plain and secs < 5 and asked == [["shut", False]], f"and any other refuses at once, in words: {said} in {secs:.1f} s"
     said, secs, asked = f["keys"]
     yield said == 6 and asked == [["shut", True]], f"keys set after that are used by the same connection: {said}, asked {asked}"
+    said, secs, asked = f["half"]
+    yield "AccessKeyId" in str(said) and "CREATE SECRET" in str(said) and secs < 5 and not asked, f"a secret key with no key id is refused at once, by the name that's missing: {said} in {secs:.1f} s"
+    if "js" in f:
+        js = f["js"]
+        yield isinstance(js, dict) and "403" in str(js["without"]) and js["with"] == 6, f"so are they in Node.js: {js}"
+    said, _, _ = f["beside"]
+    yield said == [6] * 150, f"150 statements read a bucket while a thread of the program adds environment variables: {'each right' if said == [6] * 150 else said}"
     said, secs, _ = f["lake"]
     once = (said or "").count("InvalidAccessKeyId") == 1 and "s3://shut/lake" in said
     yield once and secs < 5, f"a lake whose bucket refuses the keys is said once, at once: {said or 'opened'} in {secs:.1f} s"
