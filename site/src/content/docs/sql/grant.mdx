@@ -92,7 +92,8 @@ CREATE USER [IF NOT EXISTS] name [WITH] [PASSWORD 'at least 8'] [SUPERUSER]
   [WRITES TO BRANCH [EXPIRING '1 day']];
 
 -- A role, which users are given together; the same options, but no password
-CREATE ROLE name [WITH] [IN ROLE role, …] [READ ONLY] [MAX_QUERIES n] [STATEMENT_TIMEOUT '5 minutes']
+CREATE ROLE name [WITH] [IN ROLE role, …] [READ ONLY]
+  [MAX_QUERIES n] [STATEMENT_TIMEOUT '5 minutes']
   [MAX_ROWS n] [MAX_MEMORY '2 GB'] [MEASURE_CHECKS ERROR | NOTICE | OFF]
   [WRITES TO BRANCH [EXPIRING '1 day']];
 
@@ -749,6 +750,8 @@ GRANT USAGE ON SCHEMA public TO shop_app;
 
 -- Every table of the schema, and those made later
 GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO shop_app;
+
+-- The same, as a script for Postgres says it of the tables made later
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
   GRANT SELECT, INSERT ON TABLES TO shop_app;
 
@@ -761,6 +764,7 @@ FROM pondra.grants
 WHERE grantee = 'shop_app'
 ORDER BY privilege;
 
+-- The role goes
 DROP ROLE shop_app;
 ```
 
