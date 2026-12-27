@@ -98,7 +98,7 @@ const as = {
 
   /** What a grant is on: a table, or `schema sales`, `all tables in schema sales`, `share acme`. */
   object: given((v) => {
-    const kind = /^(all \w+ in schema|table|schema|database|share|secret|connection)\s+(?=\S)/i.exec(v);
+    const kind = /^(all \w+ in schema|table|schema|sequence|database|share|secret|connection)\s+(?=\S)/i.exec(v);
     return kind ? `${kind[1].toUpperCase()} ${tableName(v.slice(kind[0].length))}` : tableName(v);
   }),
 
@@ -324,7 +324,7 @@ export class Statements {
   }
 
   /** Lets a user or a role do something, on some `columns` only or on the rows where `where` holds. `on` is a table, or says its
-   * kind: `schema sales`, `all tables in schema sales`, `share acme`, `secret shop`, `connection incoming`. `to` is a name or a list
+   * kind: `schema sales`, `all tables in schema sales`, `sequence s`, `share acme`, `secret shop`, `connection incoming`. `to` is a name or a list
    * of them, `public`, or for a share `recipient acme`.
    * `db.grant("select", { on: "orders", to: "ana", where: "region = 'EU'" })` */
   async grant(privileges, given = {}) {

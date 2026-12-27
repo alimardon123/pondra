@@ -108,7 +108,7 @@ def _words(v):
 @_given
 def _object(v):
     """What a grant is on: a table, or `schema sales`, `all tables in schema sales`, `share acme`."""
-    kind = re.match(r"(?i)(all \w+ in schema|table|schema|database|share|secret|connection)\s+(?=\S)", v)
+    kind = re.match(r"(?i)(all \w+ in schema|table|schema|sequence|database|share|secret|connection)\s+(?=\S)", v)
     return f"{kind.group(1).upper()} {_table_name(v[kind.end():])}" if kind else _table_name(v)
 
 
@@ -298,7 +298,7 @@ class Statements:
 
     def grant(self, privileges, *, on, to, columns=None, where=None):
         """Lets a user or a role do something, on some `columns` only or on the rows where `where` holds. `on` is a table, or says its
-        kind: `schema sales`, `all tables in schema sales`, `share acme`, `secret shop`, `connection incoming`. `to` is a name or a list
+        kind: `schema sales`, `all tables in schema sales`, `sequence s`, `share acme`, `secret shop`, `connection incoming`. `to` is a name or a list
         of them, `public`, or for a share `recipient acme`.
         `db.grant("select", on="orders", to="ana", where="region = 'EU'")`"""
         return self._run(_statement("GRANT {privileges}[ ({columns})] ON {on} TO {to}[ WHERE {where}]", privileges=_words(privileges), on=_object(on), to=_grantee(to), columns=_names(columns), where=_sql(where)))
