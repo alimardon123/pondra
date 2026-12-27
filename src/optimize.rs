@@ -2529,7 +2529,9 @@ impl PhysicalOptimizerRule for FilterShares {
             if check_support(f.predicate(), &f.input().schema()) {
                 return Ok(Transformed::no(p)); // (DataFusion sizes it from its columns' ranges)
             }
-            let Some(kept) = input_share(f.input(), &conds(f.predicate()))? else {
+            let conds = conds(f.predicate());
+            let nearly = conds.iter().all(|c| *c == Cond::Nearly).then_some(1.0);
+            let Some(kept) = nearly.map_or_else(|| input_share(f.input(), &conds), |all| Ok(Some(all)))? else {
                 return Ok(Transformed::no(p)); // (nothing known of its columns: DataFusion's guess stands, as before)
             };
             let kept = kept.clamp(0.0, 1.0) * 100.0;
@@ -2641,11 +2643,21 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
         let within = Cond::Within(c, l.list().len());
         return if l.negated() { Cond::Not(vec![within]) } else { within };
     }
+    if stands(e) {
+        return Cond::Nearly;
+    }
     match e.downcast_ref::<NotExpr>() {
         Some(n) => Cond::Not(conds(n.arg())),
         None => Cond::Other,
     }
 }
+
+/// The function that leaves a changed table's old rows out of a read (`old_rows.rs`): a few of its rows, or a purge would
+/// have rewritten its files.
+pub(crate) const STANDS: &str = "$stands"; // (no name a statement can give a function of its own)
+
+/// Is this condition that function's?
+pub(crate) fn stands(e: &Arc<dyn PhysicalExpr>) -> bool { e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().is_some_and(|f| f.name() == STANDS) }
 
 /// A global `min` / `max` hands the scans a filter of the rows that could still change its answer
 /// (DataFusion's `a < least so far OR b > greatest so far`), and the scans skip row groups and hot
@@ -3993,6 +4005,7 @@ enum Cond<K> {
     Ends(K, bool, bool),    // (the column past a value not known yet, a parameter's or a subquery's: from below, from above)
     Any(Vec<Vec<Cond<K>>>), // (one of these conjunctions holds: an OR)
     Not(Vec<Cond<K>>),      // (this conjunction doesn't hold)
+    Nearly,                 // (every row but a few: `STANDS`)
     Other,
 }
 
@@ -4048,6 +4061,7 @@ fn share<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K
             // (what an estimate near the whole leaves is that estimate's error: `flag <> 'N'` of a column thought to hold one value
             // is no empty side to build every join above on)
             Cond::Not(side) => (1.0 - self::share(facts, side)).max(0.01),
+            Cond::Nearly => 1.0,
             Cond::Other => THIRD,
         };
     }
