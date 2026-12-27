@@ -14,7 +14,8 @@ Commands:
   plan       What an apply would change in an environment, and why anything is refused (pondra plan test)
   status     What differs between the project's files and an environment, as `git status` does: what an apply would change, what was changed in the database outside an apply, and what no project declares (pondra status)
   capture    Write what was changed in the database outside an apply into the project's files: each object's statement, a migration for a renamed table or column (pondra capture sales.memos)
-  apply      Make the project true in an environment: its plan, each step, then its tests (pondra apply test)
+  approve    Accept a plan that waits for an approval: someone with APPROVE on the database, or whoever runs the nodes. Then `pondra apply` runs it, as it was made. With no ID, the plans that wait and what each would do
+  apply      Make the project true in an environment: its plan, each step, then its tests (pondra apply test). On a database that waits for an approval it prints the plan and exits 3: `pondra approve ID`, then this again
   test       Run the project's tests (tests/*.sql: any row back is a failure) in an environment (pondra test test)
   export     An environment's objects as a project's files, in DIR (default: this folder) (pondra export copy --env prod)
   diff       What an environment changes against another: the objects, and the rows of each table both have (`pondra.diff`). Written as Markdown, for a pull request's summary (pondra diff pr-12)
