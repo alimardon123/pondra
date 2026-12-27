@@ -81,10 +81,10 @@ fn parts(body: &[u8], most: usize) -> Vec<&[u8]> {
 
 /// For each of `names`, the rows of `text` that don't have the key, `rows` being what was read from it: None where each has it, as where each
 /// gave a value. A key that the text never says is one that no row has. What is left is found in one pass over the text (`keys_of`).
-fn absent(rows: &[RecordBatch], text: &[u8], names: &[&str]) -> Result<Vec<Option<BooleanBuffer>>> {
+pub(crate) fn absent(rows: &[RecordBatch], text: &[u8], names: &[&str]) -> Result<Vec<Option<BooleanBuffer>>> {
     let len = rows.iter().map(|b| b.num_rows()).sum();
     let mut absent: Vec<Option<BooleanBuffer>> = vec![None; names.len()];
-    let held = |name: &str| rows.iter().all(|b| b.column_by_name(name).is_none_or(|c| c.null_count() == 0));
+    let held = |name: &str| rows.iter().all(|b| b.column_by_name(name).is_some_and(|c| c.null_count() == 0));
     let mut ask: Vec<usize> = (0..names.len()).filter(|&i| !held(names[i])).collect();
     if ask.len() <= LOOKED_FOR {
         let escaped = std::cell::LazyCell::new(|| memchr::memmem::find(text, b"\\u").is_some());

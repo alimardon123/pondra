@@ -223,9 +223,10 @@ ORDER BY loaded_at;
   `1.0` and `1e3`. A `DATE` column takes a day in each form an `INSERT` takes, and drops a time and its zone. A
   `DECIMAL` keeps every digit and rounds to its scale.
 - A JSON key that first shows up after the first 1,000 rows loads into a column of that name. A table with no such
-  column leaves the key out. Rows without the key take the column's `DEFAULT`, or NULL. So does a late key whose value
-  is `null`.
+  column leaves the key out.
   [Files and other lakes](/pondra/guides/files-and-other-lakes/#name-a-file) shows how to name a column's type.
+- A row that leaves a key out takes the column's `DEFAULT`, or NULL, as an `INSERT` that leaves the column out does. A
+  key whose value is `null` is NULL.
 - `HEADER false` matches the columns by position. `DELIMITER`, `QUOTE`, `COMMENT` and `COMPRESSION` are options of the
   same statement, in [COPY](/pondra/sql/copy/).
 

@@ -105,6 +105,43 @@ CREATE TABLE preset_by_query (id INT DEFAULT 7)
 statement error 22P02
 COPY INTO preset_by_query FROM (SELECT * FROM 'bare.json')
 
+# A row of a JSON file that leaves a key out takes the column's DEFAULT, as an INSERT that leaves the column out does; a null is a NULL. A list
+# of objects and files read together say the same.
+put some/lines.json
+{"id": 1, "n": 5, "name": "a", "due": "2 Jan 2024", "at": "2024-01-02 03:04:05+02", "l": [1], "Q": true}
+{"id": 2}
+{"id": 3, "n": null, "name": null, "due": null, "at": null, "l": null, "Q": null}
+{"id": 4, "o": {"n": 1}, "name": "\"n\""}
+
+put some/list.json
+[{"id": 5}, {"id": 6, "n": 8},
+ {"id": 7, "n": null}]
+
+statement ok
+CREATE TABLE some_keys (id INT, n INT DEFAULT 7, name VARCHAR(3) DEFAULT 'abc', due DATE DEFAULT '2020-02-02', at TIMESTAMPTZ DEFAULT '2020-02-02 00:00:00+00', l BIGINT[] DEFAULT ARRAY[9], "Q" BOOLEAN DEFAULT false)
+
+statement ok
+COPY INTO some_keys FROM 'some/*.json'
+
+query IITTTTT
+SELECT id, n, name, due, at::varchar, l::varchar, "Q" FROM some_keys ORDER BY id
+----
+1 5 a 2024-01-02 2024-01-02 01:04:05+00 {1} t
+2 7 abc 2020-02-02 2020-02-02 00:00:00+00 {9} f
+3 NULL NULL NULL NULL NULL NULL
+4 7 "n" 2020-02-02 2020-02-02 00:00:00+00 {9} f
+5 7 abc 2020-02-02 2020-02-02 00:00:00+00 {9} f
+6 8 abc 2020-02-02 2020-02-02 00:00:00+00 {9} f
+7 NULL abc 2020-02-02 2020-02-02 00:00:00+00 {9} f
+
+# (a text too long for its column is refused, not cut)
+put long.json
+{"id": 1, "name": "abc"}
+{"id": 2, "name": "abcd"}
+
+statement error 22001
+COPY INTO some_keys FROM 'long.json'
+
 # A number is read from its text: exact with more than 38 digits and an exponent too, spaces around it or not, and rounded once.
 put digits.csv
 id,d

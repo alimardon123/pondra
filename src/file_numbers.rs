@@ -4,7 +4,8 @@
 //!
 //! `ext_names::read_files` reads such a column as text and takes `Number` of it. DataFusion's CSV scan gives a cell's text as it is; its
 //! JSON scan refuses a number where text is asked for, so a JSON file is read by `Json`: the same scan, with Arrow's reader told to give it.
-use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveBuilder, StringArray};
+use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, BooleanArray, PrimitiveBuilder, StringArray};
+use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Schema, SchemaRef};
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::json::reader::{infer_json_schema, Decoder};
@@ -242,6 +243,25 @@ impl FileSource for JsonText {
     }
 }
 
+/// What the name of a column begins with that says of each row whether its object lacks a key, the rest of the name: a BOOLEAN that COPY
+/// INTO asks for beside the key itself (`copy::Reading::query`), so that the rows without it take its column's DEFAULT and a null stays one.
+pub(crate) const LACKS: &str = "\u{1}lacks ";
+
+/// `rows`, read from `piece`, with the columns of `columns` that say which of them lack a key (`LACKS`).
+fn lacking(rows: Vec<Result<RecordBatch>>, piece: &[u8], columns: &SchemaRef) -> Result<Vec<Result<RecordBatch>>> {
+    let rows = rows.into_iter().collect::<Result<Vec<_>>>()?;
+    let keys = columns.fields().iter().filter_map(|f| f.name().strip_prefix(LACKS)).collect::<Vec<_>>();
+    let lack = crate::json_rows::absent(&rows, piece, &keys).map_err(|e| DataFusionError::External(e.into()))?;
+    let mut from = 0;
+    Ok(rows.into_iter().map(|b| {
+        let (mut read, mut lack, n) = (b.columns().iter(), lack.iter(), b.num_rows());
+        let of = |lack: &Option<BooleanBuffer>| Arc::new(BooleanArray::new(lack.as_ref().map_or_else(|| BooleanBuffer::new_unset(n), |l| l.slice(from, n)), None)) as ArrayRef;
+        let all = columns.fields().iter().filter_map(|f| if f.name().starts_with(LACKS) { lack.next().map(&of) } else { read.next().cloned() }).collect();
+        from += n;
+        Ok(RecordBatch::try_new(columns.clone(), all)?)
+    }).collect())
+}
+
 struct Opener {
     store: Arc<dyn ObjectStore>,
     files: Files,
@@ -267,13 +287,24 @@ impl FileOpener for Opener {
                 None => crate::buckets::streamed(store.get(&at).await?),
             };
             let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?;
-            let columns = files.columns.clone();
+            let asked = files.columns.clone();
+            let lacks = asked.fields().iter().any(|f| f.name().starts_with(LACKS));
+            let columns = match lacks {
+                true => Arc::new(Schema::new(asked.fields().iter().filter(|f| !f.name().starts_with(LACKS)).cloned().collect::<Vec<_>>())),
+                false => asked.clone(),
+            };
             let decoder = move || ReaderBuilder::new(columns.clone()).with_coerce_primitive(true).with_strict_mode(strict).with_batch_size(rows).build_decoder();
-            let rows = match whole || compression != FileCompressionType::UNCOMPRESSED {
+            let rows = match whole || lacks || compression != FileCompressionType::UNCOMPRESSED {
                 // (one object a line is what the file's first ones show: a later one may lie anyhow)
                 true => read_beside(whole_rows(bytes, Ends::Object(Rows::new()), reads.piece), reads.at_once, move |_, piece| {
-                    let decoder = decoder.clone();
-                    async move { decoder().map_or_else(|e| vec![Err(e.into())], |decoder| decoded(piece, decoder)) }
+                    let (decoder, asked) = (decoder.clone(), asked.clone());
+                    async move {
+                        let read = |piece: Bytes| decoder().map_or_else(|e| vec![Err(e.into())], |decoder| decoded(piece, decoder));
+                        match lacks {
+                            true => lacking(read(piece.clone()), &piece, &asked).unwrap_or_else(|e| vec![Err(e)]),
+                            false => read(piece),
+                        }
+                    }
                 }),
                 false => deserialize_stream(bytes.fuse(), DecoderDeserializer::new(JsonDecoder::new(decoder()?))).map_err(DataFusionError::from).boxed(),
             };
