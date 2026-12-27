@@ -7,6 +7,7 @@ gates build with the release profile, as before; this only answers sooner.
     python3 tools/quick.py --all              # and runs them all
     python3 tools/quick.py --crate catalog …  # a floor crate's own tests (base, catalog, platform)
     python3 tools/quick.py --program FILE     # the program itself: PONDRA_BIN=FILE for the harness, or an arm of an A/B
+    python3 tools/quick.py --small …          # the tests, built in less memory: for a machine of 16 GB
 
 The compiler keeps its work between builds, reads the crate on every core, writes no debug information for the tests, and
 makes the program's root crate in small units, each optimised alone. The root crate on four cores and 16 GB, 12-24:
@@ -23,13 +24,16 @@ The program runs a tenth slower than a release's (TPC-H, each unit alone): an A/
 Every worktree is built in one place, a tree beside its target (`PONDRA_QUICK_DIR`, ~/.cache/pondra-quick; ~10 GB, 15 with
 the program): only files that differ are written there, so what one worktree built the next one starts from, no file has to
 be touched, and the worktree may be edited while it builds. One call at a time, its tests included (some read the sources):
-the compiler takes up to 11.5 GB.
+the compiler takes up to 14 GB for the tests, 11 for the program. `--small` makes the tests from nothing in 12.4 GB and 460 s.
 """
 import argparse, fcntl, glob, json, os, shutil, subprocess, sys, tempfile, time
 
 AT = os.path.abspath(os.environ.get("PONDRA_QUICK_DIR") or os.path.expanduser("~/.cache/pondra-quick"))
 TREE, TARGET, WRAPPER = (os.path.join(AT, x) for x in ("tree", "target", "rustc.py"))
-MOST_GB = 12  # (what the root crate's tests take to build, and a little)
+MOST_GB = 14  # (what the root crate's tests take to build)
+# `--small`: no work kept between builds, one thread before the units, 200 of those, and the compiler's allocator gives back
+# what it has done with.
+SMALL = {"PONDRA_QUICK_SMALL": "1", "CARGO_INCREMENTAL": "0", "CARGO_BUILD_JOBS": "2", "MALLOC_CONF": "narenas:2,dirty_decay_ms:0,muzzy_decay_ms:0,thp:never"}
 FLOORS = ("base/", "catalog/", "platform/", "Cargo.")  # (what the root crate is built on)
 # The program's root crate: optimised as a release's, in 256 units, so that a change makes few of them again, and each unit
 # alone. (A release's pass over all of them, thin-local LTO, is half its build, and reads most again for a change in one.)
@@ -41,7 +45,7 @@ def rustc(args):
     which the stable compiler takes with RUSTC_BOOTSTRAP: for this crate alone, so no dependency sees a nightly one.)"""
     if any(a == "pondra" and b == "--crate-name" for b, a in zip(args, args[1:])) and "src/lib.rs" in args:
         os.environ["RUSTC_BOOTSTRAP"] = "1"
-        args = args + [f"-Zthreads={os.cpu_count()}"]
+        args = args + (["-Ccodegen-units=200"] if "PONDRA_QUICK_SMALL" in os.environ else [f"-Zthreads={os.cpu_count()}"])
         if "opt-level=3" in args:
             args.append("-Clto=off")  # (the program's, `UNITS`: cargo sets it for every crate or none)
     os.execvp(args[0], args)
@@ -110,6 +114,7 @@ def main():
     a.add_argument("names", nargs="*")
     a.add_argument("--all", action="store_true", help="run every test")
     a.add_argument("--program", metavar="FILE", help="the program itself, written to FILE")
+    a.add_argument("--small", action="store_true", help="the tests in less memory, from nothing each time")
     a.add_argument("--crate", choices=["base", "catalog", "platform"], help="a floor crate's tests, not the root crate's")
     ours, theirs = (sys.argv[1:], []) if "--" not in sys.argv else (sys.argv[1:sys.argv.index("--")], sys.argv[sys.argv.index("--") + 1:])
     a = a.parse_args(ours)
@@ -122,11 +127,11 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX)
         sync(git(os.getcwd(), "rev-parse", "--show-toplevel"))
         if free_gb() < MOST_GB:
-            print(f"only {free_gb():.1f} GB of memory is free: the build may take {MOST_GB}, and the kernel stops what is too much", file=sys.stderr)
+            print(f"only {free_gb():.1f} GB of memory is free: the build may take {MOST_GB}, and the kernel stops what is too much (--small takes less)", file=sys.stderr)
         if a.program:
             return shutil.copy(built(["build", "--release", "-p", "pondra", "--bin", "pondra", "--config", UNITS]), a.program)
         crate = [f"pondra-{a.crate}", "--features", "doors"] if a.crate else ["pondra"]  # (a floor as the program has it)
-        tests = built(["test", "--lib", "--no-run", "-p", *crate], CARGO_PROFILE_DEV_DEBUG="0")
+        tests = built(["test", "--lib", "--no-run", "-p", *crate], CARGO_PROFILE_DEV_DEBUG="0", **(SMALL if a.small else {}))
         if a.names or a.all or theirs:
             run(tests, os.path.join(TREE, a.crate or ""), a.names, theirs)
 
