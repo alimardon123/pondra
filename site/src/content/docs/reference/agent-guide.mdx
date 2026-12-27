@@ -193,17 +193,20 @@ what to write instead. A statement another database has and Pondra doesn't is re
 | `ALTER DASHBOARD`, `COMMENT ON DASHBOARD`, `CREATE DASHBOARD`, `CREATE OR REPLACE DASHBOARD`, `DROP DASHBOARD`, `SHOW CREATE DASHBOARD`, `SHOW DASHBOARDS` | `dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `ALTER DOMAIN`, `CREATE DOMAIN`, `DROP DOMAIN` | `Pondra has no domains: use the domain's type and its CHECK on each column, or CREATE TYPE … AS ENUM for a list of values` (`0A000`) |
 | `ALTER EVENT TRIGGER`, `CREATE EVENT TRIGGER`, `DROP EVENT TRIGGER` | `Pondra has no triggers: use SELECT * FROM pondra.audit to read who changed what` (`0A000`) |
+| `ALTER FUNCTION`, `ALTER PROCEDURE`, `ALTER ROUTINE` | `use CREATE OR REPLACE to change one, and CREATE with its new name, then DROP, to rename it` (`0A000`) |
 | `ALTER IDENTITY PROVIDER` | `ALTER IDENTITY PROVIDER isn't supported: CREATE OR REPLACE IDENTITY PROVIDER name (…) changes one` (`0A000`) |
+| `ALTER MATERIALIZED VIEW … RENAME COLUMN`, `ALTER VIEW … RENAME COLUMN` | `a view's columns are named by its query: use CREATE OR REPLACE, with the new name in it` (`0A000`) |
 | `ALTER OPERATOR`, `CREATE CAST`, `CREATE OPERATOR`, `DROP CAST`, `DROP OPERATOR` | `Pondra has no operators or casts of your own: use CREATE FUNCTION, and call it` (`0A000`) |
 | `ALTER PIPELINE`, `COMMENT ON PIPELINE`, `CREATE OR REPLACE PIPELINE`, `CREATE PIPELINE`, `DROP PIPELINE`, `EXPLAIN PIPELINE`, `SHOW CREATE PIPELINE`, `SHOW PIPELINES` | `pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `ALTER PUBLICATION`, `ALTER SUBSCRIPTION`, `CREATE PUBLICATION`, `CREATE SUBSCRIPTION`, `DROP PUBLICATION`, `DROP SUBSCRIPTION` | `Pondra doesn't speak Postgres's replication: use GET /watch/{table} to read a table's rows as they commit` (`0A000`) |
 | `ALTER RULE`, `CREATE OR REPLACE RULE`, `CREATE RULE`, `DROP RULE` | `Pondra has no rewrite rules: use CREATE VIEW, or CREATE TASK … SCHEDULE to act on new rows` (`0A000`) |
+| `ALTER SCHEMA … RENAME` | `use CREATE SCHEMA for the new name, and ALTER TABLE t SET SCHEMA for each of its tables and views` (`0A000`) |
 | `ALTER SERVER`, `CREATE FOREIGN DATA WRAPPER`, `CREATE FOREIGN TABLE`, `CREATE SERVER`, `DROP FOREIGN TABLE`, `DROP SERVER`, `IMPORT FOREIGN SCHEMA` | `use ATTACH … (TYPE iceberg) for another catalog's tables, or CREATE EXTERNAL TABLE for files` (`0A000`) |
 | `ALTER STATISTICS`, `CREATE STATISTICS`, `DROP STATISTICS` | `statistics are kept with every write: leave the statement out` (`0A000`) |
 | `ALTER SYSTEM` | `use SET name = value for a session, and the PONDRA_… environment variables for a node` (`0A000`) |
 | `ALTER TABLE IF EXISTS t SET ACCESS METHOD lance`, `ALTER TABLE t SET ACCESS METHOD lance` | `ALTER TABLE … SET ACCESS METHOD lance: tables kept in another format come with extensions (1.2); Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)` (`0A000`) |
 | `ALTER TABLE IF EXISTS t SET USING iceberg LOCATION '@lake2'`, `ALTER TABLE t SET USING iceberg LOCATION DEFAULT` | `ALTER TABLE … SET USING … LOCATION …: moving a table's files to another place comes in 1.1 (MOVE FILES, a background job). Without LOCATION the files stay where they are` (`0A000`) |
-| `ALTER TABLE ONLY … ATTACH`, `ALTER TABLE ONLY … INHERIT`, `ALTER TABLE … ATTACH`, `ALTER TABLE … DETACH PARTITION`, `ALTER TABLE … INHERIT`, `ALTER TABLE … NO INHERIT` | `a table's partitions are files of its own: use PARTITION BY (columns) in CREATE TABLE, and one table for all the rows` (`0A000`) |
+| `ALTER TABLE ONLY … ATTACH`, `ALTER TABLE ONLY … INHERIT`, `ALTER TABLE … ATTACH`, `ALTER TABLE … DETACH PARTITION`, `ALTER TABLE … INHERIT`, `ALTER TABLE … NO INHERIT`, `CREATE TABLE IF NOT EXISTS … PARTITION OF`, `CREATE TABLE … PARTITION OF` | `a table's partitions are files of its own: use PARTITION BY (columns) in CREATE TABLE, and one table for all the rows` (`0A000`) |
 | `ALTER TABLESPACE`, `CREATE TABLESPACE`, `DROP TABLESPACE` | `Pondra has no tablespaces: use CREATE DATABASE … LOCATION to keep a database somewhere else` (`0A000`) |
 | `ALTER TEXT SEARCH`, `CREATE TEXT SEARCH`, `DROP TEXT SEARCH` | `text search is written as functions here: use contains(x, 'word'), x ILIKE '%word%' or regexp_matches(x, 'pattern')` (`0A000`) |
 | `ALTER TOKEN` | `ALTER TOKEN isn't supported: a token is never changed; CREATE TOKEN name FOR u makes a new one, and DROP TOKEN name FOR u ends the old` (`0A000`) |
@@ -216,6 +219,7 @@ what to write instead. A statement another database has and Pondra doesn't is re
 | `CREATE NONCLUSTERED INDEX ix ON orders (customer_id)`, `CREATE UNIQUE NONCLUSTERED INDEX ix ON orders (code)` | `NONCLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
 | `CREATE OR REPLACE DATABASE` | `replacing one would drop everything in it; CREATE DATABASE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
 | `CREATE OR REPLACE RECIPIENT` | `replacing one would drop its token and the shares granted to it; CREATE RECIPIENT IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE RECURSIVE VIEW`, `CREATE RECURSIVE VIEW` | `write the recursion in the view's query: CREATE VIEW v AS WITH RECURSIVE q (n) AS (…) SELECT * FROM q` (`0A000`) |
 | `CREATE OR REPLACE ROLE` | `replacing one would drop the rights given to it; CREATE ROLE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
 | `CREATE OR REPLACE SCHEMA` | `replacing one would drop everything in it; CREATE SCHEMA IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
 | `CREATE OR REPLACE SHARE` | `replacing one would drop its tables and grants; CREATE SHARE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
@@ -273,6 +277,7 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `ALTER DATABASE` | a branch refreshed from its base, a lake in memory moved to a folder, a database's protection |
 | `ALTER INDEX` | renames an index |
 | `ALTER MATERIALIZED VIEW IF EXISTS … RENAME`, `ALTER MATERIALIZED VIEW … RENAME` | renames a materialized view: its rows, state and readers go with it |
+| `ALTER MATERIALIZED VIEW IF EXISTS … SET SCHEMA`, `ALTER MATERIALIZED VIEW … SET SCHEMA` | moves a materialized view into another schema, its rows and its name kept (Postgres's) |
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … AFTER`, `ALTER MATERIALIZED VIEW … ALTER … AFTER`, `ALTER VIEW … ALTER COLUMN … AFTER`, `ALTER VIEW … ALTER … AFTER` | puts a view's column after another |
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … FIRST`, `ALTER MATERIALIZED VIEW … ALTER … FIRST`, `ALTER VIEW … ALTER COLUMN … FIRST`, `ALTER VIEW … ALTER … FIRST` | puts a view's column first in SQL's order |
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … RESET (`, `ALTER MATERIALIZED VIEW … ALTER … RESET (` | takes keys of what a materialized view's column means off |
@@ -292,6 +297,7 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `ALTER SCHEMA … SET TAG`, `ALTER SCHEMA … SET TAGS`, `ALTER SCHEMA … UNSET` | tags a schema: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too) |
 | `ALTER SEQUENCE` | a sequence's options, its next value (RESTART) or its name |
 | `ALTER SHARE` | a share's tables: ADD TABLE, REMOVE TABLE |
+| `ALTER TABLE IF EXISTS … SET SCHEMA`, `ALTER TABLE … SET SCHEMA` | moves a table into another schema, its rows and its name kept (Postgres's) |
 | `ALTER TABLE … ALTER COLUMN … AFTER`, `ALTER TABLE … ALTER … AFTER` | puts a column after another in SQL's order |
 | `ALTER TABLE … ALTER COLUMN … FIRST`, `ALTER TABLE … ALTER … FIRST` | puts a column first in SQL's order |
 | `ALTER TABLE … ALTER COLUMN … RESET (`, `ALTER TABLE … ALTER … RESET (` | takes keys of what a table's column means off |
@@ -302,6 +308,7 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `ALTER TYPE` | an enum's new label (ADD VALUE) or its name |
 | `ALTER USER` | a user's password, superuser, sign-in and limits |
 | `ALTER VIEW IF EXISTS … RENAME` | renames a view |
+| `ALTER VIEW IF EXISTS … SET SCHEMA`, `ALTER VIEW … SET SCHEMA` | moves a view into another schema, its rows and its name kept (Postgres's) |
 | `ALTER VIEW … ALTER COLUMN … RESET (`, `ALTER VIEW … ALTER … RESET (` | takes keys of what a view's column means off |
 | `ALTER VIEW … ALTER COLUMN … SET (`, `ALTER VIEW … ALTER … SET (` | what a view's column means: its label, synonyms, format, unit and instructions (semantic layer) |
 | `ALTER VIEW … ALTER COLUMN … SET TAG`, `ALTER VIEW … ALTER COLUMN … SET TAGS`, `ALTER VIEW … ALTER COLUMN … UNSET`, `ALTER VIEW … ALTER … SET TAG`, `ALTER VIEW … ALTER … SET TAGS`, `ALTER VIEW … ALTER … UNSET`, `ALTER VIEW … SET TAG`, `ALTER VIEW … SET TAGS`, `ALTER VIEW … UNSET` | tags a view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too) |
