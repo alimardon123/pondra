@@ -22,8 +22,11 @@ use std::ops::ControlFlow;
 /// The places a column's DECIMAL has where each step gives more than the one before (`x * 1.01`): as many as a division gives.
 const PLACES: i8 = 16;
 
-/// Whether `sql` may have a recursive query.
-pub(crate) fn wanted(sql: &str) -> bool { crate::text::has_word_ci(sql, &["recursive"]) }
+/// What a term that `typed` cast is called inside its casts.
+const TERM: &str = "__pondra_term";
+
+/// Whether `sql` may have a recursive query, and none that `typed` wrote.
+pub(crate) fn wanted(sql: &str) -> bool { crate::text::has_word_ci(sql, &["recursive"]) && !sql.contains(TERM) }
 
 /// Whether `plan` has a recursive query with a column that its steps lose something of, or whose type the analyzer doesn't leave as
 /// it is in either term.
@@ -175,7 +178,7 @@ fn cast(term: &SetExpr, to: &[Option<&DataType>], names: &[String], named: usize
         if i < named { value } else { format!("{value} AS {}", quoted(name)) }
     });
     let items = items.collect::<Vec<_>>().join(", ");
-    let mut q = crate::parsed::query(&format!("SELECT {items} FROM (SELECT 1) AS {} ({})", quoted("__pondra_term"), columns.join(", ")))?;
+    let mut q = crate::parsed::query(&format!("SELECT {items} FROM (SELECT 1) AS {} ({})", quoted(TERM), columns.join(", ")))?;
     if let SetExpr::Select(s) = &mut *q.body {
         if let Some(TableFactor::Derived { subquery, .. }) = s.from.first_mut().map(|f| &mut f.relation) {
             subquery.body = Box::new(term.clone());

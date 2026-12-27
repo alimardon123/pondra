@@ -1038,7 +1038,8 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
     // (a recursive query whose steps give more than its first term's types hold: planned with those that do, `recursive_types`)
     let planned = match planned {
         Ok(plan) if crate::recursive_types::wanted(sql) && crate::recursive_types::needed(state, &plan) => match Box::pin(crate::recursive_types::typed(state, whole(read().0)??)).await {
-            Ok(Some(stmt)) => plan_of(stmt).await.or(Ok(plan)),
+            // (planned as a text of its own, by every reading above: a term with two columns of one name is another query's inside it)
+            Ok(Some(stmt)) => Box::pin(planned_as(state, &stmt.to_string(), None, again, rows)).await.or_else(|_| Ok(plan)),
             _ => Ok(plan), // (one that no type holds is refused as it runs, in the words it had)
         },
         planned => planned,
