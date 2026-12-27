@@ -2196,27 +2196,47 @@ mod tests {
         wire.close();
     }
 
-    /// A COPY into a temporary table in a transaction runs at once, and says so where its rows outlive a ROLLBACK: not where its
-    /// ON COMMIT takes them at either end, nor out of a transaction.
+    /// What a transaction does to its session's temporary tables goes with its ROLLBACK, a COPY's rows too, and stays with its COMMIT.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_copy_into_a_temporary_table_says_a_rollback_keeps_its_rows() {
+    async fn a_rollback_undoes_a_copy_into_a_temporary_table() {
         let mut wire = Wire::open().await;
         wire.sql("CREATE TEMP TABLE kept (a INT)").await;
         wire.sql("CREATE TEMP TABLE emptied (a INT) ON COMMIT DELETE ROWS").await;
-        for (table, open, said, rows) in [("kept", true, true, "1"), ("emptied", true, false, "0"), ("kept", false, false, "2")] {
+        for (table, open, end, rows) in [("kept", true, "ROLLBACK", "0"), ("kept", true, "COMMIT", "1"), ("emptied", true, "COMMIT", "0"), ("kept", false, "", "2")] {
             if open {
                 wire.sql("BEGIN").await;
             }
             let heard = wire.ask(&[query(&format!("COPY {table} FROM STDIN")), data("1\n"), DONE]).await;
             assert_eq!(line(&heard), "G, C COPY 1");
             let notices: Vec<String> = heard.iter().filter(|(kind, _)| *kind == 'N').map(|(_, body)| field(body, "M")).collect();
-            assert_eq!(notices.iter().any(|n| n.contains("ROLLBACK won't undo it")), said, "{table}: {notices:?}");
+            assert_eq!(notices, [""; 0], "{table}: nothing ran at once");
             if open {
-                wire.sql("ROLLBACK").await;
+                wire.sql(end).await;
             }
             assert_eq!(wire.sql(&format!("SELECT count(*) FROM {table}")).await, [rows]);
         }
+        wire.close();
+    }
+
+    /// Statements sent as one land or go together, what they do to the session's temporary tables too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn statements_sent_together_change_a_temporary_table_together() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TEMP TABLE kept (a INT)").await;
+        for (sent, rows) in [
+            ("INSERT INTO kept VALUES (1); SELECT 1/0", "0"),
+            ("CREATE TEMP TABLE more (a INT); INSERT INTO kept VALUES (1); DROP TABLE kept; SELECT 1/0", "0"),
+            ("INSERT INTO kept VALUES (1); BEGIN; INSERT INTO kept VALUES (2); ROLLBACK", "0"),
+            ("INSERT INTO kept VALUES (1); INSERT INTO kept VALUES (2)", "2"),
+            ("INSERT INTO kept VALUES (3); COMMIT; INSERT INTO kept VALUES (4); SELECT 1/0", "3"),
+            ("DELETE FROM kept; CREATE TEMP TABLE more (a INT)", "0"),
+        ] {
+            wire.ask(&[query(sent)]).await;
+            assert_eq!(wire.sql("SELECT count(*) FROM kept").await, [rows], "{sent}");
+        }
+        assert_eq!(wire.sql("SELECT count(*) FROM more").await, ["0"], "made by the last ones alone");
         wire.close();
     }
 
