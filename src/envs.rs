@@ -315,7 +315,7 @@ pub(crate) fn branch_db(toml: &Toml, name: &str) -> Result<String> {
 /// environments, whose databases an apply changes rather than a checkout).
 pub(crate) fn branch_database(toml: &Toml, name: &str) -> Option<(String, String)> {
     let db = branch_db(toml, name).ok()?;
-    let from = database(&clone_of(toml, &db).unwrap_or_else(|| source(toml, "prod")));
+    let from = database(&clone_of(toml, &db).unwrap_or_else(|| "prod".into()));
     Some((db, from))
 }
 
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn a_branchs_database_is_its_name_made_from_branchs_clone_else_prod() {
-        let bare = toml("[project]\nname = \"s\"\n");
+        let bare = toml("[project]\nname = \"s\"\nserver = \"https://x\"\n");
         assert_eq!(branch_database(&bare, "feature/x"), Some(("feature_x".into(), "prod".into())));
         assert_eq!(branch_database(&bare, "dev"), Some(("dev".into(), "prod".into())), "dev is a branch's name, like any other");
         let made = toml("[branch]\nclone = \"staging\"\n[env.test]\nclone = \"prod\"\n");
@@ -484,7 +484,6 @@ mod tests {
         assert_eq!(database_of(&local, LOCAL), "lake");
         assert_eq!(database_of(&local, "test"), "finance_test");
         assert_eq!(database_of(&toml("[project]\nname = \"s\"\nserver = \"https://x\"\n"), LOCAL), "local", "a project with a place keeps its own");
-        assert_eq!(branch_database(&local, "feature-x"), Some(("feature_x".into(), "lake".into())));
         assert!(branch_db(&local, "lake").is_err(), "a Git branch named lake is the local database's name, not a branch");
         assert!(branch_db(&local, "test").is_err(), "a declared environment is not a branch");
     }

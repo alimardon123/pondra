@@ -310,7 +310,8 @@ fn offers(dir: &Path, repo: String, approvers: Option<&str>) -> Result<GitHub> {
 }
 
 /// Step 1: `.github/workflows/pondra-{name}.yml` under the Git root (GitHub reads the root's workflows only). A file that is
-/// ours already is said to be; one that differs is kept (and said so) unless `force` writes ours over it. The workflow of
+/// ours already is said to be; one that differs is kept (and said so) unless `force` writes ours over it, or it is `before`, the one
+/// ci init wrote until now (a local project's). The workflow of
 /// before, `pondra.yml`, is named and left. Returns the files this step wrote, for the `git add` that follows.
 fn write_workflow(root: &Path, name: &str, ours: &str, before: &str, force: bool) -> Result<Vec<PathBuf>> {
     let dir = root.join(".github/workflows");

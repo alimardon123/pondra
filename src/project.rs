@@ -2106,7 +2106,7 @@ mod tests {
     #[test]
     fn the_environment_with_a_url_is_the_checked_out_branchs() {
         let at = |url: Option<&str>| Where { env: None, project: "proj".into(), url: url.map(String::from), lake: None, token: None, owner: None };
-        let t = parse("[env.prod]\n\n[branch]\n");
+        let t = Toml { local: false, ..parse("[env.prod]\n\n[branch]\n") }; // (as `toml_of` has it with a --url)
         let dir = std::env::temp_dir().join(format!("pondra-env-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         if git(&dir, &["rev-parse", "--git-dir"]).is_none() {

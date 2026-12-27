@@ -600,7 +600,10 @@ impl Maker<'_> {
                 Err(e) => (None, Some(format!("{folder}'s pondra.toml isn't read, so {branch} made no database: {e:#}"))),
             },
         };
-        let local = toml.as_ref().is_some_and(|t| t.local);
+        // (a pondra.toml with no server is a server's project here: this node is its place, and holds its prod. But not where the
+        // node is the project's own `lake/`: its branches are folders beside that one, which `pondra branch` makes, ADR-206)
+        let local = toml.as_ref().is_some_and(|t| t.local) && crate::ddl::lake_name(&self.app.lake) == crate::envs::LOCAL_DB;
+        let toml = toml.map(|t| crate::envs::Toml { local: false, ..t });
         let Some((db, from)) = toml.and_then(|t| crate::envs::branch_database(&t, branch)) else { return Ok((None, notice)) };
         if local {
             // (a project with no server makes its branch's database where `lake/` is, with `pondra branch`: a checkout has no such folder)
