@@ -1,0 +1,252 @@
+---
+title: CREATE IDENTITY PROVIDER
+description: Trust a company's sign-in, by OpenID Connect, so its people sign in to Pondra with their own accounts.
+---
+
+An identity provider is a company's sign-in service, reached by OpenID Connect. Once one is added, the tokens it signs
+sign people in at every door of the node: the console, the HTTP API and the Postgres port. Only a superuser, or the
+admin token, runs these statements. For the whole set-up, see [single sign-on](/pondra/guides/single-sign-on/).
+
+Add one provider, for Acme's staff, with the secret that Pondra's app holds there:
+
+```sql norun
+-- The client secret of Pondra's app at the provider, kept in the lake
+CREATE SECRET acme_client (TYPE generic, CLIENT_SECRET '…');
+
+-- Acme's staff sign in with their company accounts, through the button labelled Acme
+CREATE IDENTITY PROVIDER acme (
+  ISSUER 'https://acme.okta.com',
+  CLIENT_ID 'pondra-app',
+  SECRET 'acme_client',
+  USERS 'listed',
+  LABEL 'Sign in with Acme'
+);
+```
+
+The provider is asked for its keys when the statement runs, so a mistyped issuer is refused at once. The sign-in
+then works with the keys it was given.
+
+## Syntax
+
+```sql norun
+-- Adds a provider, or replaces it with every option given again
+CREATE [OR REPLACE] IDENTITY PROVIDER [IF NOT EXISTS] name (
+  ISSUER '…',
+  CLIENT_ID '…'
+  [, option 'value' …]
+);
+
+-- Ends a provider; the sessions it made end at once
+DROP IDENTITY PROVIDER [IF EXISTS] name;
+
+-- Says what the provider is for
+COMMENT ON IDENTITY PROVIDER name IS '…';
+```
+
+| Form | What it does |
+|---|---|
+| [Add one](#add-one) | Adds a provider with its issuer and client ID, and its options. |
+| [Change one](#change-one) | Replaces a provider: `CREATE OR REPLACE` with every option again. |
+| [Drop one](#drop-one) | Ends a provider, and the sessions it made. |
+| [Describe one](#describe-one) | Gives a provider a comment, and lists the providers there are. |
+
+| Option | Default | What it does |
+|---|---|---|
+| [ISSUER](#issuer-and-client-id) | (required) | The provider's issuer, exactly as its tokens' `iss` name it. |
+| [CLIENT_ID](#issuer-and-client-id) | (required) | Pondra's app at the provider, which the sign-in and the tokens' audience name. |
+| [SECRET](#the-client-secret) | none | A secret of the lake that holds the app's client secret. |
+| [AUDIENCE](#issuer-and-client-id) | none | Other audiences its tokens may carry, such as a driver's or a service's. |
+| [USER_CLAIM](#who-signs-in) | `email` | The claim that names the user. |
+| [ROLES_CLAIM](#who-signs-in) | none | The claim whose values are the roles a sign-in is given. |
+| [USERS](#who-signs-in) | `listed` | Who may sign in: only users made here, or anyone the provider vouches for. |
+| [SCOPES](#scopes-and-label) | `openid email profile` | What a sign-in asks the provider for. |
+| [LABEL](#scopes-and-label) | the name | The text of the console's button. |
+| [POSTGRES](#postgres-sign-in) | `password` | How the Postgres port asks a user for a token. |
+
+## Add and change
+
+### Add one
+
+Adds a provider. `ISSUER` and `CLIENT_ID` are required; every other option has its default.
+
+**When to use it:** a company wants its staff to sign in with their own accounts, and not with a password of Pondra's.
+
+The example above adds `acme`. A provider with the least it needs names only its issuer and client ID:
+
+```sql norun
+-- The smallest provider: its issuer and the app's client ID
+CREATE IDENTITY PROVIDER beta (ISSUER 'https://beta.example.com', CLIENT_ID 'pondra-app');
+```
+
+### Change one
+
+`ALTER IDENTITY PROVIDER` is refused. To change a provider, write `CREATE OR REPLACE IDENTITY PROVIDER` with every
+option again: an option left out goes back to its default.
+
+**When to use it:** the company's issuer or its label changes.
+
+```sql norun
+-- Acme's label changes; every other option is written again
+CREATE OR REPLACE IDENTITY PROVIDER acme (
+  ISSUER 'https://acme.okta.com',
+  CLIENT_ID 'pondra-app',
+  SECRET 'acme_client',
+  USERS 'listed',
+  LABEL 'Acme staff sign-in'
+);
+```
+
+## Drop and describe
+
+### Drop one
+
+Ends the provider. The sessions that signed in through it end at once, and no one signs in through it again.
+
+**When to use it:** a company's contract ends, and its staff must no longer reach Pondra.
+
+```sql norun
+-- Acme's staff can no longer sign in, and their sessions end
+DROP IDENTITY PROVIDER acme;
+```
+
+### Describe one
+
+`COMMENT ON IDENTITY PROVIDER` says what the provider is for. `SELECT * FROM pondra.objects WHERE kind = 'identity
+provider'` lists the providers with their definitions, for a superuser. `GET /sso` lists each provider's name, label
+and issuer, which is what a sign-in page draws its buttons from.
+
+**When to use it:** a colleague asks which companies can sign in, or a sign-in page needs its buttons.
+
+```sql norun
+-- A note on what the provider is for
+COMMENT ON IDENTITY PROVIDER acme IS 'Acme staff, through their company accounts';
+```
+
+## The app and its client
+
+### Issuer and client ID
+
+`ISSUER` is the provider's address, and it must match the `iss` claim of its tokens exactly. It is an `https://`
+address, or `http://` for a provider on this machine, and it can't have a `?` or a `#`. `CLIENT_ID` is the app's ID
+at the provider, and every token must name it as its audience. `AUDIENCE` lists other audiences that tokens may carry,
+for drivers and services.
+
+**When to use it:** a service signs in with its own token, whose audience is not the console's.
+
+```sql norun
+-- A provider whose tokens also name the analytics service as their audience
+CREATE IDENTITY PROVIDER acme (
+  ISSUER 'https://acme.okta.com',
+  CLIENT_ID 'pondra-app',
+  AUDIENCE ('analytics-service')
+);
+```
+
+### The client secret
+
+`SECRET` names a secret of the lake that holds the app's client secret. The secret must exist before the provider is
+added: `CREATE SECRET name (TYPE generic, CLIENT_SECRET '…')` makes it.
+
+**When to use it:** the provider asks the app for its secret, as a confidential app does.
+
+```sql norun
+-- The secret must be made first, and then the provider names it
+CREATE SECRET acme_client (TYPE generic, CLIENT_SECRET '…');
+```
+
+### Scopes and label
+
+`SCOPES` is what a sign-in asks the provider for, and `openid` must be among the words. `LABEL` is the text of the
+console's button: when it is left out, the button shows the provider's name.
+
+**When to use it:** the provider needs a group claim, which the default scopes don't ask for.
+
+```sql norun
+-- A sign-in that also asks for the groups claim
+CREATE IDENTITY PROVIDER acme (
+  ISSUER 'https://acme.okta.com',
+  CLIENT_ID 'pondra-app',
+  SCOPES 'openid email profile groups',
+  LABEL 'Sign in with Acme'
+);
+```
+
+## Who signs in
+
+### Users
+
+`USERS 'listed'`, the default, lets in only the users made here: `CREATE USER "ana@acme.com"`, with the name as the
+provider gives it. `USERS 'any'` lets in anyone the provider vouches for, with the grants of `public` and the roles
+the sign-in claims.
+
+**When to use it:** a company's staff are each made as a user first (`listed`), or the whole company may sign in
+without one (`any`).
+
+```sql norun
+-- Anyone the provider vouches for may sign in, with public's grants
+CREATE IDENTITY PROVIDER partners (
+  ISSUER 'https://partners.example.com',
+  CLIENT_ID 'pondra-app',
+  USERS 'any'
+);
+```
+
+### User and role claims
+
+`USER_CLAIM` names the claim that is the user's name, and `email` is the default. With `email`, a token whose
+`email_verified` is false is refused. `ROLES_CLAIM` names a claim whose values are the roles of that sign-in. A
+claim can be a path into the token, such as `realm_access.roles`.
+
+**When to use it:** the provider sends the roles of each person, and Pondra should give them the same roles.
+
+```sql norun
+-- The user is named by the login claim; the roles come from realm_access.roles
+CREATE IDENTITY PROVIDER acme (
+  ISSUER 'https://acme.okta.com',
+  CLIENT_ID 'pondra-app',
+  USER_CLAIM 'preferred_username',
+  ROLES_CLAIM 'realm_access.roles'
+);
+```
+
+## Postgres sign-in
+
+`POSTGRES 'password'`, the default, has the Postgres port take the provider's token as a password. `POSTGRES 'oauth'`
+has it ask the user for a token itself, through `OAUTHBEARER`, which psql 18 supports.
+
+**When to use it:** a Postgres client signs in with a company account, and has no password to send.
+
+```sql norun
+-- psql 18 gets the token itself, through OAUTHBEARER
+CREATE IDENTITY PROVIDER acme (
+  ISSUER 'https://acme.okta.com',
+  CLIENT_ID 'pondra-app',
+  POSTGRES 'oauth'
+);
+```
+
+## What it answers
+
+A statement that changes something answers with a JSON line over HTTP. Adding a provider answers its name, its
+issuer, and how many of the issuer's keys it was given; dropping one answers its name and `dropped`:
+
+```text
+{"identity_provider":"acme","issuer":"https://acme.okta.com","keys":2}
+{"identity_provider":"acme","dropped":true}
+```
+
+## Good to know
+
+- The issuer is asked for its keys when the statement runs. An issuer that can't be reached is refused with `58030`,
+  and nothing is changed.
+- `ISSUER` must be an `https://` address, or `http://` on this machine. A `?` or a `#` in it is refused.
+- `ALTER IDENTITY PROVIDER` is refused: use `CREATE OR REPLACE` with every option.
+- A dropped provider stays dropped: `UNDROP` doesn't bring it back. `CREATE IDENTITY PROVIDER` makes one again.
+- `SECRET` must name a secret that exists. A missing one is refused, and the message shows how to make it.
+- With `USER_CLAIM 'email'`, a token whose `email_verified` is false is refused.
+
+## Related
+
+- [Single sign-on](/pondra/guides/single-sign-on/): the whole set-up, from the provider to the console's button.
+- [CREATE SECRET](/pondra/sql/create-secret/): the secret that holds the app's client secret.
+- [CREATE USER, ROLE and GRANT](/pondra/sql/grant/): the users and roles a sign-in is matched to, and their grants.
