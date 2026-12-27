@@ -22,7 +22,7 @@ pub(crate) fn pass() -> Pass {
     ];
     Pass {
         name: "over.target",
-        order: 10,
+        order: 15,
         words: vec![],
         marks: vec![&["conflict", "(", "("], &["conflict", "(", NAMES, "("], &["conflict", "(", NAMES, ",", "("], &["conflict", "(", NAMES, ")", "where"]],
         literals: false,
