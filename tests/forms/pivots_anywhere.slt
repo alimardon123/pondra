@@ -519,9 +519,9 @@ SELECT * FROM (SELECT empid, jan, feb FROM pv_ms) AS q UNPIVOT (sales FOR month 
 query ITTI
 UNPIVOT pv_ms ON * EXCLUDE (empid, dept) INTO NAME m VALUE v ORDER BY 1, 2, 3 LIMIT 3
 ----
+1 electronics apr 4
 1 electronics feb 2
 1 electronics jan 1
-1 electronics mar 3
 
 statement ok
 CREATE OR REPLACE TABLE pn2 (id INT, a INT, b INT, c INT, d INT)

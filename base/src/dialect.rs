@@ -533,7 +533,7 @@ fn names_alone(r: &Rest, open: usize) -> Result<Vec<Splice>, ParserError> {
         }
     }
     if let Some(twice) = names.iter().enumerate().find_map(|(i, n)| names[..i].contains(n).then_some(n)) {
-        return Err(ParserError::ParserError(format!("column \"{twice}\" specified more than once")));
+        return Err(ParserError::ParserError(format!("column \"{twice}\" specified more than once{}", r.ends_at(close))));
     }
     let list = vec![Piece::Text("WITH __named".into()), Piece::Same(open, close + 1), Piece::Text("AS (".into())];
     let end = vec![Piece::Text(") SELECT * FROM __named".into())];

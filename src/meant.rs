@@ -182,6 +182,9 @@ fn joined(t: &TableWithJoins) -> Result<()> {
     for j in &t.joins {
         let (relation, join_operator) = (&j.relation, &j.join_operator);
         if let TableFactor::Table { alias: Some(TableAlias { explicit: false, name, .. }), .. } | TableFactor::Derived { alias: Some(TableAlias { explicit: false, name, .. }), .. } = left {
+            if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("positional") {
+                return Ok(()); // (DuckDB's POSITIONAL JOIN: `friendly` refuses it by name)
+            }
             if name.quote_style.is_none() && ["any", "all"].iter().any(|w| name.value.eq_ignore_ascii_case(w)) {
                 let word = name.value.to_uppercase();
                 anyhow::bail!(crate::codes::coded("42601", format!("{word} JOIN is ClickHouse's: for one match a row use a subquery with DISTINCT ON, or write AS \"{}\" where it is the table's name", name.value)));
