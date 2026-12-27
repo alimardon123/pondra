@@ -52,7 +52,9 @@ pub(crate) fn add(lake: &Lake, ctx: &SessionContext, calls: &crate::engine::Call
         let one = LastCommit { lake: lake.arc(), told: told.clone(), scope: scope.clone(), session: crate::temp::here(), at, signature };
         ctx.register_udf(AsyncScalarUDF::new(Arc::new(one)).into_scalar_udf());
     }
-    ctx.add_analyzer_rule(Arc::new(Written(told)));
+    if NAMES.iter().any(|n| (calls.named)(n)) {
+        ctx.add_analyzer_rule(Arc::new(Written(told))); // (one that may only list them, or call one its text doesn't show, walks no plan for them)
+    }
 }
 
 /// Does the statement of `ctx` call one of them, or may it (`add`)?
