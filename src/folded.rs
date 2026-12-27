@@ -17,7 +17,11 @@ pub(crate) fn pass() -> crate::passes::Pass {
 
 /// A stored body as it is read: its names in lower case.
 pub(crate) fn body(sql: &str) -> Cow<'_, str> {
-    let keyed = crate::dotted_keys::body(sql);
+    let bare = crate::brackets::body(sql);
+    let keyed = match &bare {
+        Some(bare) => Cow::Owned(crate::dotted_keys::body(bare).into_owned()),
+        None => crate::dotted_keys::body(sql),
+    };
     crate::text::folded(&keyed).map_or(keyed, Cow::Owned)
 }
 

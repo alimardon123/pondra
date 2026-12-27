@@ -1834,6 +1834,99 @@ mod tests {
         }
     }
 
+    /// A changed table's old rows are listed once for the reads that find the same ones (invariant 658): the list is another's after a
+    /// further change, a purge, or another table made under the name, and a read of an earlier moment never takes a later one's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_changed_tables_old_rows_are_listed_once_for_the_reads_that_find_the_same() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        let run = |sql: &str| { let (app, node, sql) = (&app, &node, sql.to_string()); async move { run_sql(app, node, &sql).await.unwrap() } };
+        let read = |of: String| { let run = &run; async move { run(&format!("SELECT count(*), sum(n) FROM {of}")).await } };
+        let is = |rows: i64, n: i64| format!("{rows} {n}");
+        let list = || app.lake.state::<crate::old_rows::Kept>().unwrap().newest(&crate::sys::deleted("t"));
+        for sql in ["CREATE TABLE t (id BIGINT, n BIGINT)", "CREATE TABLE other (id BIGINT)", "INSERT INTO t SELECT i, 0 FROM generate_series(1, 100) g(i)", "UPDATE t SET n = 1 WHERE id = 1"] {
+            run(sql).await;
+        }
+        let first = app.lake.visible();
+        assert_eq!(read("t".into()).await, is(100, 1));
+        let one = list().expect("its old row is listed");
+        run("INSERT INTO other VALUES (1)").await;
+        assert_eq!(read("t".into()).await, is(100, 1));
+        assert!(std::sync::Arc::ptr_eq(&one, &list().unwrap()), "nothing of it changed: the same list");
+        run("UPDATE t SET n = 2 WHERE id <= 2").await;
+        assert_eq!(read("t".into()).await, is(100, 4));
+        assert!(!std::sync::Arc::ptr_eq(&one, &list().unwrap()), "two rows more are old");
+        assert_eq!(read(format!("t AT (VERSION => {first})")).await, is(100, 1), "as of a moment before the second change");
+        assert_eq!(read("t".into()).await, is(100, 4), "and now again");
+        run("CHECKPOINT").await;
+        assert_eq!(read("t".into()).await, is(100, 4), "its files written anew");
+        run("DELETE FROM t WHERE id = 3").await;
+        assert_eq!(read("t".into()).await, is(99, 4));
+        for sql in ["DROP TABLE t", "CREATE TABLE t (id BIGINT, n BIGINT)", "INSERT INTO t SELECT i, 1 FROM generate_series(1, 10) g(i)", "DELETE FROM t WHERE id = 10"] {
+            run(sql).await;
+        }
+        assert_eq!(read("t".into()).await, is(9, 9), "another table by its name");
+        // (two that hold rows of the same ids: what one's list leaves out, the other's reads don't, though each has had the other's name)
+        for sql in ["CREATE TABLE a (id BIGINT, n BIGINT)", "INSERT INTO a SELECT i, 0 FROM generate_series(1, 10) g(i)", "CREATE TABLE b CLONE a", "UPDATE b SET n = 1 WHERE id = 2"] {
+            run(sql).await;
+        }
+        assert_eq!(read("b".into()).await, is(10, 1));
+        run("ALTER TABLE a SWAP WITH b").await;
+        run("DELETE FROM b WHERE id = 5").await;
+        assert_eq!((read("a".into()).await, read("b".into()).await), (is(10, 1), is(9, 0)), "swapped");
+    }
+
+    /// A read lists the changes since the last list alone, wherever they lie by now (invariant 658): over changes in any order, with
+    /// their log folded into files, purged, or read first as of a moment past, each read gives the rows a map of them holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_changed_tables_list_grows_with_its_changes() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        let run = |sql: String| { let (app, node) = (&app, &node); async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) } };
+        let is = |rows: &std::collections::BTreeMap<i64, i64>| format!("{} {} {}", rows.len(), rows.values().sum::<i64>(), rows.iter().map(|(id, n)| id * n % 97).sum::<i64>());
+        let read = |of: String| run(format!("SELECT count(*), sum(n), sum(id * n % 97) FROM {of}"));
+        run("CREATE TABLE t (id BIGINT, n BIGINT)".into()).await;
+        run("INSERT INTO t SELECT i, i FROM generate_series(1, 500) g(i)".into()).await;
+        let mut rows: std::collections::BTreeMap<i64, i64> = (1..=500).map(|i| (i, i)).collect();
+        let (mut past, mut next, mut seed) = (vec![], 501, 5u64);
+        let mut draw = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) % n) as i64
+        };
+        for round in 0..70 {
+            let (of, is_, by) = (2 + draw(40), draw(2), 1 + draw(9));
+            let hit = |id: &i64| id % of == is_;
+            match draw(9) {
+                0..4 => {
+                    run(format!("UPDATE t SET n = n + {by} WHERE id % {of} = {is_}")).await;
+                    rows.iter_mut().filter(|(id, _)| hit(id)).for_each(|(_, n)| *n += by);
+                }
+                4 => {
+                    let (of, is_) = (of * 5, is_ * 3);
+                    run(format!("DELETE FROM t WHERE id % {of} = {is_}")).await;
+                    rows.retain(|id, _| id % of != is_);
+                }
+                5 => {
+                    run(format!("INSERT INTO t SELECT i, {by} FROM generate_series({next}, {}) g(i)", next + 19)).await;
+                    rows.extend((next..next + 20).map(|i| (i, by)));
+                    next += 20;
+                }
+                6 | 7 => drop(app.tier_all(0).await.unwrap()),
+                _ => drop(run("CHECKPOINT".into()).await),
+            }
+            past.push((app.lake.visible(), is(&rows)));
+            if draw(3) == 0 {
+                let (at, was) = &past[past.len() - 1 - draw(past.len().min(6) as u64) as usize];
+                assert_eq!(&read(format!("t AT (VERSION => {at})")).await, was, "round {round}, as of {at}");
+            }
+            if draw(4) > 0 {
+                assert_eq!(read("t".into()).await, is(&rows), "round {round}");
+            }
+        }
+        assert_eq!(read("t".into()).await, is(&rows));
+        assert!(app.lake.state::<crate::old_rows::Kept>().unwrap().newest(&crate::sys::deleted("t")).is_some());
+    }
+
     /// A statement of several DDLs, sent again with its job, is done once, whether what it dropped is still gone or was made
     /// again. `DROP TABLE a, b` is one commit (`txn::kept_whole`), under the job's one mark. `DROP VIEW v, w` can't be kept until a
     /// commit, so each of its DDLs leaves its own mark, and neither answers the other; so do an ALTER's actions where one of them
@@ -7231,7 +7324,7 @@ mod tests {
             // (each view's first versions open as of its first run)
             let mut s0 = std::collections::BTreeMap::new();
             for name in ["hist", "moves", "lived"] {
-                s0.insert(name, lines(format!("SELECT CAST(min(__start_at) AS BIGINT) FROM {name}")).await[0].clone());
+                s0.insert(name, lines(format!("SELECT arrow_cast(min(__start_at), 'Int64') FROM {name}")).await[0].clone());
             }
             let mut c = vec![];
             for sql in ["UPDATE customers SET city = 'bergen' WHERE id = 1", "UPDATE customers SET city = 'paris' WHERE id = 1"] {
@@ -7254,7 +7347,7 @@ mod tests {
                 t.push(at(*n).await.to_string());
             }
             let (a, b, cc, d, e, g) = (&t[0], &t[1], &t[2], &t[3], &t[4], &t[6]);
-            let q = |name: &str, cols: &str| format!("SELECT {cols}, CAST(__start_at AS BIGINT), CAST(__end_at AS BIGINT) FROM {name} ORDER BY id, __start_at, __end_at NULLS LAST");
+            let q = |name: &str, cols: &str| format!("SELECT {cols}, arrow_cast(__start_at, 'Int64'), arrow_cast(__end_at, 'Int64') FROM {name} ORDER BY id, __start_at, __end_at NULLS LAST");
             let h = &s0["hist"];
             assert_eq!(lines(q("hist", "id, name, city")).await, [
                 format!("1 ann oslo {h} {a}"), format!("1 ann bergen {a} {b}"), format!("1 ann paris {b} {d}"), format!("1 ann oslo {e} -"),
@@ -18172,7 +18265,7 @@ mod tests {
                 ("", "some DESC NULLS FIRST", false),
                 ("WHERE mixed % 2 = 0", "at DESC", true),
                 ("WHERE at < 30000 AND mixed > 5", "at DESC", true),
-                ("WHERE mixed < 40", "at DESC", false), // (the best pages have fewer such rows than are kept)
+                ("WHERE mixed < 40", "at DESC", false), // (the best pages have fewer such rows than are kept; `wide` gives those of all pages, asked first)
             ] {
                 for table in ["logs", "wide", "keyed"] {
                     for page in ["LIMIT 10", "LIMIT 7 OFFSET 1000"] {
@@ -18183,6 +18276,7 @@ mod tests {
                         cold(&app).await;
                         let told = run_sql(&app, &node, &format!("EXPLAIN ANALYZE {sql}")).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                         let most = read.captures_iter(&told).map(|c| c[1].parse::<f64>().unwrap() * if c.get(2).is_some() { 1e3 } else { 1.0 }).fold(0.0, f64::max);
+                        let few = few || (table == "wide" && at.ends_with("< 40"));
                         assert_eq!(most < 60_000.0, few, "{sql}: {most} rows read: {told}");
                         cold(&app).await;
                         let answer = run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
@@ -35010,7 +35104,7 @@ mod tests {
                 ("3D000", &["CREATE DATABASE x CLONE nope", "ALTER DATABASE nope REFRESH a", "DROP SEQUENCE nodb.x.y"]),
                 // (it is there already)
                 ("42P07", &["CREATE MATERIALIZED VIEW a AS SELECT v, count(*) AS c FROM b GROUP BY v"]),
-                ("42701", &["CREATE TABLE c (id INT, id INT)"]),
+                ("42701", &["CREATE TABLE c (id INT, id INT)", "CREATE TABLE c (id INT, LIKE b)", "CREATE TABLE c (LIKE a, LIKE b)", "CREATE TABLE c (n, n) AS SELECT 1, 2"]),
                 // (it is another kind of thing)
                 ("42809", &["DROP TABLE mv", "ALTER MATERIALIZED VIEW a DETACH"]),
                 // (words that don't read)
