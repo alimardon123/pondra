@@ -6,12 +6,46 @@
 - **Job queues made for Postgres run.** `FOR UPDATE SKIP LOCKED`, locks over a join, and a locking subquery or `WITH` step inside an `UPDATE`: what Oban, River, Graphile Worker, pg-boss, Solid Queue, Delayed Job and Laravel's and Django's workers send.
 - **Indexes that build something.** `CREATE INDEX ON logs (trace_id)` writes a Bloom filter into each new file, so a value that isn't there is found out in 36 ms, not 129. `CREATE INDEX ON logs USING gin (message gin_trgm_ops)` writes the column's words, so `LIKE '%rare%'`, `ILIKE` and a plain `regexp_like` read only the pages that can match: 121 ms, not 648. Nothing runs beside the nodes for either.
 - **Loads.** `COPY INTO` of a folder of 200 small CSVs takes 0.16 s where it took 2.1. A table sent from Python (pandas, Polars, Arrow, DuckDB) is read where it lies, and frames come back in order.
+- **Views keep up from what came.** Distinct counts, the first rows of a join, running totals and windows that go on are worked out from the rows a write brought, not from the whole table, and an `EMIT FINAL` window over a join is kept too. Views that read a view being made again stay readable.
+- **Views over joins of tables with primary keys keep up too.** `… FROM orders JOIN payments ON …`, where both have a `PRIMARY KEY`, moves in the write's own commit: a changed row of tables of a million is in the view after 34 to 52 ms, where it took 0.9 to 8 s. A view made before is kept so once it is made again (`CREATE OR REPLACE MATERIALIZED VIEW`).
+- **Views of totals follow an `UPDATE` or a `DELETE` by its rows**, where they read their table again.
 - **SQL that other tools write.** `CREATE TABLE (LIKE …)`, `WITH NO DATA`, `RETURNING` of the tables beside the one written, a `WITH` that reads the table it writes, `NOT VALID` checks, `TABLE t`, `FETCH FIRST … WITH TIES`, frames' `RENAME`, and job after job that Rails, Django, Prisma and dbt send. The Postgres port shows a `TIMESTAMPTZ` on its session's clock, as Postgres does.
 - **Python, JavaScript, PySpark and web pages say all that SQL says.** A method for each statement that manages a lake, every option of merge, update and delete, live tables, and `connect()` in a page with rows in, lookups and changes out.
 - **Teams.** `pondra ci init` gives each project users of its own, which reach only its schemas; production takes only what test passed; a clone keeps its base's protections; and what a project keeps can't be read at another door.
 - **Extensions** can require others, run jobs on a schedule and add clauses of their own to SQL.
 - **The docs are new**: a page for each job, and every answer shown in them is checked against the program.
 - **A cluster shares more.** A join or a `GROUP BY` by a text key runs where the rows lie, as one by a number does.
+
+### Answers that were wrong
+
+These were wrong in 0.90.6 and are right in 0.91.0:
+
+- **An `END` too many ended a statement where it stood.** `DELETE FROM t END WHERE id = 1` deleted every row of `t`. It is refused now, as in Postgres.
+- **A materialized view could hold a row too many** where it joined a table with a primary key and one load gave a key of that table twice, or where it read a view of rows over a view of rows over a join. Make such a view again (`CREATE OR REPLACE MATERIALIZED VIEW`) if it was made by 0.90.
+- **A view kept over groups worked out whole** (a `median`, a window) by a `JSONB` column could miss a write.
+- **A query of two tables could see one of them a write ahead of the other.** All it reads is of one commit now.
+- **Two `UPDATE`s of one row could both be told they were done** where the bucket took longer than a minute to answer one commit.
+- **`COPY INTO` left out files** older than 64 days, and those a table made again by `CREATE OR REPLACE TABLE` had loaded before.
+- **`regexp_extract` and its like**: a `.` stops at the end of a line, as in DuckDB.
+- **`generate_series` by days** goes on past the day the clocks change, in every time zone.
+- **`SELECT … FOR UPDATE SKIP LOCKED`** over a `BYTEA` key gave one job to two workers.
+- **A condition could fail on a row that was deleted** or changed since: `WHERE a::INT = 5` on a text that is gone.
+- **A statement nested thousands of levels deep** is refused, where it could stop the node.
+- **`pondra sql --dir lake "…"` beside a server** now and then waited for ever before it sent its statement.
+- **What `pondra apply` keeps of a project** can no longer be read by any signed-in user.
+
+### Faults we know of
+
+Mended next, in 0.92.0. Each is rare, and nothing stored is lost by any of them.
+
+- A `NaN` that a query works out (`0.0 / 0.0`) is another group and another value than `'NaN'`.
+- A subquery that reads `b.i` of the outer query's table `b`, where its own table has a `JSONB` or `STRUCT` column named `b`, reads that column's field.
+- A `UNION` of two STRUCTs with different fields keeps the fields of one of them. Give both the same fields.
+- A length inside a list's type isn't kept: `ARRAY['abc']::VARCHAR(2)[]` holds `abc`.
+- JSON inside a list, a struct or a map is written as a text by `to_json`.
+- `format('%2$s %1$s %s', 'a', 'b', 'c')` gives `b a a`, where Postgres gives `b a b`.
+- After an HTTP client goes away in the middle of an `UPDATE`, other writes of those rows can answer 40001 (try again) for up to a minute.
+- Totals over a join that meets a row several times count it once for each, as in every SQL database. A warning says so where a foreign key tells it.
 
 ### What you may have to change
 
