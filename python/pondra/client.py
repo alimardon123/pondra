@@ -290,6 +290,7 @@ def _cut(r):
     be waiting for its next piece, and closes it itself once that says its end. A fork's child leaves its parent's answers be."""
     if r.pid != os.getpid():
         return
+    import socket  # (loaded already, by the connection)
     r.cut = True
     try:
         s = socket.socket(fileno=r.fileno())
