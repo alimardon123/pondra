@@ -5048,7 +5048,7 @@ async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Ar
         found.add(f)?;
         new.push(rows);
     }
-    new = crate::change::as_proposed(new, proposed, &meta.key)?;
+    new = crate::change::as_proposed(meta, new, proposed, &meta.key)?;
     let old = crate::change::kept_back(stored, rules, old, &mut found)?;
     Ok(Some(((old, new, at, locked), found)))
 }
