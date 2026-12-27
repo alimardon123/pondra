@@ -239,7 +239,7 @@ const CALL: usize = 5;
 fn weight(e: &mut Expr) -> usize {
     use BinaryOperator as O;
     use Expr as X;
-    match e {
+    match &*e {
         // (`j - 'key'` is JSON's; which of the two `a - b` is, its columns say)
         X::BinaryOp { op: O::Minus, right, .. } => if matches!(&**right, X::Value(v) if matches!(v.value, Value::Number(..))) { 1 } else { 3 },
         X::BinaryOp { op: O::Plus | O::Multiply | O::Divide | O::Modulo | O::StringConcat | O::And | O::Or | O::Xor | O::BitwiseAnd | O::BitwiseOr, .. } => 1,
@@ -247,8 +247,7 @@ fn weight(e: &mut Expr) -> usize {
         X::BinaryOp { .. } => 3,
         X::Identifier(_) | X::CompoundIdentifier(_) | X::Value(_) | X::TypedString(_) | X::Interval(_) | X::Wildcard(_) | X::QualifiedWildcard(..) => 0,
         X::Nested(_) | X::UnaryOp { .. } => 2,
-        e if left(e).is_some() => 2,
-        _ => CALL,
+        _ => if left(e).is_some() { 2 } else { CALL },
     }
 }
 
