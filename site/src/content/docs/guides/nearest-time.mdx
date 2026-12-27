@@ -112,14 +112,27 @@ when its quote arrives after a newer one. A quote that arrives after a trade doe
 
 `ON` is what keeps a trade to the quotes of its own symbol. Leave it out, and the latest quote of any symbol counts:
 
-```sql
--- No key: the XYZ trade gets the latest ABC quote
+<Ways ours sql={`-- No key: the XYZ trade gets the latest ABC quote
 SELECT t.id, t.qty, q.price
 FROM trades t
 ASOF JOIN quotes q
   MATCH_CONDITION (t.ts >= q.ts)
-ORDER BY t.id;
-```
+ORDER BY t.id`} python={`# No key: the XYZ trade gets the latest ABC quote
+(
+    db.table("trades")
+    .join_asof(db.table("quotes"), on="ts")
+    .select("id", "qty", "price")
+    .sort("id")
+    .show()
+)`} javascript={`// No key: the XYZ trade gets the latest ABC quote
+console.log(
+  await db
+    .table("trades")
+    .joinAsof(db.table("quotes"), { on: "ts" })
+    .select("id", "qty", "price")
+    .sort("id")
+    .rows(),
+);`} />
 
 ```text
 +----+-----+-------+
@@ -159,15 +172,37 @@ ORDER BY t.id;
 
 Turn the comparison round to take the first quote at or after each trade: `t.ts <= q.ts`.
 
-```sql
--- Each trade, with the first quote at or after it
+<Ways ours sql={`-- Each trade, with the first quote at or after it
 SELECT t.id, t.qty, q.price
 FROM trades t
 ASOF JOIN quotes q
   MATCH_CONDITION (t.ts <= q.ts)
   ON t.sym = q.sym
-ORDER BY t.id;
-```
+ORDER BY t.id`} python={`# Each trade, with the first quote at or after it
+(
+    db.table("trades")
+    .join_asof(
+        db.table("quotes"),
+        on="ts",
+        by="sym",
+        strategy="forward",
+    )
+    .select("id", "qty", "price")
+    .sort("id")
+    .show()
+)`} javascript={`// Each trade, with the first quote at or after it
+console.log(
+  await db
+    .table("trades")
+    .joinAsof(db.table("quotes"), {
+      on: "ts",
+      by: "sym",
+      strategy: "forward",
+    })
+    .select("id", "qty", "price")
+    .sort("id")
+    .rows(),
+);`} />
 
 ```text
 +----+-----+-------+
