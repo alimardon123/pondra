@@ -235,7 +235,6 @@ mod windows_by_batch; // (a window over rows sorted by group, answered a batch a
 mod best_rows; // (each group's best few rows held before the sort of a `row_number() … <= 3`: beside `first_rows`)
 mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
-mod one_report;
 mod true_orders;
 mod cut_first; // (a LIMIT's and an OFFSET's rows are cut before another order sorts them: where `true_orders` has the sorts placed)
 mod merge_joins; // (a sort-merge join's condition reads the columns it names: a query run again when memory ran out has them)
