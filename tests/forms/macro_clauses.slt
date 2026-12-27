@@ -1,0 +1,78 @@
+# A clause beside a macro or a function of one's own: DuckDB writes a macro's OVER on the one aggregate of its body, and
+# every other clause is refused, where it was left out without a word.
+
+statement ok
+CREATE TABLE mc_t AS SELECT * FROM (VALUES (1, 'a'), (5, 'b'), (5, 'b')) t(x, k)
+
+statement ok
+CREATE MACRO mc_tot(v) AS sum(v)
+
+statement ok
+CREATE MACRO mc_more(v) AS sum(v) + 1
+
+statement ok
+CREATE MACRO mc_inc(v) AS v + 1
+
+statement ok
+CREATE MACRO mc_two(v) AS max(v) - min(v)
+
+statement ok
+CREATE MACRO mc_sub(v) AS v + (SELECT sum(x) FROM mc_t)
+
+query II rowsort
+SELECT x, mc_tot(x) OVER () FROM mc_t
+----
+1 11
+5 11
+5 11
+
+query II rowsort
+SELECT x, mc_more(x) OVER (PARTITION BY k) FROM mc_t
+----
+1 2
+5 11
+5 11
+
+query I
+SELECT mc_more(x) FROM mc_t
+----
+12
+
+statement error 42809
+SELECT mc_tot(x) FILTER (WHERE x > 1) FROM mc_t
+
+statement error 42809
+SELECT mc_tot(DISTINCT x) FROM mc_t
+
+statement error 42809
+SELECT mc_tot(x ORDER BY x) FROM mc_t
+
+statement error 42809
+SELECT mc_inc(x) FILTER (WHERE x > 1) FROM mc_t
+
+statement error where its body holds one aggregate
+SELECT mc_inc(x) OVER () FROM mc_t
+
+statement error where its body holds one aggregate
+SELECT mc_two(x) OVER () FROM mc_t
+
+statement error 42809
+SELECT mc_sub(x) OVER () FROM mc_t
+
+statement ok
+CREATE FUNCTION mc_f(v INT) RETURNS INT LANGUAGE sql AS $$ SELECT v + 1 $$
+
+statement error 42809
+SELECT mc_f(x) OVER () FROM mc_t
+
+statement error 42809
+SELECT mc_f(DISTINCT x) FROM mc_t
+
+statement error 42809
+SELECT first_value(DISTINCT x) OVER (ORDER BY k) FROM mc_t
+
+statement error 42809
+SELECT first_value(x ORDER BY x) OVER (ORDER BY k) FROM mc_t
+
+statement error 42809
+SELECT nth_value(x, 1) FILTER (WHERE x > 1) OVER (ORDER BY k) FROM mc_t

@@ -1,0 +1,167 @@
+# The finer points of a pivot, with DuckDB 2.0's answers: a NULL in an IN list, bare names there, an alias with no AS, no values, values of any type
+
+statement ok
+CREATE TABLE pv_pe (g VARCHAR, x INT, i INT)
+
+query T
+PIVOT pv_pe ON g USING sum(x)
+----
+
+query T
+PIVOT pv_pe ON g USING sum(x) GROUP BY i
+----
+
+statement ok
+INSERT INTO pv_pe VALUES (NULL, 1, 1), (NULL, 2, 2)
+
+query I rowsort
+PIVOT pv_pe ON g USING sum(x)
+----
+1
+2
+
+query I rowsort
+PIVOT pv_pe ON g USING sum(x) GROUP BY i
+----
+1
+2
+
+query II rowsort
+PIVOT pv_pe ON g IN (NULL) USING sum(x)
+----
+1 1
+2 2
+
+query II rowsort
+PIVOT pv_pe ON g IS NULL USING sum(x)
+----
+1 1
+2 2
+
+query TII
+PIVOT pv_pe ON x IS NULL, i > 1 USING count(*)
+----
+NULL 1 1
+
+statement ok
+CREATE TABLE pv_un (name VARCHAR, value INT, a INT, b INT)
+
+statement ok
+INSERT INTO pv_un VALUES ('n', 5, 1, 2)
+
+statement ok
+CREATE TABLE pv_pt (g VARCHAR, x INT, i INT)
+
+statement ok
+INSERT INTO pv_pt VALUES ('a', 1, 1), ('b', 2, 1), ('a', 3, 2)
+
+query III rowsort
+SELECT * FROM pv_pt PIVOT (sum(x) + 1 FOR g IN ('a', 'b'))
+----
+1 2 3
+2 4 NULL
+
+query III rowsort
+SELECT * FROM pv_pt PIVOT (sum(x) FOR g IN (a, b))
+----
+1 1 2
+2 3 NULL
+
+query III rowsort
+SELECT * FROM pv_pt PIVOT (sum(x) FOR g IN ('a' one, 'b' two))
+----
+1 1 2
+2 3 NULL
+
+query III rowsort
+PIVOT pv_pt ON g IN ('a' one, 'b' two) USING sum(x)
+----
+1 1 2
+2 3 NULL
+
+query III rowsort
+PIVOT pv_pt ON g IN (a, b) USING sum(x)
+----
+1 1 2
+2 3 NULL
+
+query III rowsort
+PIVOT_WIDER pv_pt ON g USING sum(x)
+----
+1 1 2
+2 3 NULL
+
+query TITI rowsort
+PIVOT_LONGER pv_un ON a, b
+----
+n 5 a 1
+n 5 b 2
+
+statement ok
+CREATE TABLE pv_pn AS SELECT * FROM (VALUES (1, 1), (2, 1), (10, 1)) t(g, x)
+
+query III
+PIVOT pv_pn ON g USING sum(x)
+----
+1 1 1
+
+statement ok
+CREATE TABLE pv_pl AS SELECT * FROM (VALUES (['a','b'], 1), (['c, d'], 2), ([NULL, 'x'], 3), (NULL, 4)) t(g, x)
+
+query III
+PIVOT pv_pl ON g USING sum(x)
+----
+2 3 1
+
+statement ok
+CREATE TABLE pv_ps AS SELECT * FROM (VALUES ({'a': 1, 'b': 'x'}, 1), ({'a': NULL, 'b': 'y'}, 2)) t(g, x)
+
+query II
+PIVOT pv_ps ON g USING sum(x)
+----
+1 2
+
+statement ok
+CREATE TABLE pv_pb AS SELECT * FROM (VALUES ('\x01\x02'::BLOB, 1), ('ab'::BLOB, 2)) t(g, x)
+
+query II
+PIVOT pv_pb ON g USING sum(x)
+----
+1 2
+
+statement ok
+CREATE TABLE pv_pts AS SELECT * FROM (VALUES (TIMESTAMP '2024-01-02 00:00:00', 1), (TIMESTAMP '2024-01-02 10:30:00.5', 2)) t(g, x)
+
+query II
+PIVOT pv_pts ON g USING sum(x)
+----
+1 2
+
+statement ok
+CREATE TABLE pv_piv AS SELECT * FROM (VALUES (INTERVAL 1 MONTH, 1), (INTERVAL 30 DAY, 2), (INTERVAL 36 HOUR, 4)) t(g, x)
+
+query III
+PIVOT pv_piv ON g USING sum(x)
+----
+1 2 4
+
+statement ok
+CREATE TABLE pv_pfl AS SELECT * FROM (VALUES (1.0::DOUBLE, 1), (0.1::DOUBLE, 2), (1e20::DOUBLE, 3), ('nan'::DOUBLE, 4)) t(g, x)
+
+query IIII
+PIVOT pv_pfl ON g USING sum(x)
+----
+2 1 3 4
+
+statement ok
+CREATE TABLE pv_pbo AS SELECT * FROM (VALUES (true, 1), (false, 2), (NULL, 4)) t(g, x)
+
+query II
+PIVOT pv_pbo ON g USING sum(x)
+----
+2 1
+
+query II
+PIVOT pv_pbo ON g IN (true, NULL) USING sum(x)
+----
+1 4
