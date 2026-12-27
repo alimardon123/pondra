@@ -37,8 +37,18 @@ pub(crate) fn indexes() -> Vec<(String, Index, Arc<TableMeta>)> {
 /// Carries `stmt` out (`own` says it is one). One of several columns (`DROP COLUMN a, b`) changes them all or none.
 pub(super) async fn run(app: &App, s: &str, stmt: &Stmt, by: &crate::auth::Principal) -> Result<Value> {
     let scope = &by.scope;
-    let stmt = Box::pin(crate::write::constants_told(&app.lake, stmt.clone(), by)).await?; // (its times are the session's clock's, as a lake table's ALTER's)
-    let Stmt::Ddl(d) = &stmt else { return altered(app, s, &stmt.table(), &stmt, scope).await };
+    // (its times are the session's clock's, as a lake table's ALTER's)
+    let told = match stmt {
+        Stmt::Ddl(d) => Some(Stmt::Ddl(d.clone())),
+        Stmt::AddFilled(table, f, identity, quiet) => Some(Stmt::AddFilled(table.clone(), f.clone(), identity.clone(), *quiet)),
+        _ => None, // (it says no time)
+    };
+    let told = match told {
+        Some(stmt) => Some(Box::pin(crate::write::constants_told(&app.lake, stmt, by)).await?),
+        None => None,
+    };
+    let stmt = told.as_ref().unwrap_or(stmt);
+    let Stmt::Ddl(d) = stmt else { return altered(app, s, &stmt.table(), stmt, scope).await };
     let was = d.first().and_then(|d| match d { Ddl::AlterColumn { table, .. } => peek(s, |x| x.tables.get(table).cloned()).map(|t| (table.clone(), t)), _ => None });
     let mut out = Value::Null;
     for d in d {
