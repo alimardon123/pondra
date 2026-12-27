@@ -419,11 +419,18 @@ pub struct Attached {
     /// which are what they were when it was attached (a node of a build before connections reads those).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+    /// A branch's copy of its base's attachment, not yet bound here (`branch::copied`). Read-only: an attachment over a
+    /// connection that waits is marked here too (`ext::read_attached`), so it waits with its connection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
 }
 
 /// The table of files a name of an attached catalog is (None: not one of theirs).
 pub fn attached_table(all: &[(String, Attached)], parts: &[String]) -> Result<Option<String>> {
     let Some((_, a)) = all.iter().find(|(n, _)| *n == parts[0]) else { return Ok(None) };
+    if a.waiting {
+        return Err(crate::branch::attachment_waits(&parts[0]));
+    }
     let rest = &parts[1..];
     if a.kind == "kafka" {
         let [topic] = rest else { bail!("{}: a Kafka cluster's topics are {0}.topic", parts[0]) };

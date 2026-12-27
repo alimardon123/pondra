@@ -240,3 +240,28 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    plan of a change that hasn't passed is never kept. A plan's id does not cover the path; the record keeps the files, `tested`,
    `passed` and the path it ran with. Judged by the unit tests of `apply::files_hash` and `envs::release_path`, and by
    `tools/project_check.py`'s release-path checks, which fail without the check.
+640. **In a branch, its maker reads through SQL no row of the base that they may not read in the base** (`branch::door`,
+   `branch/withheld.rs`, `make`, `refresh_body`, ADR-162): a table they don't read whole there (every column, every row) comes with no
+   rows, and none is in the branch's catalog, log or files. It goes by a list of what may come, stamped where the statement comes in: a
+   missing list, a table made since it and a hidden table whose owner isn't known are withheld. A hidden table goes as its owner
+   (`Rows::owner_of`), and the log is folded, never copied, unless the maker reads everything. The base's pin keeps the maker, whose
+   rights a REFRESH asks again there; a base on another server goes by the user its pin is asked with. `cargo test --lib withheld`;
+   `environments_check.py` (`withheld_check`, and `--across`: "a base on another server goes by the rights of the user…").
+641. **What reaches outside waits in a clone until the branch binds it: a connection, an attached lake, an outside catalog or a function's address
+   copied from its base is refused (55000) while it waits, and only a bind here clears the mark** (`branch::copied`, `branch::waits`, `ADR-162`).
+   `make` marks each base copy of `cn/`, `a/`, `o/` and `f/` (not an attachment at a moment, not an agent's branch, not an attachment over a
+   connection, which waits with it); the openings refuse by the one helper's words; CREATE OR REPLACE and ALTER CONNECTION, a plain ATTACH over the
+   entry, POST `/functions/{name}` and an apply's own statement clear it. `apply.rs` skips an attachment only when it is present and not waiting.
+   Judged by `tools/environments_check.py`'s `waiting_check`: each of the four is refused with its words in a branch, works in its base, and works
+   once bound; a stand-in server counts no request from the branch before binding.
+642. **An apply of a project with `[project] schemas` changes nothing outside them, at any door** (`protect::Fence`, `protect::outside`, ADR-163).
+   The fence is in the apply's `Scope`, so it goes where the scope goes: a procedure, a script, a test, a Python procedure's token. Every
+   statement is asked at `protect::door`, by names resolved as its own path resolves them, in matches with no `_` arm; a row door in
+   `rights::may_in`; a sequence as it moves (`seq::may_move`), on a leader for a follower too (`change::Asked::fence`); any other HTTP route
+   that changes something is refused whole. A fenced caller starts no other apply, test or approval. What isn't known is refused.
+   `cargo test --lib a_fence_holds_every_statement`, `the_door_asks_the_fence_of_who_sends`,
+   `a_fence_stays_on_its_scope_and_holds_at_the_row_doors`; `tools/project_check.py` (`fence_check`).
+643. **A task keeps the fence it was made with, whoever asks for a run** (`runs::Task::fence`, ADR-163). `protect::door` sets it from its
+   maker's scope over whatever the request says; `run_tick` and `values` hold each run to it, its Python's token too (`Who::lend`); a plan
+   makes a task again whose fence isn't what the project gives now. A node from before `format::FENCED` never opens such a lake.
+   `cargo test --lib a_tasks_fence_is_kept_and_signed`; `tools/project_check.py` (`fence_check`).

@@ -764,6 +764,9 @@ async fn connected(lake: &Lake, url: &str) -> Result<()> {
     let name = crate::connections::named_in(url).unwrap_or_default();
     let made = || format!("CREATE CONNECTION {name} TYPE s3 WITH (url = 's3://bucket/folder')");
     let d: Definition = lake.cat.get(&key(name)).await?.ok_or_else(|| crate::codes::coded("42704", format!("no connection {name}: '@{name}/…' reads a connection's files ({})", made())))?;
+    if d.waiting {
+        return Err(crate::branch::connection_waits(name));
+    }
     let t = find(&d.ty).ok_or_else(|| crate::codes::coded("0A000", format!("connection {name} is of TYPE {}, which this node's build doesn't have", d.ty)))?;
     let opener = t.open.ok_or_else(|| crate::codes::coded("0A000", match t.holds {
         crate::connections::Holds::Files => format!("'@{name}/…': files are read through a TYPE {} connection in a later step", t.name),
@@ -1055,6 +1058,9 @@ fn attached_key(n: &str) -> String { format!("o/{n}") }
 /// Other engines' catalogs in this one (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "o/", owner: "ext", holds: "a database attached from another engine's catalog (attached_key)" }];
 
+/// Every database attached from another engine's catalog (`o/`), by its name: the one way to read them.
+pub const ATTACHED: Of<Attached> = Of::new("o/");
+
 /// The attached lakes as the catalog last read them, with its version (`attached`): one lake, one entry.
 pub struct AttachedRead(crate::lake_state::ByVersion<Arc<Vec<(String, Attached)>>>);
 
@@ -1073,10 +1079,11 @@ pub async fn attached(lake: &Lake) -> Result<Vec<(String, Attached)>> {
 
 /// `attached`'s read, as the catalog has it now: each attachment's, over a connection with the connection's url and options.
 async fn read_attached(lake: &Lake) -> Result<Vec<(String, Attached)>> {
-    let mut all: Vec<(String, Attached)> = lake.cat.scan::<Attached>("o/", "o0").await?.into_iter().map(|(k, a)| (k[2..].to_string(), a)).collect();
+    let mut all: Vec<(String, Attached)> = ATTACHED.all(&lake.cat).await?;
     for (_, a) in all.iter_mut().filter(|(_, a)| a.connection.is_some()) {
         // (attached over a connection: its url and options as the connection has them now, ALTER CONNECTION's too)
         let Some(d) = lake.cat.get::<crate::connections::Definition>(&crate::connections::key(a.connection.as_deref().unwrap_or_default())).await? else { continue };
+        a.waiting = d.waiting; // (over a connection a branch waits for, the attachment waits with it)
         let (url, options) = of_connection(&d);
         let declared = crate::connections::find(&d.ty).map(|t| t.option_names()).unwrap_or_default();
         a.url = url.trim_end_matches('/').to_string();
@@ -1095,7 +1102,7 @@ fn of_connection(d: &crate::connections::Definition) -> (String, BTreeMap<String
 
 /// The databases attached over the connection `name` (`ATTACH name`), by their names here.
 pub async fn attached_over(lake: &Lake, name: &str) -> Result<Vec<String>> {
-    Ok(lake.cat.scan::<Attached>("o/", "o0").await?.into_iter().filter(|(_, a)| a.connection.as_deref() == Some(name)).map(|(k, _)| k[2..].to_string()).collect())
+    Ok(ATTACHED.all(&lake.cat).await?.into_iter().filter(|(_, a)| a.connection.as_deref() == Some(name)).map(|(n, _)| n).collect())
 }
 
 /// Leader: `ATTACH shop [AS name]`, a connection's tables as a database: checked as ATTACH 'url' … (TYPE t, …) is, with the
@@ -1103,6 +1110,9 @@ pub async fn attached_over(lake: &Lake, name: &str) -> Result<Vec<String>> {
 pub async fn attach_connection(lake: &Lake, name: &str, connection: &str, scope: &crate::rights::Scope) -> Result<serde_json::Value> {
     let d: crate::connections::Definition = lake.cat.get(&crate::connections::key(connection)).await?
         .ok_or_else(|| crate::codes::coded("42704", format!("no connection {connection}: ATTACH {connection} attaches a connection's tables (CREATE CONNECTION {connection} TYPE delta WITH (url = '…'))")))?;
+    if d.waiting {
+        return Err(crate::branch::connection_waits(connection));
+    }
     let (url, options) = of_connection(&d);
     attach_as(lake, name, &url, &d.ty, options, Some(connection), scope).await
 }
@@ -1169,8 +1179,8 @@ async fn attach_as(lake: &Lake, name: &str, url: &str, kind: &str, options: BTre
         let found = list(lake).await?.into_iter().find(|(n, _)| n == secret).ok_or_else(|| crate::codes::coded("42704", format!("no secret {secret}")))?;
         ensure!(covering(&[found.clone()], &at, scope).is_some(), crate::codes::coded("22023", format!("secret {secret}'s SCOPE doesn't cover {at} (CREATE OR REPLACE SECRET {secret} (…, SCOPE '{at}'))")));
     }
-    let a = Attached { kind: kind.into(), url: url.trim_end_matches('/').into(), options, connection: connection.map(str::to_string) };
-    if let Some(had) = lake.cat.get::<Attached>(&attached_key(name)).await? {
+    let a = Attached { kind: kind.into(), url: url.trim_end_matches('/').into(), options, connection: connection.map(str::to_string), waiting: false };
+    if let Some(had) = lake.cat.get::<Attached>(&attached_key(name)).await?.filter(|h| !h.waiting) { // (a waiting copy is replaced: ATTACH binds it)
         ensure!(had.url == a.url && had.kind == a.kind, crate::codes::coded("42710", format!("{name} is attached already, to {}", had.url)));
         return Ok(serde_json::json!({"attached": name, "unchanged": true}));
     }
