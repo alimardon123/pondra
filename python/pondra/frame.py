@@ -284,7 +284,7 @@ class Expr:
         return Expr(f"count({self.sql})", self.name)
 
     def n_unique(self):
-        return Expr(f"count(DISTINCT {self.sql}) + max(CASE WHEN {self.sql} IS NULL THEN 1 ELSE 0 END)", self.name)
+        return Expr(f"count(DISTINCT {self.sql}) + coalesce(max(CASE WHEN {self.sql} IS NULL THEN 1 ELSE 0 END), 0)", self.name)
 
     def first(self):
         return Expr(f"first_value({self.sql})", self.name)

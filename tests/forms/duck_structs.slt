@@ -182,6 +182,18 @@ SELECT c['a\b'] FROM dsq3
 ----
 5
 
+# A list of STRUCTs that hold a STRUCT is a list: the brackets after a >> are the outer type's.
+statement ok
+CREATE TABLE nested_list (s STRUCT(a INT, b STRUCT(p INT))[])
+
+statement ok
+INSERT INTO nested_list VALUES ([{'a': 1, 'b': {'p': 2}}, {'a': 3, 'b': {'p': 4}}])
+
+query TI
+SELECT s, (s[2]).b.p FROM nested_list
+----
+[{a: 1, b: {p: 2}}, {a: 3, b: {p: 4}}] 4
+
 # A field of a list's item by a dot after the bracket, as in DuckDB and Postgres: of a list of STRUCTs, of a list in a STRUCT, with the
 # table's name before it, wherever an expression stands; and a key of a JSON list's item.
 statement ok

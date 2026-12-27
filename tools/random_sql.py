@@ -413,12 +413,75 @@ class Steps(Gen):
             f"SELECT count(*) AS n FROM (SELECT a, count(*) AS k FROM sa GROUP BY a) q JOIN (SELECT a, count(*) AS k FROM sa GROUP BY a) w ON q.a = w.a WHERE q.k <> w.k AND random() < 0.5"])
 
 
+class Orders(Gen):
+    """One query in eight of steps over steps, each a union (with a label or a NULL of a branch's own), a join, a window, a group, a
+    DISTINCT ON or the first rows of an order, by every column or by some; the whole ordered by all that it shows, so its answer is one
+    list of rows, held as such: a sort left out, or one that kept the wrong rows, shows (`true_orders.rs`, `cut_first.rs`)."""
+
+    COLS = "kvi"
+
+    def table(self):
+        cell = lambda low, high: "NULL" if self.r.random() < 0.05 else str(self.r.randint(low, high))
+        made = []
+        for t, most, n in (("oa", 50, 900), ("ob", 7, 900), ("oc", 400, 150), ("od", 5, 12)):  # (more rows than a first batch holds, and in a few of them)
+            rows = [f"({cell(0, most)}, {cell(-20, most * 3)}, {i})" for i in range(n)]
+            made += [f"CREATE TABLE {t} (k INT, v INT, i INT)"] + [f"INSERT INTO {t} VALUES {', '.join(rows[a:a + 150])}" for a in range(0, n, 150)]
+        return made
+
+    def order(self, cols):
+        return ", ".join(f"{c}{self.r.choice([' ASC', ' DESC'])}{self.r.choice([' NULLS FIRST', ' NULLS LAST'])}" for c in cols)
+
+    def every(self):
+        return self.order(self.r.sample(self.COLS, 3))
+
+    def step(self, deep):
+        """A query of the columns k, v, i."""
+        r = self.r
+        if deep == 0 or r.random() < 0.1:
+            return f"SELECT k, v, i FROM {r.choice(['oa', 'ob', 'oc', 'od'])}" + r.choice(["", "", f" WHERE k = {r.randint(0, 7)}", f" WHERE v > {r.randint(-5, 60)}", f" WHERE i % {r.randint(2, 5)} = 0", " WHERE k IS NULL"])
+        q, p = f"q{deep}", f"p{deep}"
+        src = f"({self.step(deep - 1)}) {q}"
+        way = r.choice(["union", "union", "join", "group", "window", "window", "first", "first", "sorted", "distinct"])
+        if way == "union":
+            cells = lambda: ", ".join(f"{r.choice([c, c, c, str(r.randint(1, 4)), 'NULL::INT'])} AS {c}" for c in self.COLS)
+            return " UNION ALL ".join(f"SELECT {cells()} FROM ({self.step(deep - 1)}) {q}" for _ in range(r.randint(2, 3)))
+        if way == "join":
+            cells = ", ".join(f"{r.choice([f'{q}.{c}', f'{p}.{c}', f'coalesce({q}.{c}, {p}.{c})'])} AS {c}" for c in self.COLS)
+            return f"SELECT {cells} FROM {src} {r.choice(['JOIN', 'LEFT JOIN', 'RIGHT JOIN', 'FULL JOIN'])} {r.choice(['oc', 'od'])} {p} ON {q}.{r.choice('ki')} = {p}.{r.choice('kii')}"
+        if way == "group":
+            return r.choice([f"SELECT k, max(v) AS v, count(*)::INT AS i FROM {src} GROUP BY k", f"SELECT min(k) AS k, v, count(*)::INT AS i FROM {src} GROUP BY v"])
+        if way == "window":
+            # (rows that are the same in all they are ordered by take one another's place, so only one of a list's windows may tell them apart)
+            fn = r.choice(["row_number()", "rank()", "dense_rank()", "sum(v)", "count(*)", "max(i)", "lag(v)"])
+            other = f"{r.choice(['rank()', 'sum(i)'])} OVER (ORDER BY {self.every()})::INT AS v" if r.random() < 0.4 else "v"
+            over = f"SELECT k, {other}, ({fn} OVER ({r.choice(['', 'PARTITION BY k ', 'PARTITION BY v '])}ORDER BY {self.every()}))::INT AS i FROM {src}"
+            return f"SELECT k, v, i FROM ({over}) {p} WHERE i <= {r.randint(1, 4)}" if r.random() < 0.3 else over
+        if way == "first":
+            return f"SELECT k, v, i FROM (SELECT * FROM {src} ORDER BY {self.every()} LIMIT {r.choice([1, 5, 40, 700])}{r.choice(['', '', ' OFFSET 7'])}) {p}"
+        if way == "sorted":  # (by some of its columns, with a LIMIT that keeps every row: which rows of a tie come first is nobody's)
+            return f"SELECT k, v, i FROM (SELECT * FROM {src} ORDER BY {self.order(r.sample(self.COLS, r.randint(1, 2)))}{r.choice(['', ' LIMIT 1000000'])}) {p}"
+        first = r.choice("kv")
+        return f"SELECT k, v, i FROM (SELECT DISTINCT ON ({first}) k, v, i FROM {src} ORDER BY {self.order([first] + [c for c in self.COLS if c != first])}) {p}"
+
+    def one(self):
+        """A query, or None: another generator's turn."""
+        r = self.r
+        if r.random() >= 1 / 8:
+            return None
+        return f"SELECT {', '.join(r.sample(self.COLS, 3))} FROM ({self.step(r.randint(1, 4))}) q ORDER BY {self.every()} LIMIT {r.choice([1, 10, 300, 1000000])}{r.choice(['', '', ' OFFSET 5'])}"
+
+
 def value(v):
     if isinstance(v, (decimal.Decimal, float, int)) and not isinstance(v, bool):
         return round(float(v), 6)
     if isinstance(v, (datetime.date, datetime.datetime)):
         return v.isoformat()
     return v
+
+
+def in_order(rows):
+    """The rows as they came, for a query whose order says where each goes (`bag`: in any order)."""
+    return [tuple(value(v) for v in r) for r in rows]
 
 
 def bag(rows):
@@ -466,7 +529,7 @@ def main():
     rnd = random.Random(A.seed)
     g = Gen(rnd, random.Random(f"extra {A.seed}"), random.Random(f"wide {A.seed}"))
     apart = {"nested": Nested(random.Random(f"nested {A.seed}"), None), "named": Named(random.Random(f"named {A.seed}"), None), "linked": Linked(random.Random(f"linked {A.seed}"), None),
-             "steps": Steps(random.Random(f"steps {A.seed}"), None)}  # (each its own draws, as `Sets`' below)
+             "steps": Steps(random.Random(f"steps {A.seed}"), None), "orders": Orders(random.Random(f"orders {A.seed}"), None)}  # (each its own draws, as `Sets`' below)
     def own():
         """A query of a generator that has tables of its own, and that generator's name; or none, when it's another's turn."""
         return next(((sql, kind) for kind, gen in apart.items() if (sql := gen.one()) is not None), (None, None))
@@ -486,7 +549,7 @@ def main():
     harness.A = argparse.Namespace(s3=False, keep=False, port=A.port)
     sets = Sets(random.Random(f"sets {A.seed}"), random.Random(f"extra sets {A.seed}"))  # (its own draws: each seed's other queries are as they were)
     letters = random.Random(f"letters {A.seed}")
-    stats = {"queries": 0, "sets": 0, "nested": 0, "named": 0, "linked": 0, "steps": 0, "lettered": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
+    stats = {"queries": 0, "sets": 0, "nested": 0, "named": 0, "linked": 0, "steps": 0, "orders": 0, "lettered": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
     for k in KNOWN:  # (each entry whole: an id, a matcher that compiles, its evidence, a real date)
         assert {"id", "match", "evidence", "expires"} <= k.keys() and k["evidence"], k
         re.compile(k["match"]), datetime.date.fromisoformat(k["expires"])
@@ -527,6 +590,7 @@ def main():
                 if kind:
                     sql = apart_sql
                     stats[kind] = stats.get(kind, 0) + 1
+                held = in_order if kind == "orders" else bag
                 stats["queries"] += 1
                 try:
                     theirs = duck.execute(render(sql, "duckdb")).fetchall()
@@ -552,8 +616,8 @@ def main():
                         else:
                             found.append({"kind": "refused", "oracle": "duckdb", "sql": render(sql, "pondra"), "pondra": str(mine)[:300]})
                     continue
-                if bag(mine) != bag(theirs):
-                    found.append({"kind": "wrong", "tables": made, "oracle": "duckdb", "sql": render(sql, "pondra"), "pondra": str(bag(mine)[:5])[:400], "duckdb": str(bag(theirs)[:5])[:400]})
+                if held(mine) != held(theirs):
+                    found.append({"kind": "wrong", "tables": made, "oracle": "duckdb", "sql": render(sql, "pondra"), "pondra": str(held(mine)[:5])[:400], "duckdb": str(held(theirs)[:5])[:400]})
                     continue
                 stats["agree"] += 1
                 if A.nodes > 1 and stats["queries"] % A.spread_every == 0:
@@ -566,8 +630,8 @@ def main():
                         if stopped:
                             break
                         continue
-                    if bag(spread) != bag(mine):
-                        found.append({"kind": "wrong", "tables": made, "oracle": "three nodes", "sql": render(sql, "pondra"), "one": str(bag(mine)[:5])[:400], "three": str(bag(spread)[:5])[:400]})
+                    if held(spread) != held(mine):
+                        found.append({"kind": "wrong", "tables": made, "oracle": "three nodes", "sql": render(sql, "pondra"), "one": str(held(mine)[:5])[:400], "three": str(held(spread)[:5])[:400]})
                 if not tail and "DISTINCT" not in head and not sql.startswith("(") and kind is None:  # (ternary logic partitioning: a plain query's rows, split three ways)
                     p = g.pred(cols)
                     glue = " AND " if where else " WHERE "
