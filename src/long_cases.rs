@@ -67,24 +67,28 @@ fn looked_up(c: &Case, schema: &DFSchema) -> Result<Option<Expr>> {
             }
             _ => return Ok(None),
         };
-        let (Expr::Literal(key, _), Expr::Literal(value, None)) = (key, then.as_ref()) else { return Ok(None) };
+        let (Expr::Literal(key, _), Some(value)) = (key, value(then)) else { return Ok(None) };
         if !(key.data_type().is_integer() || key.data_type().is_null()) {
             return Ok(None);
         }
         let Ok(key) = key.cast_to(&DataType::Int64) else { return Ok(None) }; // (past a BIGINT)
         keys.push(key);
-        values.push(value.clone());
+        values.push(value);
     }
     let Some(of @ Expr::Column(_)) = of else { return Ok(None) };
     let otherwise = c.else_expr.as_deref().filter(|e| !matches!(e, Expr::Literal(v, _) if v.is_null()));
-    if !of.get_type(schema)?.is_integer() || !matches!(otherwise, None | Some(Expr::Column(_) | Expr::Literal(_, None))) {
-        return Ok(None);
-    }
+    let column = match otherwise {
+        Some(Expr::Column(c)) => Some(c),
+        Some(Expr::Cast(cast)) => match &*cast.expr {
+            Expr::Column(c) if widens(schema.data_type(c)?, cast.field.data_type()) => Some(c),
+            _ => None,
+        },
+        _ => None,
+    };
     // (a json's, a uuid's or an enum's column gives its type to the texts beside it, which is the CASE's to say)
-    if let Some(Expr::Column(c)) = otherwise {
-        if !schema.field_from_column(c)?.metadata().is_empty() {
-            return Ok(None);
-        }
+    let of_a_type = column.is_some_and(|c| schema.field_from_column(c).is_ok_and(|f| !f.metadata().is_empty()));
+    if !of.get_type(schema)?.is_integer() || of_a_type || !(column.is_some() || otherwise.is_none_or(|e| value(e).is_some())) {
+        return Ok(None);
     }
     // (whole numbers of two widths are the wider's and texts of two forms a view's, as a CASE's are; no two other types here)
     let mut types: Vec<_> = values.iter().map(|v| v.data_type()).filter(|t| !t.is_null()).collect();
@@ -102,6 +106,18 @@ fn looked_up(c: &Case, schema: &DFSchema) -> Result<Option<Expr>> {
     args.extend(otherwise.map(|e| e.clone().cast_to(&to, schema)).transpose()?);
     Ok(Some(Expr::ScalarFunction(ScalarFunction::new_udf(CASE_OF.clone(), args))))
 }
+
+/// The value that `e` is, through the cast that gives a CASE's whole numbers or its texts one type (`mixed::Mixed`).
+fn value(e: &Expr) -> Option<ScalarValue> {
+    match e {
+        Expr::Literal(v, None) => Some(v.clone()),
+        Expr::Cast(c) if c.field.metadata().is_empty() => value(&c.expr).filter(|v| v.data_type().is_null() || widens(&v.data_type(), c.field.data_type()))?.cast_to(c.field.data_type()).ok(),
+        _ => None,
+    }
+}
+
+/// Whether every value of `from` is one of `to`, as it stands: a cast between them fails on none.
+fn widens(from: &DataType, to: &DataType) -> bool { (from.is_string() && to.is_string()) || (from.is_signed_integer() && *to == DataType::Int64) }
 
 static CASE_OF: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(CaseOf(Signature::variadic_any(Volatility::Immutable)).into()));
 
@@ -172,6 +188,9 @@ mod tests {
             ("SELECT CASE WHEN id = 2 THEN 'x' @ ELSE s END FROM t ORDER BY n", true),
             ("SELECT CASE WHEN id = 2 THEN 'x' @ ELSE arrow_cast(s, 'Utf8View') END FROM (SELECT id, n, arrow_cast(s, 'Utf8View') AS s FROM t) AS t ORDER BY n", false),
             ("SELECT CASE WHEN id = 2 THEN 'x' @ ELSE v END FROM (SELECT id, n, arrow_cast(s, 'Utf8View') AS v FROM t) AS t ORDER BY n", true),
+            // (one that a cast refuses where no branch is taken alone)
+            ("SELECT CASE WHEN id = 2 THEN 'x' @ ELSE v::text END FROM (SELECT id, n, s AS v FROM t) AS t ORDER BY n", true),
+            ("SELECT CASE WHEN id = 2 THEN 'x' @ ELSE upper(s) END FROM t ORDER BY n", false),
             // (a column that unites two types is no whole number's)
             ("SELECT CASE WHEN id = 2 THEN 'x' WHEN id = 1 THEN 'y' @ END FROM (SELECT id, n FROM t UNION ALL SELECT 1.5, 60) AS t ORDER BY n", false),
         ] {
