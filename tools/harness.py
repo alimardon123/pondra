@@ -9945,7 +9945,7 @@ def rewrites():
     q("INSERT INTO gaps VALUES (1, 'eu'), (NULL, 'eu'), (30, 'eu'), (2, 'us'), (NULL, 'us')")
     q("CHECKPOINT")
     cat.load_table("default.gaps").delete("n <= 22")
-    checks["PyIceberg's DELETE leaves the rows whose value is NULL"] = q("SELECT n, region FROM gaps ORDER BY n NULLS LAST, region") == [{"n": 30, "region": "eu"}, {"n": None, "region": "eu"}, {"n": None, "region": "us"}]
+    checks["PyIceberg's DELETE leaves the rows whose value is NULL"] = q("SELECT coalesce(n, -1) AS n, region FROM gaps ORDER BY n, region") == [{"n": -1, "region": "eu"}, {"n": -1, "region": "us"}, {"n": 30, "region": "eu"}]
     cat.load_table("default.t").append(pa.table({"id": pa.array([5001], pa.int64()), "v": ["published"]}))
     stale = cat.load_table("default.t")  # (read before the next row)
     q("INSERT INTO t VALUES (5000, 'in the log')")  # (tiering far off: in the log, not in any file)
