@@ -149,6 +149,9 @@ Two projects in one repository share its secrets, so a pull request of one can a
 `ci_pr_` token, and read what that one may clone. Give a project a repository of its own when its data is not for
 everyone who works on the other.
 
+With production on another server, the changed rows are counted against production as it was when the copy was made,
+which the copy holds. A changed view's rows aren't compared there, and the report says so.
+
 ### What a pull request can read
 
 Everyone who can open a pull request can read what CI may clone. So CI clones only the schemas that the project's
@@ -160,9 +163,6 @@ files name. `pondra ci init` prints them, and names a view that reads a schema o
   request's database.
 - **On a server started with `--python`**, a pull request's code runs as the node's own user, and can read what that
   user can. Give branches a server of their own there.
-
-- **Production on another server**: the changed rows are counted against production as it was when the copy was made,
-  which the copy holds. A changed view's rows aren't compared there, and the report says so.
 
 ## Apply on merge
 
