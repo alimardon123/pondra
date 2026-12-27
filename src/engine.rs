@@ -961,6 +961,13 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
             crate::whole_groups::planned(&told, sql, stmt).await
         }
     };
+    // (a statement mended once, and refused for a FROM item's name read as its row: that is written as well)
+    let rows_too = |stmt, planned: datafusion::error::Result<LogicalPlan>| async move {
+        match planned {
+            Err(refused) if rows && crate::whole_rows::refused(&refused.to_string()) => Box::pin(as_rows(state, sql, stmt, refused)).await,
+            planned => planned,
+        }
+    };
     let planned = match stmt {
         Ok(stmt) => plan_of(stmt).await,
         Err(e) => Err(e),
@@ -990,7 +997,7 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
                     _ => break,
                 }
             }
-            planned
+            rows_too(stmt, planned).await
         }
         // (a key that a GROUP BY names twice, inside another query: named once)
         Err(refused) if crate::whole_groups::names_twice(&refused.to_string()) => {
@@ -1011,7 +1018,7 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
                     crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()?;
                     let planned = match plan_of(stmt.clone()).await {
                         Err(e) if crate::true_keys::ungrouped(&e.to_string()) => with_keys(stmt).await,
-                        planned => planned,
+                        planned => rows_too(stmt, planned).await,
                     };
                     planned.map_err(|e| given(refused, e))
                 }

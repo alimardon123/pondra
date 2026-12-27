@@ -873,6 +873,9 @@ mod tests {
         ("WITH y AS (SELECT count(a) AS n FROM a), x AS (SELECT n, 1 AS n2 FROM y) SELECT count(x), count(b) FROM x, b", &["3|3"]),
         ("SELECT count(q), count(*) FROM (VALUES (DATE '2024-01-01', 1), ('2024-02-01', 2)) q(d, n)", &["2|2"]),
         ("SELECT count(q) FROM (SELECT 1 AS a, 1 AS b UNION ALL SELECT 1 AS a, 1 AS b) q(x, y)", &["2"]),
+        // (a subquery whose columns the planner names alike, or that a quoted number is mended in: mended, and then the row)
+        ("SELECT count(q), max(q.x), max(q.y) FROM (SELECT a.k, b.k FROM a JOIN b ON a.k = b.k) q(x, y)", &["2|2|2"]),
+        ("SELECT count(q), max(y) FROM (SELECT abs('2'), abs(2)) q(x, y)", &["1|2"]),
     ];
 
     /// The rows of one statement as the engine plans it, each row's cells joined by `|`, sorted.
