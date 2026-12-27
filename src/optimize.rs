@@ -3902,7 +3902,7 @@ trait Facts<K> {
 /// distinct values and `column IN (…)` as many as it lists; ranges on a column whose least and
 /// greatest values are known keep the part of that span they leave, both ends of one column
 /// together (a month of dates is a month of the table's years, not a quarter of them). An OR keeps
-/// what any of its sides keeps, a NOT what its side leaves. Anything else keeps about a third. A
+/// what any of its sides keeps, a NOT what its side leaves, a hundredth at the least. Anything else keeps about a third. A
 /// third for every condition made a month of TPC-DS's dates look like a tenth of them, so its joins
 /// started from the sales instead.
 fn share<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K>]) -> f64 {
@@ -3921,7 +3921,9 @@ fn share<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K
             Cond::Equal(k) => facts.distinct(k).map_or(THIRD, |d| 1.0 / d.max(1) as f64),
             Cond::Within(k, n) => facts.distinct(k).map_or(THIRD, |d| (*n as f64 / d.max(1) as f64).min(1.0)),
             Cond::Any(sides) => 1.0 - sides.iter().map(|s| 1.0 - self::share(facts, s)).product::<f64>(),
-            Cond::Not(side) => 1.0 - self::share(facts, side),
+            // (what an estimate near the whole leaves is that estimate's error: `flag <> 'N'` of a column thought to hold one value
+            // is no empty side to build every join above on)
+            Cond::Not(side) => (1.0 - self::share(facts, side)).max(0.01),
             Cond::Other => THIRD,
         };
     }
@@ -4356,15 +4358,19 @@ mod tests {
         use datafusion::physical_expr::expressions::{binary, col, lit};
         use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
         let schema = Arc::new(Schema::new(vec![Field::new("day", DataType::Int64, false), Field::new("quarter", DataType::Utf8, false)]));
-        let mut days = Statistics::new_unknown(&schema);
-        days.num_rows = Precision::Exact(73_049);
-        days.column_statistics[1].distinct_count = Precision::Inexact(801);
-        let scan = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(ParquetSource::new(schema.clone()))).with_statistics(days).build();
-        let one = binary(col("quarter", &schema).unwrap(), Operator::Eq, lit("2001Q1"), &schema).unwrap();
-        let filter = Arc::new(FilterExec::try_new(one, datafusion::datasource::source::DataSourceExec::from_data_source(scan)).unwrap());
-        let counted = FilterShares.optimize(filter, &ConfigOptions::default()).unwrap();
-        let rows = StatisticsContext::new().compute(counted.as_ref(), &StatisticsArgs::new()).unwrap().num_rows;
-        assert!(matches!(rows.get_value(), Some(91 | 92)), "{rows:?}");
+        let counted = |op: Operator, quarters: usize| {
+            let mut days = Statistics::new_unknown(&schema);
+            days.num_rows = Precision::Exact(73_049);
+            days.column_statistics[1].distinct_count = Precision::Inexact(quarters);
+            let scan = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(ParquetSource::new(schema.clone()))).with_statistics(days).build();
+            let one = binary(col("quarter", &schema).unwrap(), op, lit("2001Q1"), &schema).unwrap();
+            let filter = Arc::new(FilterExec::try_new(one, datafusion::datasource::source::DataSourceExec::from_data_source(scan)).unwrap());
+            let counted = FilterShares.optimize(filter, &ConfigOptions::default()).unwrap();
+            StatisticsContext::new().compute(counted.as_ref(), &StatisticsArgs::new()).unwrap().num_rows.get_value().copied().unwrap()
+        };
+        assert!(matches!(counted(Operator::Eq, 801), 91 | 92));
+        // (a count may be wrong: of days thought to be of one quarter, those of another are few and not none)
+        assert!(matches!(counted(Operator::NotEq, 1), 730 | 731));
     }
 
     /// Inventory joined to every date by its 261 dates keeps 261 of the dates' weeks, so a later
