@@ -14490,8 +14490,17 @@ mod tests {
             for (view, most) in [("whole", u64::MAX), ("steps", 100)] {
                 let v = crate::views::VIEWS.all(&app.lake.cat).await.unwrap().into_iter().find(|(n, _)| n == view).unwrap().1;
                 let (before, s) = (app.lake.visible(), v.sessions.clone().unwrap());
-                let (n, reach) = crate::views::sessions(&app.lake, app.log().unwrap(), view, &v, &s, wm, 0, most).await.unwrap();
-                assert!(n > 300 && reach.is_some_and(|r| r < wm), "{n} sessions of {view}");
+                let (job, mut done, mut n) = (crate::views::job_id(view, &v), 0u64, 0);
+                while done < wm as u64 {
+                    // (a run ends after `time_steps::STEPS_FOR`, which this one's steps may pass beside other tests: the next goes on)
+                    let (rows, reach) = crate::views::sessions(&app.lake, app.log().unwrap(), view, &v, &s, wm, done, most).await.unwrap();
+                    assert!(reach.is_some_and(|r| r < wm), "{rows} more sessions of {view}");
+                    app.lake.cat.commit(vec![(crate::views::open_key(job), serde_json::to_vec(&reach.unwrap()).unwrap())], &[]).await.unwrap(); // (as `hand_out_away`)
+                    let upto: u64 = app.lake.cat.get(&crate::store::producer_key(&format!("emit:{job}"))).await.unwrap().unwrap();
+                    assert!(upto > done, "{view} stands at {done}");
+                    (n, done) = (n + rows, upto);
+                }
+                assert!(n > 300, "{n} sessions of {view}");
                 took.push(app.lake.visible() - before);
             }
             assert!(took[0] < 5 && took[1] >= 20, "commits: {took:?}"); // (the lake's own lines, of what ran, may be among them)
