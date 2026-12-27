@@ -82,6 +82,7 @@ You can query it too, with an example of each statement: `SELECT * FROM pondra.s
 |---|---|---|
 | `ALTER CONNECTION` | changes a connection: ALTER CONNECTION [IF EXISTS] name SET (option = value, …) \| RESET (option, …) \| RENAME TO new_name | [CREATE CONNECTION](/pondra/sql/create-connection/) |
 | `ALTER DATABASE` | a branch refreshed from its base, a lake in memory moved to a folder, a database's protection | [CREATE DATABASE, SCHEMA and ATTACH](/pondra/sql/create-database/) |
+| `ALTER DEFAULT PRIVILEGES` | Postgres's rights on tables made later, which a grant on a schema gives | [CREATE USER, ROLE and GRANT](/pondra/sql/grant/) |
 | `ALTER INDEX` | renames an index | [CREATE INDEX, SEQUENCE and TYPE](/pondra/sql/create-index/) |
 | `ALTER MATERIALIZED VIEW IF EXISTS … RENAME`, `ALTER MATERIALIZED VIEW … RENAME` | renames a materialized view: its rows, state and readers go with it | [CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/) |
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … AFTER`, `ALTER MATERIALIZED VIEW … ALTER … AFTER`, `ALTER VIEW … ALTER COLUMN … AFTER`, `ALTER VIEW … ALTER … AFTER` | puts a view's column after another | [CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/) |
