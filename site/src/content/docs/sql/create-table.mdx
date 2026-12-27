@@ -1006,7 +1006,8 @@ columns, the rows follow a Hilbert curve, which keeps rows that are close on eac
 ### SEQUENCE BY
 
 On a keyed table, `SEQUENCE BY` says which row of a key is the newest: the one with the greatest value of this column.
-It wins, even when it is written before an older row.
+It wins, even when it is written before an older row, inside a transaction too. A row older than one that was deleted doesn't
+bring its key back.
 
 **When to use it:** events can arrive out of order, and the latest state should always win.
 
