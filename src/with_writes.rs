@@ -21,7 +21,7 @@ use crate::returning;
 use crate::answer::Answer;
 use crate::routines::{self, Who};
 use crate::text::{ident, object, write_of};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::ast::{self, FromTable, Query, SetExpr, Statement, TableFactor, TableObject, Visitor, VisitorMut, With};
