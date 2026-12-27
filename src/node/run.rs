@@ -1016,7 +1016,7 @@ pub(crate) fn exec_again(guest: bool, carried: &[(&str, String)]) -> ! {
 /// places it reaches (`reaches`).
 pub(crate) async fn lead_once(dir: &str, values: &crate::settings::Values, reaches: &crate::reaches::Reaches) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let mut cmd = tokio::process::Command::new(crate::node::exe()?);
+    let mut cmd = tokio::process::Command::from(crate::env::program(crate::node::exe()?));
     cmd.args(["lead", "--dir", dir]).env_remove("PONDRA_JOB").env_remove("PONDRA_TRIES").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let line = crate::settings::Line::of(values).with(crate::reaches::REACH_VAR, reaches.handed()).hand(cmd.as_std_mut()); // (and the keys this node reaches other places with)
     let mut child = cmd.spawn()?;

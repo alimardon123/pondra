@@ -688,6 +688,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("inconsistent data length across values list") => "42601", // (a VALUES whose rows differ in width: Postgres says syntax_error too)
         _ if has("must appear in the group by clause") => "42803", // grouping_error (a column beside a GROUP BY: `dialect_fns::hinted`)
         _ if has("aggregate functions are not allowed in the where clause") => "42803", // grouping_error (an aggregate in a WHERE: Postgres's own code)
+        _ if has("aggregate function calls cannot be nested") => "42803", // grouping_error (`sum(sum(x))`: Postgres's own code)
         _ if has("for select distinct, order by expressions") => "42P10", // invalid_column_reference (a key the list doesn't have, in Postgres's words too)
         _ if has("distinct on expressions must match initial order by") => "42P10", // invalid_column_reference (Postgres's own words and code)
         _ if has("order by column out of bounds") => "42P10", // invalid_column_reference (`ORDER BY 5` past the select list's columns, as Postgres has it)
