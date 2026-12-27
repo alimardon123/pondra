@@ -19,6 +19,11 @@ repository's plan offers:
 pondra ci init
 ```
 
+A project that names no server (no `server`, `url` or `lake` in `pondra.toml`) gets one job only: each pull request
+runs `pondra ci pull-request`, which applies the project to a new local database on the runner and runs its tests.
+It needs no token and no secret, and its report says there is no base to compare with. `pondra ci init` changes
+nothing in `pondra.toml` then. Name a server, then run `pondra ci init` again for test and prod.
+
 A job reaches a server with a token. `pondra login https://pondra.acme.com` keeps one for each server that
 `pondra.toml` names, and `--token` or `PONDRA_TOKEN` gives one for a single command.
 [The command line](/pondra/reference/cli/#pondra-plan-apply-and-the-projects-commands) has the options.

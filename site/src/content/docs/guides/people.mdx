@@ -1,0 +1,239 @@
+---
+title: Add and remove a person
+description: What an admin does, in order, when someone joins a Pondra server, changes team or leaves it.
+---
+
+Use this page when someone joins a server, moves to another team, or leaves it. Each step names the page that
+has the details.
+
+**When to use it:** a person's sign-in or rights on a server with users need to change.
+
+Every statement here is run by a superuser or with the admin token. The examples need a node with sign-in on, as the
+[users guide](/pondra/guides/users/) does, so they are not run here.
+
+## Someone joins
+
+1. **Choose how they sign in.** A company account needs an identity provider on the server. See
+   [Single sign-on](/pondra/guides/single-sign-on/). Without one, the person gets a password of their own.
+
+2. **Make the user.** With a password:
+
+   ```sql norun
+   -- Ann signs in with a password of their own
+   CREATE USER ann PASSWORD 'correct-horse-battery';
+   ```
+
+   A password has at least 8 characters. It can't begin with `pt_`, `ps_`, `pn_` or `pb_`, the forms of Pondra's tokens.
+
+   With a company account, the name is the person's email address in lower case, in double quotes, and there is
+   no password:
+
+   ```sql norun
+   -- Ann signs in with the company account ann@acme.com
+   CREATE USER "ann@acme.com";
+   ```
+
+3. **Give them their team's role.** A role holds rights, and a user may hold several. Give the rights to the role
+   once, not to each person:
+
+   ```sql norun
+   -- Ann joins the staff role, and has its rights
+   GRANT staff TO ann;
+   ```
+
+4. **Give any right the role doesn't hold.** `GRANT CLONE` lets a user make a branch of a database. A branch is a
+   copy with no data copied, and it shows only the rows of the tables the user may read whole. See
+   [Try changes on a branch](/pondra/guides/environments/#good-to-know).
+
+   ```sql norun
+   -- Ann may make branches of the lake
+   GRANT CLONE ON DATABASE lake TO ann;
+   ```
+
+   For a person who approves production plans, see [Approve changes to production](/pondra/guides/approvals/#say-who-approves).
+
+5. **Tell them how to sign in.**
+
+   - With a password, they connect with their user name and password:
+
+     ```python norun
+     import pondra
+
+     # Ann's own connection, with the password they chose
+     db = pondra.connect("https://pondra.acme.com", user="ann", password="…")
+     ```
+
+   - With a company account, they run `pondra login` once. It opens the browser to the provider, and the session is
+     kept on their machine. See [the command line](/pondra/guides/single-sign-on/#the-command-line).
+
+     ```bash norun
+     # Sign in to the server through its provider
+     pondra login https://pondra.acme.com
+     ```
+
+   A person signs in with their own account. A token is for a program, and is made with `CREATE TOKEN`. See
+   [Make a token](/pondra/sql/grant/#make-a-token).
+
+6. **Check what they have.** Run the queries in [Check what a person has](#check-what-a-person-has).
+
+## Someone changes team
+
+1. **Find what they hold now.** `member_of` lists their roles, and the grants are on the roles and on the person:
+
+   ```sql norun
+   -- The roles Ann is in now
+   SELECT member_of
+   FROM pondra.users
+   WHERE name = 'ann';
+   ```
+
+2. **Give the new role.** The new team's rights apply from Ann's next statement:
+
+   ```sql norun
+   -- Ann joins the analysts role
+   GRANT analysts TO ann;
+   ```
+
+3. **Take back the old role.** Only the role named goes. Any other role stays:
+
+   ```sql norun
+   -- Ann leaves the staff role
+   REVOKE staff FROM ann;
+   ```
+
+4. **Take back a grant made to them directly.** `REVOKE` names the grant as `GRANT` did. A grant with a `WHERE` is
+   taken back with the same condition:
+
+   ```sql norun
+   -- Ann no longer reads the notes directly
+   REVOKE SELECT ON notes FROM ann;
+   ```
+
+   See [Remove a grant](/pondra/sql/grant/#remove-a-grant).
+
+5. **Connections go through roles.** A person reads a connection through a role that holds the grant:
+
+   ```sql norun
+   -- Analysts may read through the shop's folder
+   GRANT READ ON CONNECTION shop_zone TO analysts;
+   ```
+
+   See [CREATE CONNECTION](/pondra/sql/create-connection/#grant-it).
+
+A stream such as a watch or a live query ends when its right is taken back. See
+[Users, roles and grants](/pondra/guides/users/#good-to-know).
+
+With `USERS 'any'`, a person has no user here. Their roles come from the groups in their sign-in, so changing the group
+in the company's directory is enough. The new roles apply at their next sign-in.
+
+## Someone leaves
+
+Do these in order. Give away what they hold first, then drop the user, so that no plan or job is left waiting.
+
+1. **Hand over approvals.** If they hold `APPROVE` on a database, give it to someone else before they are dropped.
+   Plans that wait for an approval are listed in [the check below](#check-what-a-person-has).
+
+   ```sql norun
+   -- The leads approve the production plans from now on
+   GRANT APPROVE ON DATABASE prod TO leads;
+   ```
+
+2. **Move the jobs.** A script or a nightly job that signs in as them stops when they are dropped, because their
+   tokens go with them. Make a user for the job, give it the grants the job needs, and make a token for it:
+
+   ```sql norun
+   -- A user for the nightly job, and its token
+   CREATE USER etl;
+   CREATE TOKEN nightly FOR USER etl EXPIRES IN '30 days';
+   ```
+
+3. **Drop the user.** This needs a superuser:
+
+   ```sql norun
+   -- Ann leaves, and can no longer sign in
+   DROP USER ann;
+   ```
+
+   `DROP USER` removes the user's password, its tokens, its grants and its place in every role. A company account
+   is refused from its next sign-in on. Disable the account at the provider too, so the two records match.
+
+4. **Their open sessions end.** A session checks its rights before each statement. After the drop, Ann's next statement
+   is refused, and any `pondra login` session on their machine stops working too.
+
+5. **Drop their branches.** A branch keeps the name of the person who made it, in the `owner` column of
+   `pondra.databases`. Only that person or an admin drops a branch, and the person can no longer sign in. A branch also
+   keeps a copy of its maker's sign-in record, tokens included, so drop the branches they made too. A dropped branch is kept
+   for 7 days, so use `PURGE` to remove it at once:
+
+   ```sql norun
+   -- Remove a branch that Ann made, at once
+   DROP DATABASE dev_ann PURGE;
+   ```
+
+   See [Try changes on a branch](/pondra/guides/environments/#drop-it).
+
+6. **Objects and grants they made stay.** A table, view, function or schema keeps no owner's name, and a grant
+   doesn't record who made it, so there is nothing to move. What they changed is still in the change feed, as
+   `_changed_by`, and in `pondra.history` and `pondra.audit`, which keep the user's name. See
+   [the audit log](/pondra/guides/audit-log/).
+
+7. **CI users are not people.** The users `ci_pr_…`, `ci_test_…` and `ci_prod_…` that
+   [`pondra ci init`](/pondra/guides/deploy-from-ci/#the-one-command) makes for a project stay when a person leaves.
+   Drop them only when the project leaves CI.
+
+### Company accounts with `USERS 'any'`
+
+With `USERS 'any'` there is no user row to drop, so `DROP USER` finds nothing. The person's sign-in comes from the provider.
+Their open session lasts up to `PONDRA_SESSION_HOURS` (12 by default). To end every session that the provider made,
+at once, drop the provider. People can sign in through it again once you make it again. Until then, nobody can:
+
+```sql norun
+-- Ends every session the provider made, for everyone
+DROP IDENTITY PROVIDER acme;
+```
+
+See [Drop one](/pondra/sql/create-identity-provider/#drop-one).
+
+## Check what a person has
+
+Run these before and after a change. Replace `ann` with the person's name.
+
+```sql norun
+-- Superuser, password, tokens and roles
+SELECT name, superuser, password, tokens, member_of
+FROM pondra.users
+WHERE name = 'ann';
+
+-- Grants to the person and to each of their roles
+SELECT grantee, privilege, on_kind, on_name, columns, rows
+FROM pondra.grants
+WHERE grantee IN ('ann', 'staff');
+
+-- Branches made by the person
+SELECT name, base
+FROM pondra.databases
+WHERE owner = 'ann';
+
+-- Plans still waiting for an approval
+SELECT id
+FROM pondra.plans
+WHERE approved_at IS NULL;
+
+-- The last five times the person was seen, and what happened
+SELECT at, door, outcome, message
+FROM pondra.audit
+WHERE "user" = 'ann'
+ORDER BY at DESC
+LIMIT 5;
+```
+
+The grants query names the person and one role. Add each other role from `member_of` to its list. `pondra.users` shows
+tokens by name only, never their values.
+
+## Related
+
+- [Users, roles and grants](/pondra/guides/users/): users, roles, grants and tokens, one job at a time.
+- [Single sign-on](/pondra/guides/single-sign-on/): company accounts, and who may sign in.
+- [Security](/pondra/guides/security/): the admin token, and what each door checks.
+- [Approve changes to production](/pondra/guides/approvals/): who approves a plan.
+- [USER, ROLE and GRANT](/pondra/sql/grant/): every option of these statements.

@@ -4,11 +4,15 @@
 //! pull request, updated in place. The values of the secrets and the token are masked before anything is written.
 
 use crate::ci::{gh, project_name};
-use crate::project::{applied, cell, code, diff, drop_branch, read_toml, secrets, Applied, Release, Run, Toml, Where};
+use crate::envs::LOCAL;
+use crate::project::{applied, cell, code, diff, drop_branch, secrets, toml_of, Applied, Release, Run, Toml, Where};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::Path;
+
+/// What a report says of a diff that has no base to be made against: a project with no server has no other database (ADR-206).
+const NO_BASE: &str = "No base to compare with: the project names no server.\n";
 
 /// The report's size limit in bytes: GitHub takes 65 536 characters in a comment, so the rest is said to be in the job's log.
 const LIMIT: usize = 60_000;
@@ -79,21 +83,30 @@ impl Job {
 pub(crate) async fn pull_request(at: &Where, number: Option<u64>, closed: bool) -> Result<(String, bool)> {
     let job = Job::here();
     let Some(n) = number.or_else(|| job.number()) else { bail!("which pull request? pondra ci pull-request N") };
-    let env = format!("pr-{n}");
+    // (a project that names no server has no copy of prod to make per pull request: its job applies to `local`, its own database)
+    let local = toml_of(at)?.local;
+    let env = match local {
+        true => LOCAL.to_string(),
+        false => format!("pr-{n}"),
+    };
     if closed {
-        return Ok((drop_branch(at, &env).await?, true));
+        return Ok(match local {
+            true => ("nothing to drop: the project names no server\n".to_string(), true),
+            false => (drop_branch(at, &env).await?, true),
+        });
     }
     let at = at.clone().with(Some(env.clone()));
     let dir = Path::new(&at.project);
-    let toml = read_toml(dir)?;
+    let toml = toml_of(&at)?;
     let name = project_name(&toml)?;
-    let run = Run { apply: true, test: true, prune: false, fresh: true, release: Release::default() };
+    let run = Run { apply: true, test: true, prune: false, fresh: !local, release: Release::default() };
     let result = applied(&at, run).await.map_err(|e| format!("{e:#}"));
     let mut log = match &result {
         Ok(a) => a.text(),
         Err(e) => format!("{e}\n"),
     };
     let diffed = match &result {
+        Ok(a) if local && a.ran => Some(Ok(NO_BASE.to_string())),
         Ok(a) if a.ran && a.refused.is_empty() && a.waiting.is_none() => Some(diff(&at, None).await.map(|(d, _)| d).map_err(|e| format!("{e:#}"))),
         _ => None,
     };
@@ -118,7 +131,10 @@ pub(crate) async fn release(at: &Where, env: &str) -> Result<(String, bool)> {
     let job = Job::here();
     let at = at.clone().with(Some(env.to_string()));
     let dir = Path::new(&at.project);
-    let toml = read_toml(dir)?;
+    let toml = toml_of(&at)?;
+    if toml.local {
+        bail!("the project names no server: a release goes to a stage on one, so name a place for each stage in pondra.toml, then pondra ci init again");
+    }
     let name = project_name(&toml)?;
     let run = Run { apply: true, test: true, prune: false, fresh: false, release: Release::default() };
     let result = applied(&at, run).await.map_err(|e| format!("{e:#}"));
