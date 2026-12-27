@@ -859,8 +859,8 @@ jobs:
         uses: ./.github/actions/crate-cache # (the crates below the program, by their content: the action says how)
         with:
           name: unit
-      # The compiler of the root crate's tests takes 12 to 14 GB, and the machine has 16: it stopped 3 of 16 runs on 12-27
-      # as they were built, with "The runner has received a shutdown signal" and no test begun. So it gets 8 GB of swap
+      # The compiler of the root crate's tests takes 12 to 14 GB, and the machine has 16: it stopped 3 of 17 runs on 12-27
+      # as they were built ("The runner has received a shutdown signal", or it was lost), no test begun. So it gets 8 GB of swap
       # more (what the compiler has read and won't soon read again goes there), and the log says what the largest process took.
       - name: Room for the compiler
         run: |
