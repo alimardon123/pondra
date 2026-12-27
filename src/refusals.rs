@@ -38,10 +38,13 @@ impl Refused {
     /// What it says, as `pondra.statements` lists it: its words', or its example's.
     pub(crate) fn said(&self) -> String {
         match self.says {
-            Says::Fixed(s) => s.replace("{}", &self.words.join(" ")),
+            Says::Fixed(s) => s.replace("{}", &self.named()),
             Says::Read(read, example) => read(example).unwrap_or_default(),
         }
     }
+
+    /// Its words as they are told, `…` where a name stands: `ALTER TABLE … INHERIT`.
+    pub(crate) fn named(&self) -> String { self.words.iter().map(|w| if *w == "*" { "…" } else { w }).collect::<Vec<_>>().join(" ") }
 }
 
 /// A type's or a function's name, refused where it is written (a column's or a cast's type, a call), with what to write
@@ -146,7 +149,7 @@ impl Refusals {
         entries.order_by_key(|r| std::cmp::Reverse(r.words.len()));
         entries.into_iter().find_map(|r| {
             let said = match r.says {
-                Says::Fixed(s) => Some(s.replace("{}", &r.words.join(" "))),
+                Says::Fixed(s) => Some(s.replace("{}", &r.named())),
                 Says::Read(read, _) => read(sql),
             };
             said.map(|s| (r, s))
@@ -270,7 +273,7 @@ mod tests {
         entries.order_by_key(|r| std::cmp::Reverse(r.words.len()));
         entries.into_iter().find_map(|r| {
             let said = match r.says {
-                Says::Fixed(s) => Some(s.replace("{}", &r.words.join(" "))),
+                Says::Fixed(s) => Some(s.replace("{}", &r.named())),
                 Says::Read(read, _) => read(sql),
             };
             said.map(|s| (r, s))

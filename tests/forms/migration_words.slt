@@ -46,6 +46,43 @@ ALTER VIEW mw_v OWNER TO CURRENT_USER
 statement ok
 ALTER TABLE public.mw_t OWNER TO "Ann"
 
+# What a dump says of a table's storage, and of kinds of object that aren't here
+statement ok
+ALTER TABLE ONLY public.mw_t REPLICA IDENTITY FULL
+
+statement ok
+ALTER TABLE mw_t SET LOGGED
+
+statement ok
+DROP TRIGGER IF EXISTS mw_stamp ON mw_t
+
+statement ok
+DROP DOMAIN IF EXISTS mw_d CASCADE
+
+statement error 0A000 CREATE TRIGGER: Pondra has no triggers
+CREATE TRIGGER mw_stamp BEFORE INSERT ON mw_t FOR EACH ROW EXECUTE FUNCTION mw_f()
+
+statement error 0A000 CREATE DOMAIN: Pondra has no domains
+CREATE DOMAIN mw_d AS int CHECK (VALUE > 0)
+
+statement error 0A000 DROP RULE: Pondra has no rewrite rules
+DROP RULE mw_r ON mw_t
+
+# A function's comment names its parameters, as a dump writes it
+statement ok
+CREATE FUNCTION mw_f(a INT) RETURNS INT LANGUAGE sql AS $$ SELECT a + 1 $$
+
+statement ok
+COMMENT ON FUNCTION public.mw_f(a integer) IS 'one more'
+
+query T
+SELECT comment FROM pondra.objects WHERE name = 'mw_f'
+----
+one more
+
+statement ok
+DROP FUNCTION mw_f(integer)
+
 statement ok
 DROP VIEW mw_v
 

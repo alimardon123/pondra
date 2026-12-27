@@ -935,6 +935,9 @@ with the names.
 `OWNER TO` is accepted, because a dump from another database writes it. Pondra keeps no owners, so the statement
 changes nothing, and a notice says so. What a role may do is what `GRANT` gave it.
 
+What a dump says of the way Postgres stores a table is taken the same way: `SET LOGGED`, `SET UNLOGGED`,
+`SET TABLESPACE x`, `SET WITHOUT CLUSTER`, `CLUSTER ON i` and `REPLICA IDENTITY …`.
+
 **When to use it:** running a dump or a migration that already has `OWNER TO` lines in it.
 
 <Ways

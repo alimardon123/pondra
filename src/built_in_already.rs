@@ -1,8 +1,10 @@
-//! Postgres's extensions that are built in here, and the statements that name them or give an owner: a migration's
-//! `CREATE EXTENSION IF NOT EXISTS pgcrypto`, Rails' `enable_extension "plpgsql"`, and a dump's `ALTER TABLE t OWNER TO ann`.
-//! What those extensions give is built in, and Pondra keeps no owners, so each statement is answered with a notice and
-//! changes nothing, as DuckDB's `INSTALL json` is answered in `extension.rs`. A statement of another extension is not this
-//! module's: it is refused as it was (`dialect_stmts.rs`) or left to `objects.rs`. `set.rs` asks `is` and answers with `said`.
+//! Postgres's extensions that are built in here, and the statements that name them, give an owner, or say how Postgres
+//! stores a table: a migration's `CREATE EXTENSION IF NOT EXISTS pgcrypto`, Rails' `enable_extension "plpgsql"`, a dump's
+//! `ALTER TABLE t OWNER TO ann`, `ALTER TABLE t SET TABLESPACE fast` and `DROP TRIGGER IF EXISTS stamp ON t`. What those
+//! extensions give is built in, and Pondra keeps no owners, no tablespaces and no triggers, so each statement is answered
+//! with a notice and changes nothing, as DuckDB's `INSTALL json` is answered in `extension.rs`. A statement of another
+//! extension is not this module's: it is refused as it was (`dialect_stmts.rs`) or left to `objects.rs`, and one that makes
+//! what Pondra hasn't is refused by its words (`core_statements.rs`). `set.rs` asks `is` and answers with `said`.
 
 use crate::codes::coded;
 use crate::extension::Said;
@@ -65,6 +67,7 @@ pub fn said(sql: &str) -> Option<Result<Said>> {
             match (head.as_str(), word(1), word(2)) {
                 ("create", "EXTENSION", _) => create(sql),
                 ("drop", "EXTENSION", _) => drop(sql),
+                ("drop", ..) => absent(sql),
                 ("comment", "ON", "EXTENSION") => comment(sql),
                 _ => None,
             }
@@ -183,7 +186,46 @@ fn alter(sql: &str) -> Option<Result<Said>> {
     if word_is(p.get(1), "EXTENSION") {
         return update(&p);
     }
-    None
+    stored(sql, &p)
+}
+
+/// How Postgres keeps a table, an index or a materialized view on its disk, which `ALTER … SET LOGGED`, `SET TABLESPACE x`,
+/// `CLUSTER ON i`, `SET WITHOUT CLUSTER | OIDS` and `REPLICA IDENTITY …` change: no answer depends on it, and a lake's files are
+/// kept its own way.
+fn stored(sql: &str, p: &[Piece]) -> Option<Result<Said>> {
+    let (tag, words) = [("ALTER TABLE", 2), ("ALTER INDEX", 2), ("ALTER MATERIALIZED VIEW", 3)].into_iter().find(|(tag, _)| all_are(p, 0, tag))?;
+    let at = (words + 1..p.len()).rev().find(|&i| object_ok(&p[words..i]))?;
+    let is = |said: &str| all_are(p, at, said);
+    let whole = |n: usize| p.len() == at + n;
+    let said = (is("SET LOGGED") || is("SET UNLOGGED")) && whole(2)
+        || is("SET TABLESPACE") && whole(3)
+        || (is("SET WITHOUT CLUSTER") || is("SET WITHOUT OIDS") || is("CLUSTER ON")) && whole(3)
+        || is("REPLICA IDENTITY") && (whole(3) || is("REPLICA IDENTITY USING INDEX") && whole(5));
+    said.then(|| Ok(Said { tag, notice: format!("{} is how Postgres stores it, and changes nothing here: a lake's rows are kept in files on its own storage", &sql[p[at].1..p[p.len() - 1].2]) }))
+}
+
+/// Are the pieces from `at` on these keywords?
+fn all_are(p: &[Piece], at: usize, words: &str) -> bool { words.split(' ').enumerate().all(|(k, w)| word_is(p.get(at + k), w)) }
+
+/// The kinds of object that Postgres has and Pondra hasn't, as DROP names them. None is ever there, so a `DROP … IF EXISTS` of
+/// one finds none, as a dump taken with `--clean --if-exists` and a migration that makes its trigger again ask.
+const ABSENT: &[&str] = &[
+    "DROP TRIGGER", "DROP RULE", "DROP DOMAIN", "DROP AGGREGATE", "DROP OPERATOR", "DROP OPERATOR CLASS", "DROP OPERATOR FAMILY", "DROP CAST", "DROP COLLATION", "DROP CONVERSION", "DROP TABLESPACE",
+    "DROP PUBLICATION", "DROP SUBSCRIPTION", "DROP EVENT TRIGGER", "DROP FOREIGN TABLE", "DROP FOREIGN DATA WRAPPER", "DROP SERVER", "DROP USER MAPPING", "DROP LANGUAGE", "DROP STATISTICS",
+    "DROP TRANSFORM", "DROP ACCESS METHOD", "DROP TEXT SEARCH CONFIGURATION", "DROP TEXT SEARCH DICTIONARY", "DROP TEXT SEARCH PARSER", "DROP TEXT SEARCH TEMPLATE",
+];
+
+/// `DROP kind IF EXISTS name …` of a kind Pondra has none of (`ABSENT`).
+fn absent(sql: &str) -> Option<Result<Said>> {
+    let p = pieces(sql)?;
+    let tag = *ABSENT.iter().filter(|tag| all_are(&p, 0, tag)).max_by_key(|tag| tag.len())?;
+    let at = tag.split(' ').count();
+    if !all_are(&p, at, "IF EXISTS") || p.len() < at + 3 {
+        return None;
+    }
+    let kind = tag["DROP ".len()..].to_lowercase();
+    let what = &sql[p[at + 2].1..p[p.len() - 1].2];
+    Some(Ok(Said { tag, notice: format!("{kind} {what} does not exist, skipping (Pondra has none of its kind)") }))
 }
 
 /// `ALTER <kind> object OWNER TO role`: a notice that Pondra keeps no owners, and that the statement changes nothing. The object
@@ -278,6 +320,15 @@ mod tests {
             ("ALTER TYPE t OWNER TO ann", "ALTER TYPE", "ALTER TYPE t OWNER TO ann changes nothing"),
             ("ALTER SCHEMA s OWNER TO ann", "ALTER SCHEMA", "ALTER SCHEMA s OWNER TO ann changes nothing"),
             ("ALTER DATABASE d OWNER TO ann", "ALTER DATABASE", "ALTER DATABASE d OWNER TO ann changes nothing"),
+            ("ALTER TABLE t SET LOGGED", "ALTER TABLE", "SET LOGGED is how Postgres stores it, and changes nothing here"),
+            ("ALTER TABLE IF EXISTS ONLY public.t SET TABLESPACE fast", "ALTER TABLE", "SET TABLESPACE fast is how"),
+            ("ALTER TABLE t CLUSTER ON t_pkey", "ALTER TABLE", "CLUSTER ON t_pkey is how"),
+            ("ALTER TABLE t SET WITHOUT CLUSTER;", "ALTER TABLE", "SET WITHOUT CLUSTER is how"),
+            ("ALTER TABLE ONLY s.t REPLICA IDENTITY USING INDEX i", "ALTER TABLE", "REPLICA IDENTITY USING INDEX i is how"),
+            ("ALTER INDEX i SET TABLESPACE fast", "ALTER INDEX", "SET TABLESPACE fast is how"),
+            ("DROP TRIGGER IF EXISTS stamp ON public.t", "DROP TRIGGER", "trigger stamp ON public.t does not exist, skipping (Pondra has none of its kind)"),
+            ("drop domain if exists a, b cascade", "DROP DOMAIN", "domain a, b cascade does not exist, skipping"),
+            ("DROP OPERATOR CLASS IF EXISTS o USING btree", "DROP OPERATOR CLASS", "operator class o USING btree does not exist"),
         ] {
             let Some(Ok(said)) = said(sql) else { panic!("{sql}: not answered") };
             assert_eq!(said.tag, tag, "{sql}");
@@ -298,6 +349,8 @@ mod tests {
     #[test]
     fn other_statements_are_none_and_left_to_the_rest() {
         for sql in [
+            "DROP TRIGGER stamp ON t",
+            "DROP TABLE IF EXISTS domain", "DROP TRIGGER IF EXISTS", "ALTER TABLE t SET (a = 1)", "ALTER TABLE t CLUSTER BY (a)", "ALTER TABLE t SET LOGGED, SET TABLESPACE x", "ALTER TABLE t ALTER c SET DEFAULT 1",
             "CREATE EXTENSION pg_trgm", "ALTER TABLE t ADD c int, OWNER TO ann", "ALTER TABLE t RENAME TO owner", "ALTER TABLE t ALTER c SET DEFAULT 'x OWNER TO y'",
             "COMMENT ON EXTENSION h3 IS 'x'", "CREATE TABLE extension (a int)", "ALTER TABLE t RENAME owner TO ann", "ALTER TABLE t OWNER TO ann, b",
             "ALTER TABLE t OWNER TO ann CASCADE", "ALTER EXTENSION h3 SET SCHEMA s", "SELECT 'CREATE EXTENSION pgcrypto'", "SELECT 1 -- ALTER TABLE t OWNER TO ann",

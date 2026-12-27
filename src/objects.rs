@@ -773,9 +773,21 @@ static KIND_WORDS: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// `name IS 'text' | NULL`: the name as SQL resolves it, and the text (None: no comment).
-pub(crate) fn comment_of(rest: &str) -> Result<(String, Option<String>)> {
+pub(crate) fn comment_of(kind: &str, rest: &str) -> Result<(String, Option<String>)> {
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(rest)?;
     let name = crate::text::object(&p.parse_object_name(false)?);
+    // (a routine's parameters, as Postgres names one: `f(int, x text)`. One name is one routine here, so they are read and no more)
+    if self::kind(kind).is_some_and(|k| k.family == "routine") && p.consume_token(&Token::LParen) {
+        let mut open = 1;
+        while open > 0 {
+            match p.next_token().token {
+                Token::LParen => open += 1,
+                Token::RParen => open -= 1,
+                Token::EOF => bail!(crate::codes::coded("42601", "the parameters' brackets aren't closed")),
+                _ => {}
+            }
+        }
+    }
     Ok((name, said(p)?))
 }
 

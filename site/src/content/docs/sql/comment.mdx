@@ -128,8 +128,9 @@ schema, a view or a task the same way you describe a table.
 These kinds take `COMMENT ON`: a schema, a table, a view, a materialized view, an external table, a sequence,
 an index, a type, a function, a table function, a procedure, a task, a secret, a user, a role, a database, a
 share, a recipient, an identity provider and a connection. A column of a table, a view, a materialized view or an
-external table takes one too. `COMMENT ON DATABASE` with the lake's own name describes the lake as a whole. `SET (comment = '…')` writes the
-same comment, and a comment follows its object when the object is renamed.
+external table takes one too. `COMMENT ON DATABASE` with the lake's own name describes the lake as a whole. A
+function may be named with its parameters, as a dump writes it: `COMMENT ON FUNCTION add_tax(numeric) IS '…'`.
+`SET (comment = '…')` writes the same comment, and a comment follows its object when the object is renamed.
 
 ### Describe a column
 

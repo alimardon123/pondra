@@ -57,11 +57,96 @@ static REFUSED: &[Refused] = &[
     refused(&["CREATE", "TEMPORARY", "EXTERNAL", "TABLE"], TEMP_EXTERNAL),
     refused(&["CREATE", "OR", "REPLACE", "TEMP", "EXTERNAL", "TABLE"], TEMP_EXTERNAL),
     refused(&["CREATE", "OR", "REPLACE", "TEMPORARY", "EXTERNAL", "TABLE"], TEMP_EXTERNAL),
+    // (what Postgres makes and Pondra hasn't; a `DROP … IF EXISTS` of one finds none: `built_in_already.rs`)
+    refused(&["CREATE", "TRIGGER"], TRIGGERS),
+    refused(&["CREATE", "OR", "REPLACE", "TRIGGER"], TRIGGERS),
+    refused(&["CREATE", "CONSTRAINT", "TRIGGER"], TRIGGERS),
+    refused(&["ALTER", "TRIGGER"], TRIGGERS),
+    refused(&["DROP", "TRIGGER"], TRIGGERS),
+    refused(&["CREATE", "EVENT", "TRIGGER"], EVENT_TRIGGERS),
+    refused(&["ALTER", "EVENT", "TRIGGER"], EVENT_TRIGGERS),
+    refused(&["DROP", "EVENT", "TRIGGER"], EVENT_TRIGGERS),
+    refused(&["CREATE", "RULE"], RULES),
+    refused(&["CREATE", "OR", "REPLACE", "RULE"], RULES),
+    refused(&["ALTER", "RULE"], RULES),
+    refused(&["DROP", "RULE"], RULES),
+    refused(&["CREATE", "DOMAIN"], DOMAINS),
+    refused(&["ALTER", "DOMAIN"], DOMAINS),
+    refused(&["DROP", "DOMAIN"], DOMAINS),
+    refused(&["CREATE", "AGGREGATE"], AGGREGATES),
+    refused(&["CREATE", "OR", "REPLACE", "AGGREGATE"], AGGREGATES),
+    refused(&["ALTER", "AGGREGATE"], AGGREGATES),
+    refused(&["DROP", "AGGREGATE"], AGGREGATES),
+    refused(&["CREATE", "OPERATOR"], OPERATORS),
+    refused(&["ALTER", "OPERATOR"], OPERATORS),
+    refused(&["DROP", "OPERATOR"], OPERATORS),
+    refused(&["CREATE", "CAST"], OPERATORS),
+    refused(&["DROP", "CAST"], OPERATORS),
+    refused(&["CREATE", "COLLATION"], COLLATIONS),
+    refused(&["ALTER", "COLLATION"], COLLATIONS),
+    refused(&["DROP", "COLLATION"], COLLATIONS),
+    refused(&["CREATE", "CONVERSION"], COLLATIONS),
+    refused(&["CREATE", "LANGUAGE"], LANGUAGES),
+    refused(&["CREATE", "OR", "REPLACE", "LANGUAGE"], LANGUAGES),
+    refused(&["CREATE", "TRUSTED", "LANGUAGE"], LANGUAGES),
+    refused(&["CREATE", "PROCEDURAL", "LANGUAGE"], LANGUAGES),
+    refused(&["DROP", "LANGUAGE"], LANGUAGES),
+    refused(&["CREATE", "STATISTICS"], STATISTICS),
+    refused(&["ALTER", "STATISTICS"], STATISTICS),
+    refused(&["DROP", "STATISTICS"], STATISTICS),
+    refused(&["CREATE", "TABLESPACE"], TABLESPACES),
+    refused(&["ALTER", "TABLESPACE"], TABLESPACES),
+    refused(&["DROP", "TABLESPACE"], TABLESPACES),
+    refused(&["CREATE", "PUBLICATION"], REPLICATION),
+    refused(&["ALTER", "PUBLICATION"], REPLICATION),
+    refused(&["DROP", "PUBLICATION"], REPLICATION),
+    refused(&["CREATE", "SUBSCRIPTION"], REPLICATION),
+    refused(&["ALTER", "SUBSCRIPTION"], REPLICATION),
+    refused(&["DROP", "SUBSCRIPTION"], REPLICATION),
+    refused(&["CREATE", "FOREIGN", "TABLE"], FOREIGN),
+    refused(&["CREATE", "FOREIGN", "DATA", "WRAPPER"], FOREIGN),
+    refused(&["CREATE", "SERVER"], FOREIGN),
+    refused(&["ALTER", "SERVER"], FOREIGN),
+    refused(&["DROP", "SERVER"], FOREIGN),
+    refused(&["DROP", "FOREIGN", "TABLE"], FOREIGN),
+    refused(&["IMPORT", "FOREIGN", "SCHEMA"], FOREIGN),
+    refused(&["CREATE", "TEXT", "SEARCH"], TEXT_SEARCH),
+    refused(&["ALTER", "TEXT", "SEARCH"], TEXT_SEARCH),
+    refused(&["DROP", "TEXT", "SEARCH"], TEXT_SEARCH),
+    refused(&["ALTER", "SYSTEM"], SYSTEM),
+    refused(&["REASSIGN", "OWNED"], OWNED),
+    refused(&["DROP", "OWNED"], OWNED),
+    refused(&["SECURITY", "LABEL"], LABELS),
+    refused(&["CLUSTER"], CLUSTERS),
+    refused(&["ALTER", "TABLE", "*", "ATTACH"], PARTITIONS),
+    refused(&["ALTER", "TABLE", "ONLY", "*", "ATTACH"], PARTITIONS),
+    refused(&["ALTER", "TABLE", "*", "DETACH", "PARTITION"], PARTITIONS),
+    refused(&["ALTER", "TABLE", "*", "INHERIT"], PARTITIONS),
+    refused(&["ALTER", "TABLE", "ONLY", "*", "INHERIT"], PARTITIONS),
+    refused(&["ALTER", "TABLE", "*", "NO", "INHERIT"], PARTITIONS),
 ];
 
 const PORTABLE: &str = "EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows";
 const TEMP_SEQUENCE: &str = "{} isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)";
 const TEMP_EXTERNAL: &str = "{}: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))";
+const TRIGGERS: &str = "{}: Pondra has no triggers: use CREATE MATERIALIZED VIEW to keep what follows from a table's rows, a DEFAULT for a value each new row takes, or CREATE TASK … SCHEDULE to act on new rows";
+const EVENT_TRIGGERS: &str = "{}: Pondra has no triggers: use SELECT * FROM pondra.audit to read who changed what";
+const RULES: &str = "{}: Pondra has no rewrite rules: use CREATE VIEW, or CREATE TASK … SCHEDULE to act on new rows";
+const DOMAINS: &str = "{}: Pondra has no domains: use the domain's type and its CHECK on each column, or CREATE TYPE … AS ENUM for a list of values";
+const AGGREGATES: &str = "{}: use CREATE FUNCTION for one of a list, and call it on array_agg(x)";
+const OPERATORS: &str = "{}: Pondra has no operators or casts of your own: use CREATE FUNCTION, and call it";
+const COLLATIONS: &str = "{}: text is compared by its bytes, as COLLATE \"C\" is: use lower(x) to compare without regard to letter case";
+const LANGUAGES: &str = "{}: a function's body is written in SQL or Python: use LANGUAGE sql or LANGUAGE python";
+const STATISTICS: &str = "{}: statistics are kept with every write: leave the statement out";
+const TABLESPACES: &str = "{}: Pondra has no tablespaces: use CREATE DATABASE … LOCATION to keep a database somewhere else";
+const REPLICATION: &str = "{}: Pondra doesn't speak Postgres's replication: use GET /watch/{table} to read a table's rows as they commit";
+const FOREIGN: &str = "{}: use ATTACH … (TYPE iceberg) for another catalog's tables, or CREATE EXTERNAL TABLE for files";
+const TEXT_SEARCH: &str = "{}: text search is written as functions here: use contains(x, 'word'), x ILIKE '%word%' or regexp_matches(x, 'pattern')";
+const SYSTEM: &str = "{}: use SET name = value for a session, and the PONDRA_… environment variables for a node";
+const OWNED: &str = "{}: Pondra keeps no owners: use DROP ROLE, which takes a role's grants along";
+const LABELS: &str = "{}: use COMMENT ON, or ALTER … SET TAG name = 'value', to say something of an object";
+const CLUSTERS: &str = "{}: use CLUSTER BY (columns) in CREATE TABLE or ALTER TABLE, which keeps a table's files in that order as they are written";
+const PARTITIONS: &str = "{}: a table's partitions are files of its own: use PARTITION BY (columns) in CREATE TABLE, and one table for all the rows";
 
 /// A refused entry of the core's, saying `says` (0A000).
 pub(crate) const fn refused(words: &'static [&'static str], says: &'static str) -> Refused {
@@ -507,7 +592,7 @@ fn comment(w: &mut Words) -> Result<Stmt> {
     }
     let read = match kind {
         "database" => database(w).and_then(|name| Ok((name, crate::objects::comment_text(w.rest())?))),
-        _ => crate::objects::comment_of(w.rest()),
+        _ => crate::objects::comment_of(kind, w.rest()),
     };
     Ok(match read {
         Ok((name, text)) => Stmt::Ddl(vec![Ddl::Object(crate::objects::Op::Comment { kind: kind.to_string(), name, text, if_exists })]),
@@ -631,6 +716,15 @@ mod tests {
             ("ALTER IDENTITY PROVIDER o SET (LABEL 'x')", "CREATE OR REPLACE IDENTITY PROVIDER name (…) changes one"),
             ("CREATE OR REPLACE SHARE s", "CREATE OR REPLACE SHARE: replacing one would drop its tables and grants"),
             ("CREATE OR REPLACE RECIPIENT r", "its token and the shares granted to it"),
+            ("CREATE TRIGGER stamp BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()", "CREATE TRIGGER: Pondra has no triggers: use CREATE MATERIALIZED VIEW"),
+            ("create constraint trigger c after insert on t for each row execute function f()", "CREATE CONSTRAINT TRIGGER: Pondra has no triggers"),
+            ("CREATE DOMAIN d AS int CHECK (VALUE > 0)", "use the domain's type and its CHECK on each column"),
+            ("CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = f)", "use CREATE FUNCTION, and call it"),
+            ("ALTER SYSTEM SET work_mem = '1MB'", "use SET name = value for a session"),
+            ("ALTER TABLE ONLY public.m ATTACH PARTITION public.p FOR VALUES FROM (1) TO (2)", "use PARTITION BY (columns) in CREATE TABLE"),
+            ("ALTER TABLE c INHERIT p", "ALTER TABLE … INHERIT: "),
+            ("IMPORT FOREIGN SCHEMA s FROM SERVER v INTO p", "IMPORT FOREIGN SCHEMA: use ATTACH"),
+            ("CLUSTER t USING i", "CLUSTER: use CLUSTER BY (columns)"),
         ] {
             let got = match crate::write::parse(sql) {
                 Some(Stmt::Refused(code, e)) => format!("{code} {e}"),

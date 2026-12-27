@@ -285,7 +285,7 @@ pub(crate) fn rows(r: &Registry) -> Vec<Value> {
             crate::refusals::Says::Read(_, example) => Some(example),
             crate::refusals::Says::Fixed(_) => None,
         };
-        serde_json::json!({"statement": words(e.words), "extension": e.extension, "about": null, "right": null, "needs": null, "refused": e.said(), "example": example, "code": e.code})
+        serde_json::json!({"statement": e.named(), "extension": e.extension, "about": null, "right": null, "needs": null, "refused": e.said(), "example": example, "code": e.code})
     });
     let mut out: Vec<Value> = taken.chain(refused).collect();
     out.order_by(|a, b| a["statement"].as_str().cmp(&b["statement"].as_str()));
