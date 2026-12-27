@@ -22,7 +22,6 @@ CREATE TABLE late_copy (id BIGINT, v VARCHAR)
 statement error 42703 late_copy has no column late
 COPY INTO late_copy FROM 'late.json'
 
-# (a page reads no compressed text: its part ends here, docs/forms.json)
 statement error 22P02 late: a key the first rows don't have
 SELECT * FROM 'late.json.gz'
 

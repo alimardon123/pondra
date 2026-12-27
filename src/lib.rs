@@ -71,6 +71,7 @@ mod file_numbers;
 mod file_refusals;
 mod json_guess;
 mod json_lines;
+mod unpacked;
 use pondra_base::ext_spec;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')
 mod table_formats;

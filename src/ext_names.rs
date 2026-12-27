@@ -258,8 +258,8 @@ pub(crate) fn compression_in(options: &BTreeMap<String, String>) -> Result<Compr
 }
 
 /// The compression a CSV or JSON file is read through: the spec's `compression`, which is its name's ending or the option the
-/// call gave. DataFusion decodes it where the server is built (`datafusion/compression`, the `server` feature); a page has no
-/// decoder, so a compressed file is refused by name there, as the page can't read it.
+/// call gave. gzip and zstd are read in every form (`unpacked`), bzip2 and xz by DataFusion where the server is built
+/// (`datafusion/compression`, the `server` feature): a page refuses those by name.
 pub(crate) fn compression(spec: &Spec) -> Result<FileCompressionType> {
     let variant = compression_in(&spec.options)?;
     decoded_here(variant, cfg!(feature = "server"), &spec.urls)?;
@@ -273,9 +273,9 @@ fn given(message: String) -> anyhow::Error { crate::codes::coded("22023", messag
 /// Whether a file compressed with `variant` can be read where `decoders` says DataFusion's are built: refused 0A000 (a feature
 /// this form lacks) when not, naming the files and the forms that read them.
 fn decoded_here(variant: CompressionTypeVariant, decoders: bool, urls: &[String]) -> Result<()> {
-    match variant == CompressionTypeVariant::UNCOMPRESSED || decoders {
+    match crate::unpacked::anywhere(variant) || decoders {
         true => Ok(()),
-        false => Err(crate::codes::coded("0A000", format!("{}: compressed CSV and JSON are read by the server, the shell and `pondra sql`; in the page, uncompressed", urls.join(", ")))),
+        false => Err(crate::codes::coded("0A000", format!("{}: a page reads CSV and JSON compressed by gzip or zstd; bzip2 and xz are read by the server, the shell and `pondra sql`", urls.join(", ")))),
     }
 }
 
@@ -794,7 +794,7 @@ async fn csv_file_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Sessi
     let named = |e: DataFusionError| e.context(format!("Error when processing CSV file {}", f.location));
     let first = async {
         let read = store.get(&f.location).await.map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
-        let mut pieces = pieces_of(read.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed(), csv)?;
+        let mut pieces = pieces_of(read.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed(), csv, f.location.filename().unwrap_or_default())?;
         let (mut guess, mut seen) = (crate::csv_guess::Guess::new(o), vec![]);
         while let Some(g) = &mut guess {
             let piece = pieces.try_next().await?;
@@ -2194,10 +2194,10 @@ mod tests {
 
     #[test]
     fn a_read_calls_refusals_carry_their_codes() {
-        // (audit 10-31 L12: a page has no decoder, so a compressed file is a feature it lacks, 0A000, not XX000)
-        let urls = ["x.csv.gz".to_string()];
-        assert_eq!(crate::codes::of(&decoded_here(CompressionTypeVariant::GZIP, false, &urls).unwrap_err()), "0A000");
-        assert!(decoded_here(CompressionTypeVariant::GZIP, true, &urls).is_ok() && decoded_here(CompressionTypeVariant::UNCOMPRESSED, false, &urls).is_ok());
+        // (audit 10-31 L12: a page has no decoder of bzip2, so such a file is a feature it lacks, 0A000, not XX000)
+        let urls = ["x.csv.bz2".to_string()];
+        assert_eq!(crate::codes::of(&decoded_here(CompressionTypeVariant::BZIP2, false, &urls).unwrap_err()), "0A000");
+        assert!(decoded_here(CompressionTypeVariant::BZIP2, true, &urls).is_ok() && decoded_here(CompressionTypeVariant::GZIP, false, &urls).is_ok());
         // (its siblings: what a call is given, refused 22023, as Postgres refuses a bad argument)
         assert_eq!(crate::codes::of(&compression_named("lzma").unwrap_err()), "22023");
         assert_eq!(crate::codes::of(&format_of("x.txt", &[]).unwrap_err()), "22023");

@@ -7,6 +7,7 @@
 use crate::csv_guess::Guess;
 use crate::ext_names::{compression, file_format, Found, Spec, CSV_OPTIONS};
 use crate::json_lines::{whole_rows, Ends};
+use crate::unpacked::unpacked;
 use anyhow::Result;
 use bytes::Bytes;
 use datafusion::arrow::datatypes::{DataType, Schema};
@@ -292,7 +293,7 @@ async fn head(spec: &Spec, file: &Found, read: &mut Vec<Bytes>, mut done: impl F
     let keeps = kept.clone();
     let stored = file.store.get(&file.object.location).await?.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e)));
     let stored = stored.inspect_ok(move |chunk| keeps.lock().unwrap_or_else(PoisonError::into_inner).push(chunk.clone())).boxed();
-    let mut bytes = compression(spec)?.convert_stream(stored)?;
+    let mut bytes = unpacked(compression(spec)?, stored, file.object.location.filename().unwrap_or_default())?;
     let (mut got, mut lines, mut whole) = (vec![], 0, true);
     while let Some(chunk) = bytes.try_next().await? {
         lines += chunk.iter().filter(|b| **b == b'\n').count();
@@ -503,8 +504,8 @@ impl Cut {
 
 /// A CSV file's bytes as they are stored, read as its compression reads them, in pieces that each end a record. A value over several
 /// lines is one record, so it is never cut in two.
-pub fn pieces_of(stored: BoxStream<'static, DfResult<Bytes>>, csv: &CsvFormat) -> DfResult<BoxStream<'static, DfResult<Bytes>>> {
-    let bytes = FileCompressionType::from(csv.options().compression).convert_stream(stored)?;
+pub fn pieces_of(stored: BoxStream<'static, DfResult<Bytes>>, csv: &CsvFormat, name: &str) -> DfResult<BoxStream<'static, DfResult<Bytes>>> {
+    let bytes = unpacked(csv.options().compression.into(), stored, name)?;
     Ok(whole_rows(bytes, Records::new(&syntax_of(csv.options()), true).cuts(), 0))
 }
 

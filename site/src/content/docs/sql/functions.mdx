@@ -1243,6 +1243,8 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
   `columns` or with `all_varchar => true`.
 - `hive_types => {'day': 'DATE'}` names the keys of the `key=value` folders and their types. It turns on
   `hive_partitioning`.
+- `compression => 'gzip'` (`read_csv`, `read_json`) says how the file is compressed, where its name doesn't: `.gz`, `.zst`,
+  `.bz2` and `.xz` do. A page in a browser reads gzip and zstd.
 - `comment => '#'` (`read_csv`) skips the lines that start with it.
 - A CSV's options that aren't given are found from its first file, as DuckDB finds them: the delimiter (`,`, `|`, `;` or a tab, the
   one that reads the most columns), a `#` that starts comment lines, and whether the first line is a header. It is one when its cells

@@ -7,10 +7,7 @@
   "memory": "a node in the caller's process on a lake in memory (connect() with no path, DuckDB's :memory:)",
   "page": "the browser's form (web/pkg's Page): a member on the core's lake, one per module"
  },
- "refusals": [
-    {"form": "page", "file": "json_past_the_sample.slt", "sqlstate": "0A000", "says": "compressed CSV and JSON are read by the server", "owner": "L2",
-     "why": "a page has no decoder of compressed text (DataFusion's comes with the server); its flate2 and zstd, which Parquet needs, could read it"}
-  ],
+ "refusals": [],
  "server_only": {
   "doors: a page answers through its one request API, with no sockets, servers, certificates or sign-ins": {"modules": ["console", "dbserver", "flight", "iceberg_rest", "iceberg_sign", "kafka", "mcp", "origins", "pg", "pg_params", "pg_tools_tests", "pg_values", "prometheus", "served", "served_tests", "server", "sharing", "sso_flow", "tls"]},
   "more than one node: a page is one": {"modules": ["cluster", "peers", "served_store", "sim", "sync"]},

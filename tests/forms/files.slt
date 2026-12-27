@@ -260,3 +260,17 @@ query II
 SELECT count(s), count(*) FROM read_parquet('no_null_count.parquet')
 ----
 5 6
+
+# A file that isn't compressed as its name says, or that is cut short, is refused by its name.
+put plain.csv.gz
+id,name
+1,ada
+
+statement error 22P04 plain.csv.gz isn't a whole gzip file
+SELECT * FROM 'plain.csv.gz'
+
+put plain.json.zst
+{"id": 1}
+
+statement error 22P04 plain.json.zst isn't a whole zstd file
+SELECT * FROM 'plain.json.zst'

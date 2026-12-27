@@ -40,6 +40,7 @@ use crate::codes::Coded;
 use crate::file_shape::{kept_columns, lines_of, look, read_at, syntax_of, Cut, Look, Records};
 use crate::file_refusals::{further, Files, Said, Unread, LINES_IN_VALUES};
 use crate::json_lines::{lines, whole_rows, Ends, Pieces, Rows};
+use crate::unpacked::unpacked;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
@@ -275,7 +276,7 @@ impl FileOpener for Opener {
                 Some(r) => AlignedBoundaryStream::new(store, at, r.start as u64, r.end as u64, size, b'\n').await?.boxed(),
                 None => crate::buckets::streamed(store.get(&at).await?),
             };
-            let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?;
+            let bytes = unpacked(compression, bytes.map_err(DataFusionError::from).boxed(), &name)?;
             let columns = files.columns.clone();
             let decoder = move || ReaderBuilder::new(columns.clone()).with_coerce_primitive(true).with_strict_mode(strict).with_batch_size(rows).build_decoder();
             let rows = match whole || compression != FileCompressionType::UNCOMPRESSED {
@@ -480,7 +481,7 @@ impl CsvRanges {
         let (store, conf, partition, reads, files, name) = (self.store.clone(), self.conf.clone(), self.partition, self.reads, self.files.clone(), name_of(&file));
         Ok(Box::pin(async move {
             let bytes = crate::buckets::streamed(store.get(&file.object_meta.location).await?);
-            let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?;
+            let bytes = unpacked(compression, bytes.map_err(DataFusionError::from).boxed(), &name)?;
             let rows = read_beside(whole_rows(bytes, ends, reads.piece), reads.at_once, move |at, piece| {
                 let (source, conf, mut file, store) = (sources[at.min(1)].clone(), conf.clone(), file.clone(), InMemory::new());
                 (file.object_meta.size, file.range) = (piece.len() as u64, None);
@@ -568,7 +569,7 @@ impl ObjectStore for Checked {
 /// line (`json_lines::lines`).
 async fn first_objects(store: &Arc<dyn ObjectStore>, object: &ObjectMeta, compression: FileCompressionType, whole: bool, most: usize, all: bool) -> Result<Schema> {
     let bytes = crate::buckets::streamed(store.get(&object.location).await?);
-    let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?;
+    let bytes = unpacked(compression, bytes.map_err(DataFusionError::from).boxed(), object.location.filename().unwrap_or_default())?;
     let mut pieces = if whole { lines(bytes) } else { bytes };
     let (mut head, mut objects, mut blank) = (vec![], 0, true);
     while all || objects < most {
