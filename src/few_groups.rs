@@ -50,6 +50,7 @@ use crate::shown::{Runs, ShownExec};
 use crate::texts::{self, views, Texts};
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Groups a partial aggregate keeps in its own table before it hands the rest of its input on: past them the table
@@ -299,23 +300,23 @@ fn known_few(grouped: &Arc<dyn ExecutionPlan>) -> bool {
     counted(&counts, grouped, None).zip(counted(&counts, input, None)).is_some_and(|(groups, rows)| groups <= rows / parts / ROWS_A_GROUP)
 }
 
-/// Whether nearly every row met so far is a group of its own, so that to group them here would be work for nothing. A batch's
-/// first rows are looked at first, which tells a few groups at once and costs little. Then the rows of one key in sixteen are
-/// counted, whatever batch they come in: thousands of groups that come round again and again (each device's reading, minute by
-/// minute) look like rows of their own in any one batch.
+/// Whether nearly every row met so far is a group of its own, so that to group them here would be work for nothing. The rows of
+/// some keys are counted, of all at first and of half as many each time they are more than `KEYS`, whatever batch they come in:
+/// thousands of groups that come round again and again (each device's reading, minute by minute) look like rows of their own in
+/// any one batch.
 #[derive(Default)]
 struct Alone {
+    /// The keys counted, by their hashes, with how many rows each has, and those rows in all.
+    met: HashMap<u64, usize>,
     rows: usize,
-    met: std::collections::HashSet<u64>,
+    /// They are those whose hash begins with so many zeros.
+    zeros: u32,
 }
 
 impl Alone {
-    /// The rows of a batch looked at first.
+    const KEYS: usize = 1024;
+    /// The rows of a batch looked at first: that they are of a few groups costs little to see.
     const FIRST: usize = 256;
-    /// The rows of the keys counted before they say anything.
-    const SOME: usize = 64;
-    /// And those they are counted to: a million rows have come by then.
-    const ENOUGH: usize = 1 << 16;
 
     /// Whether they still are, with the rows whose key columns are `keys`.
     fn still(&mut self, keys: &[ArrayRef]) -> Result<bool> {
@@ -332,13 +333,19 @@ impl Alone {
         if first.len() * 10 < rows * 9 {
             return Ok(false);
         }
-        if self.rows < Self::ENOUGH {
-            for hash in hashed(keys)?.into_iter().filter(|h| h >> 60 == 0) {
-                self.rows += 1;
-                self.met.insert(hash);
+        for hash in hashed(keys)? {
+            if hash.leading_zeros() < self.zeros {
+                continue;
+            }
+            *self.met.entry(hash).or_default() += 1;
+            self.rows += 1;
+            if self.met.len() > Self::KEYS {
+                self.zeros += 1;
+                self.met.retain(|hash, _| hash.leading_zeros() >= self.zeros);
+                self.rows = self.met.values().sum();
             }
         }
-        Ok(self.rows < Self::SOME || self.met.len() * 10 >= self.rows * 8)
+        Ok(self.met.len() * 10 >= self.rows * 8)
     }
 }
 
@@ -979,7 +986,7 @@ mod tests {
         let (alone, _) = passed(&round(20_000)).await;
         assert!((20_000..40_000).contains(&alone), "{alone} of 200,000 rows, 20,000 groups");
         let (alone, _) = passed(&round(200)).await;
-        assert!(alone < 5_000, "{alone} of 200,000 rows, 200 groups (a batch here is 100 rows: each by itself looks so)");
+        assert!(alone < 1_000, "{alone} of 200,000 rows, 200 groups (a batch here is 100 rows: each by itself looks so)");
     }
 
     /// `Alone` lets all of a million rows by where each is one, none where they are of a few hundred groups, and few more than one round
@@ -994,6 +1001,9 @@ mod tests {
         assert_eq!(let_by(&|v| v), 128);
         assert_eq!(let_by(&|v| v * 7919 % 1_000_003), 128);
         assert_eq!(let_by(&|v| v % 300), 0);
+        let mut alone = Alone::default();
+        let one: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![7]))];
+        assert_eq!((0..9).take_while(|_| alone.still(&one).unwrap()).count(), 1, "a batch of one row, and the same again");
         assert!((1..=2).contains(&let_by(&|v| v % 5000)));
         assert!((3..=6).contains(&let_by(&|v| v % 30_000)));
     }
