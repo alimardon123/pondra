@@ -295,7 +295,7 @@ struct Made {
 fn make<'a>(lake: &'a Lake, tree: Value, _: &'a str) -> BoxFuture<'a, Result<Value>> {
     Box::pin(async move {
         let m: Made = serde_json::from_value(tree)?;
-        let d = Definition { object_id: Default::default(), ty: m.ty, options: m.options };
+        let d = Definition { object_id: Default::default(), ty: m.ty, options: m.options, waiting: false };
         checked(lake, &m.name, &d).await?;
         if lake.cat.get::<Value>(&key(&m.name)).await?.is_some() {
             if !(m.replace || m.if_not_exists) {
@@ -332,6 +332,7 @@ fn change<'a>(lake: &'a Lake, tree: Value, _: &'a str) -> BoxFuture<'a, Result<V
             }
             return Ok(j!({"connection": a.name, "exists": false}));
         };
+        d.waiting = false; // (an ALTER binds a branch's copy here, as CREATE OR REPLACE does: `branch::copied`)
         if let Some(to) = a.rename {
             not_attached(lake, &a.name, &format!("ALTER CONNECTION {} RENAME TO {to}", a.name)).await?;
             if lake.cat.get::<Value>(&key(&to)).await?.is_some() {
@@ -418,7 +419,7 @@ mod tests {
             let lake = lake().await?;
             run(&lake, "CREATE CONNECTION drop_zone TYPE s3 WITH (url = 's3://bucket/incoming')").await.unwrap();
             let kept: Definition = lake.cat.get(&key("drop_zone")).await?.expect("kept");
-            assert_eq!(kept, Definition { object_id: Default::default(), ty: "s3".into(), options: [("url".to_string(), j!("s3://bucket/incoming"))].into() });
+            assert_eq!(kept, Definition { object_id: Default::default(), ty: "s3".into(), options: [("url".to_string(), j!("s3://bucket/incoming"))].into(), waiting: false });
             // (the core lists and shows it with no edit of its own: `Kind::shown`)
             let all = crate::objects::list(&lake, &crate::auth::Principal::node().scope).await?;
             let o = all.iter().find(|o| o.kind == "connection").expect("listed");
