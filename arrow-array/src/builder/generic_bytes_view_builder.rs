@@ -14,8 +14,10 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -88,6 +90,9 @@ pub struct GenericByteViewBuilder<T: ByteViewType + ?Sized> {
     /// map `<string hash> -> <index to the views>`
     string_tracker: Option<(HashTable<usize>, ahash::RandomState)>,
     max_deduplication_len: Option<u32>,
+    /// Where in `completed` the buffers of the appended arrays are, by address and length: arrays that share a buffer
+    /// (the rows of one, taken apart and put together again) name it once
+    shared: HashMap<(usize, usize), u32, ahash::RandomState>,
     phantom: PhantomData<T>,
 }
 
@@ -109,6 +114,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
             },
             string_tracker: None,
             max_deduplication_len: None,
+            shared: HashMap::default(),
             phantom: Default::default(),
         }
     }
@@ -222,20 +228,22 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
     /// and add the (adapted) views.
     pub fn append_array(&mut self, array: &GenericByteViewArray<T>) {
         self.flush_in_progress();
-        // keep original views if this array is the first to be added or if there are no data buffers (all inline views)
-        let keep_views = self.completed.is_empty() || array.data_buffers().is_empty();
-        let starting_buffer = self.completed.len() as u32;
+        let places: Vec<u32> = array.data_buffers().iter().map(|b| self.place(b)).collect();
 
-        self.completed.extend(array.data_buffers().iter().cloned());
-
-        if keep_views {
+        // the views as they are where they name the same buffers here (all are inline, or this array is the first)
+        if places
+            .iter()
+            .enumerate()
+            .all(|(i, place)| i as u32 == *place)
+        {
             self.views_buffer.extend_from_slice(array.views());
         } else {
             self.views_buffer.extend(array.views().iter().map(|v| {
                 let mut byte_view = ByteView::from(*v);
-                if byte_view.length > MAX_INLINE_VIEW_LEN {
-                    // Small views (<=12 bytes) are inlined, so only need to update large views
-                    byte_view.buffer_index += starting_buffer;
+                // Small views (<=12 bytes) are inlined, so only need to update large views
+                let place = places.get(byte_view.buffer_index as usize);
+                if let (Some(place), true) = (place, byte_view.length > MAX_INLINE_VIEW_LEN) {
+                    byte_view.buffer_index = *place;
                 };
 
                 byte_view.as_u128()
@@ -293,6 +301,19 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
         assert!(block.len() < u32::MAX as usize, "Block too large");
         assert!(self.completed.len() < u32::MAX as usize, "Too many blocks");
         self.completed.push(block);
+    }
+
+    /// Where `buffer` is in `self.completed`: put there unless an appended array brought it already
+    fn place(&mut self, buffer: &Buffer) -> u32 {
+        let next = self.completed.len() as u32;
+        let at = *self
+            .shared
+            .entry((buffer.as_ptr() as usize, buffer.len()))
+            .or_insert(next);
+        if at == next {
+            self.completed.push(buffer.clone());
+        }
+        at
     }
 
     /// Returns the value at the given index
@@ -488,6 +509,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
     pub fn finish(&mut self) -> GenericByteViewArray<T> {
         self.flush_in_progress();
         let completed = std::mem::take(&mut self.completed);
+        self.shared.clear();
         let nulls = self.null_buffer_builder.finish();
         if let Some((ht, _)) = self.string_tracker.as_mut() {
             ht.clear();
@@ -930,6 +952,38 @@ mod tests {
             exp_builder.completed.last().unwrap().capacity(),
             MAX_BLOCK_SIZE as usize
         );
+    }
+
+    /// Arrays that share buffers name each once, whatever order they come in; each text stays its own.
+    #[test]
+    fn test_append_array_shared_buffers() {
+        let texts = |from: usize| {
+            let texts = (from..from + 4)
+                .map(|i| (i % 3 != 2).then(|| format!("a text that is not inline {i}")));
+            StringViewArray::from_iter(texts.chain([Some("short".to_string())]))
+        };
+        let (a, b) = (texts(0), texts(10));
+        let parts = [
+            a.slice(0, 2),
+            b.slice(3, 2),
+            a.slice(2, 3),
+            b.slice(0, 3),
+            a.slice(0, 5),
+        ];
+        let mut builder = StringViewBuilder::new();
+        for part in &parts {
+            builder.append_array(part);
+        }
+        let all = builder.finish();
+        all.to_data().validate_full().unwrap();
+        assert_eq!(all.data_buffers().len(), 2);
+        let wanted: Vec<_> = parts.iter().flat_map(|p| p.iter()).collect();
+        assert_eq!(all.iter().collect::<Vec<_>>(), wanted);
+
+        // what a finished builder is given next names its own buffers
+        builder.append_array(&b);
+        let next = builder.finish();
+        assert_eq!((next.data_buffers().len(), &next), (1, &b));
     }
 
     #[test]
