@@ -1,0 +1,63 @@
+# A folder's files need not agree on a column's type: January's amounts are whole, February's aren't. Such a column is read as
+# the one type that holds every file's (src/file_types.rs), as DuckDB reads it; each was refused.
+put months/1.csv
+k,amount,at,day,note
+1,5,2024-01-01 10:00:00,2024-01-01,7
+
+put months/2.csv
+k,amount,at,day,note
+2,2.5,2024-02-01 10:00:00.25,2024-02-01 12:00:00,late
+
+query ITTTTT
+SELECT k, amount, typeof(amount), at, day, note FROM 'months/*.csv' ORDER BY k
+----
+1 5 DOUBLE 2024-01-01 10:00:00 2024-01-01 00:00:00 7
+2 2.5 DOUBLE 2024-02-01 10:00:00.25 2024-02-01 12:00:00 late
+
+# (types says what a column is, whatever was guessed)
+query TT
+SELECT typeof(amount), sum(amount) FROM read_csv('months/*.csv', types => {'amount': 'DECIMAL(10,2)'}) GROUP BY 1
+----
+DECIMAL(10,2) 7.50
+
+# (files whose headers differ)
+put moved/1.csv
+k,amount
+1,5
+
+put moved/2.csv
+amount,k
+2.5,2
+
+query ITT
+SELECT k, amount, typeof(amount) FROM 'moved/*.csv' ORDER BY k
+----
+1 5 DOUBLE
+2 2.5 DOUBLE
+
+put events/1.json
+{"k": 1, "n": 1, "o": {"p": 1}, "l": [1], "x": 3}
+
+put events/2.json
+{"k": 2, "n": 1.5, "o": {"p": 2.5, "q": "b"}, "l": [1.5, null], "x": "y"}
+
+query ITTTTT
+SELECT k, n, (o).p, (o).q, l, x FROM 'events/*.json' ORDER BY k
+----
+1 1 1 NULL [1.0] 3
+2 1.5 2.5 b [1.5, NULL] y
+
+# types can say the type of a folder's key, which is a column too, and of a list, a bytea, an INTERVAL and a UUID in a CSV
+put parts/n=01/a.csv
+k,l,b,i,u
+1,"{1,2}",\x00ff,1 day 02:00:00,00000001-0000-4000-8000-000000000001
+
+put parts/n=02/a.csv
+k,l,b,i,u
+2,"[3, NULL]",,,
+
+query ITTTTT
+SELECT k, n, l[1], b = '\x00ff'::BYTEA, i, u FROM read_csv('parts/**/*.csv', types => {'n': 'VARCHAR', 'l': 'BIGINT[]', 'b': 'BYTEA', 'i': 'INTERVAL', 'u': 'UUID'}) ORDER BY k
+----
+1 01 1 true 1 day 02:00:00 00000001-0000-4000-8000-000000000001
+2 02 3 NULL NULL NULL

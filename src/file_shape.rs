@@ -4,10 +4,11 @@
 //! a cluster's slices) reads explicit options, and nothing finds them again. The bytes themselves go on to what infers the file's columns
 //! (`Begun`), so a look costs a file no request of its own.
 
+use crate::csv_guess::Guess;
 use crate::ext_names::{compression, file_format, Found, Spec, CSV_OPTIONS};
 use anyhow::Result;
 use bytes::Bytes;
-use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::DataFusionError;
 use datafusion::datasource::file_format::csv::CsvFormat;
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
@@ -410,7 +411,7 @@ async fn csv_shape(state: &SessionState, spec: &Spec, sample: &Bytes) -> Vec<(St
         Some(_) => return found,
         None => DELIMS.iter().copied().filter(|d| sample.contains(d)).collect(),
     };
-    match pick(state, spec, sample, &plain, None).await {
+    match pick(state, spec, sample, &plain, None) {
         Some(d) => {
             if given.is_none() {
                 found.push(("delim".to_string(), char_of(d)));
@@ -418,7 +419,7 @@ async fn csv_shape(state: &SessionState, spec: &Spec, sample: &Bytes) -> Vec<(St
         }
         None if !spec.options.contains_key("comment") && sample.split(|b| *b == b'\n').any(|l| l.starts_with(b"#")) => {
             let candidates = if given.is_some() { plain.clone() } else { DELIMS.to_vec() };
-            if let Some(d) = pick(state, spec, sample, &candidates, Some(b'#')).await {
+            if let Some(d) = pick(state, spec, sample, &candidates, Some(b'#')) {
                 found.push(("comment".to_string(), "#".to_string()));
                 if given.is_none() {
                     found.push(("delim".to_string(), char_of(d)));
@@ -440,16 +441,16 @@ fn char_of(b: u8) -> String { (b as char).to_string() }
 /// The delimiter among `delims` (with `comment` as the comment mark, when one is given) whose trial reads the most columns, two or more. A
 /// tie goes to the one whose first line read as a header has more columns that are neither text nor untyped (`Last,First;Age` over
 /// `Doe,John;5` is `;`), then to the earlier one.
-async fn pick(state: &SessionState, spec: &Spec, sample: &Bytes, delims: &[u8], comment: Option<u8>) -> Option<u8> {
+fn pick(state: &SessionState, spec: &Spec, sample: &Bytes, delims: &[u8], comment: Option<u8>) -> Option<u8> {
     let mut best: Option<((usize, usize), u8)> = None;
     for &d in delims {
         let opts: Vec<(String, String)> = [("delim", Some(d)), ("comment", comment)].into_iter().filter_map(|(k, b)| Some((k.to_string(), char_of(b?)))).collect();
-        let Some(all) = trial(state, spec, sample, &opts, false).await else { continue };
-        let columns = all.fields().len();
+        let Some(read) = trial(state, spec, sample, &opts) else { continue };
+        let columns = read.names.len();
         if columns < 2 {
             continue;
         }
-        let typed = trial(state, spec, sample, &opts, true).await.map_or(0, |rest| rest.fields().iter().filter(|f| !matches!(f.data_type(), DataType::Utf8 | DataType::Null)).count());
+        let typed = read.plain(true).iter().filter(|t| !matches!(t, DataType::Utf8 | DataType::Null)).count();
         if best.is_none_or(|(score, _)| (columns, typed) > score) {
             best = Some(((columns, typed), d));
         }
@@ -457,46 +458,46 @@ async fn pick(state: &SessionState, spec: &Spec, sample: &Bytes, delims: &[u8], 
     best.map(|(_, d)| d)
 }
 
-/// The columns a CSV reader infers from `sample`, read with `extra` over `spec`'s options, the first line a header or not. The types are
-/// the reader's own, so `all_varchar`, `types` and `columns` are left out. None when the reader refuses the sample, say for records of
-/// different lengths.
-async fn trial(state: &SessionState, spec: &Spec, sample: &Bytes, extra: &[(String, String)], header: bool) -> Option<Schema> {
+/// What a CSV reader sees in `sample`, read with `extra` over `spec`'s options, its first record held apart: a header or not. None when
+/// the reader refuses the sample, say for records of different lengths.
+fn trial(state: &SessionState, spec: &Spec, sample: &Bytes, extra: &[(String, String)]) -> Option<Guess> {
     let mut copy = spec.clone();
     for k in ["all_varchar", "types", "columns"] {
         copy.options.remove(k);
     }
-    copy.options.insert("header".to_string(), header.to_string());
     copy.options.extend(extra.iter().cloned());
     let format = file_format(&copy, state).ok()?;
-    let csv = crate::file_numbers::csv_format(format.as_ref())?;
-    csv.infer_schema_from_stream(state, RECORDS, stream::iter([Ok(sample.clone())])).await.ok().map(|(schema, _)| schema)
+    let mut read = Guess::new(crate::file_numbers::csv_format(format.as_ref())?.options())?;
+    if !read.feed(sample, false, RECORDS, false)? {
+        read.feed(&[], true, RECORDS, false)?;
+    }
+    Some(read)
 }
 
-/// Whether the sample's first line is a header, by the trials with and without one, in this order: the declared `columns` are its
+/// Whether the sample's first line is a header, by the columns with and without it, in this order: the declared `columns` are its
 /// names; a column is text without it and not with it; the first cell is blank, the others text, and the first Int64 with it (pandas'
 /// and R's index column); a column is neither text nor untyped without it (no header); else a header unless a cell is blank. None
-/// when a trial fails: no header is written then.
+/// when the trial fails: no header is written then.
 async fn header(state: &SessionState, spec: &Spec, sample: &Bytes, found: &[(String, String)]) -> Option<bool> {
-    let all = trial(state, spec, sample, found, false).await?;
-    let rest = trial(state, spec, sample, found, true).await?;
-    let names: Vec<String> = rest.fields().iter().map(|f| f.name().clone()).collect();
+    let read = trial(state, spec, sample, found)?;
+    let names = &read.names;
     if let Some(columns) = spec.options.get("columns") {
         let declared = crate::write::declared(columns).await.ok()?;
-        if declared.len() == names.len() && declared.iter().zip(&names).all(|(d, n)| d.name().trim().eq_ignore_ascii_case(n.trim())) {
+        if declared.len() == names.len() && declared.iter().zip(names).all(|(d, n)| d.name().trim().eq_ignore_ascii_case(n.trim())) {
             return Some(true);
         }
     }
     let text = |t: &DataType| *t == DataType::Utf8;
     let untyped = |t: &DataType| *t == DataType::Null;
-    let (without, with) = (all.fields(), rest.fields());
-    if without.iter().zip(with.iter()).any(|(a, r)| text(a.data_type()) && !text(r.data_type()) && !untyped(r.data_type())) {
+    let (without, with) = (read.plain(false), read.plain(true));
+    if without.iter().zip(&with).any(|(a, r)| text(a) && !text(r) && !untyped(r)) {
         return Some(true);
     }
     let first_blank = names.first()?.trim().is_empty();
-    if first_blank && without.iter().skip(1).all(|a| text(a.data_type())) && with.first().is_some_and(|r| *r.data_type() == DataType::Int64) {
+    if first_blank && without.iter().skip(1).all(text) && with.first() == Some(&DataType::Int64) {
         return Some(true);
     }
-    if without.iter().any(|a| !text(a.data_type()) && !untyped(a.data_type())) {
+    if without.iter().any(|a| !text(a) && !untyped(a)) {
         return Some(false);
     }
     Some(!names.iter().any(|n| n.trim().is_empty()))

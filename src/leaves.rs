@@ -281,6 +281,11 @@ pub(crate) fn to_nested(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if field.data_type().is_nested())
 }
 
+/// A text's value of type `to`, a bytea's or a list's: as `CAST(text AS to)` reads it.
+pub(crate) fn of_text(text: Expr, to: &DataType) -> Result<Expr> {
+    Ok(LEAVES[0][0].call(vec![text, Expr::Literal(ScalarValue::try_from(to)?, None)]))
+}
+
 /// A cast to a list, a struct or a map that Arrow would misread a leaf of, as a cast of its `pondra_leaves`.
 pub(crate) fn read(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let (value, to, lenient) = match &e {

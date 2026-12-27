@@ -1425,7 +1425,7 @@ pub fn sql_type(t: &ast::DataType) -> String {
     use ast::DataType as T;
     match t {
         T::Binary(_) | T::Varbinary(_) | T::Blob(_) | T::Bytes(_) => "BYTEA".into(),
-        T::JSON | T::JSONB => "VARCHAR".into(),
+        T::JSON | T::JSONB | T::Uuid => "VARCHAR".into(),
         T::Custom(name, args) if args.is_empty() && name.to_string().eq_ignore_ascii_case("variant") => "VARCHAR".into(),
         t if crate::seq::serial_type(t).is_some() => crate::seq::serial_type(t).unwrap_or_default().into(), // (an identity column: `create_spec`)
         t => t.to_string(),
