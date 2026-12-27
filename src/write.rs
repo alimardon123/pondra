@@ -1554,13 +1554,8 @@ async fn definition_of(from: &Lake, table: &ast::ObjectName, taken: crate::rules
         return Ok((read(&sql)?, BTreeMap::new()));
     }
     if let Ok((other, local)) = crate::ddl::resolve(from, &name).await {
-        let lake = other.as_deref().unwrap_or(from);
-        // (as the open transaction has it: one it made or altered; one it dropped, the SELECT above refused)
-        let meta = match crate::txn::own_in(lake, &local) {
-            Some(own) => own,
-            None => lake.cat.get::<TableMeta>(&table_key(&local)).await?.map(Arc::new),
-        };
-        if let Some(m) = meta {
+        // (as the open transaction has it: one it made or altered)
+        if let Some(m) = entry_as_read(from, other.as_deref(), &local).await? {
             if taken.indexes && !m.merge.is_empty() {
                 return Err(crate::codes::coded("0A000", format!("LIKE {name} INCLUDING INDEXES: {name} adds up the rows of a key as they come; use SHOW CREATE TABLE {name}, or EXCLUDING INDEXES")));
             }
