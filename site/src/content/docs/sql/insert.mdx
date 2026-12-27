@@ -471,6 +471,8 @@ are columns, expressions or `*`, as in a `SELECT`.
 +------+-----+
 ```
 
+The rows come back in the order you wrote them, whether each went in or changed the row that was there.
+
 A row that `DO NOTHING` skips gives no row back, so `RETURNING` lists only the rows that were written. If an item
 fails for a row, such as `CAST(note AS INT)`, the whole write is refused and nothing is changed. `RETURNING` needs
 `SELECT` on the table, as in Postgres.

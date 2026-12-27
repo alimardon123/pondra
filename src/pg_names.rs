@@ -182,6 +182,17 @@ fn type_name(t: &ast::DataType) -> String {
     }
 }
 
+/// Are `a` and `b`, types as SQL writes them, one type to Postgres: `INT` and `int4`, `VARCHAR(10)` and `varchar`? (`STRING`, which
+/// Postgres hasn't, is each of its texts.)
+pub(crate) fn one_type(a: &str, b: &str) -> bool {
+    let (string, text) = (|t: &str| t.eq_ignore_ascii_case("string"), |t: &str| ["text", "varchar", "character varying"].iter().any(|w| t.eq_ignore_ascii_case(w)));
+    if string(a) && text(b) || string(b) && text(a) {
+        return true;
+    }
+    let named = |t: &str| crate::routines::data_type(t).map(|t| (matches!(t, ast::DataType::Array(_)), type_name(&t)));
+    a.eq_ignore_ascii_case(b) || matches!((named(a), named(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// A scalar subquery's name: its first column's (`(SELECT max(x) FROM t)` is `max`). Empty when that
 /// column is a `*` (or the query isn't a SELECT): the table names it, not the query.
 fn sublink(q: &Query) -> String {
@@ -230,6 +241,17 @@ mod tests {
     use super::*;
     use datafusion::arrow::datatypes::DataType;
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
+
+    /// A type is one type by each of its names, its length and digits aside; an array isn't its item (DROP FUNCTION f(TEXT) dropped f(INT)).
+    #[test]
+    fn a_type_is_one_by_each_of_its_names() {
+        for (a, b) in [("INT", "int4"), ("INTEGER", "INT"), ("VARCHAR(10)", "varchar"), ("DOUBLE PRECISION", "FLOAT8"), ("DECIMAL(10, 2)", "numeric"), ("INT[]", "INTEGER[]")] {
+            assert!(one_type(a, b), "{a} is {b}");
+        }
+        for (a, b) in [("INT", "TEXT"), ("INT", "BIGINT"), ("INT[]", "INT"), ("TEXT", "VARCHAR"), ("TIMESTAMP", "TIMESTAMPTZ")] {
+            assert!(!one_type(a, b), "{a} is not {b}");
+        }
+    }
 
     fn stmt(sql: &str) -> Statement {
         let mut parsed = Parser::parse_sql(&GenericDialect {}, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));

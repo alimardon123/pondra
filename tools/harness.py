@@ -41961,8 +41961,8 @@ def pkey():
     mrg_conflict = err("INSERT INTO mrg VALUES (7003, 'yy') ON CONFLICT (v) DO NOTHING")
     mrg_after_refusals = mrg_rows()
     info["merge_inserts"] = [mrg_v, mrg_follower, mrg_two, mrg_conflict, mrg_after_refusals]
-    checks["a MERGE that inserts a key the table holds is refused (23505) and changes no row: matched on another column (on a follower too), two source rows of one new key, ON CONFLICT on another column"] = \
-        refused(mrg_v) and refused(mrg_follower) and refused(mrg_two) and refused(mrg_conflict) and mrg_after_refusals == mrg_before == {7001: "a", 7002: "b", 7003: "c"}
+    checks["a MERGE that inserts a key the table holds is refused (23505) and changes no row: matched on another column (on a follower too), two source rows of one new key; ON CONFLICT of a column no key is on is 42P10"] = \
+        refused(mrg_v) and refused(mrg_follower) and refused(mrg_two) and tuple(mrg_conflict[:2]) == (400, "42P10") and mrg_after_refusals == mrg_before == {7001: "a", 7002: "b", 7003: "c"}
 
     # In a transaction the MERGE's insert is refused at COMMIT (its statement can't see the key it writes): the row stays
     with psycopg.connect(f"host=127.0.0.1 port={pg} user=u dbname=lake", autocommit=True) as conn:

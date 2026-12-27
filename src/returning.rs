@@ -12,7 +12,7 @@
 //! as Postgres refuses it. Each path that works its rows out on this node hands them over: an INSERT through the log
 //! (`write::run_listed`), a keyed table's write on its own (`txn::autocommit`), a statement in a transaction
 //! (`txn::statement`) and a temporary table's write (`temp::statement`). A change the leader would work out (an append
-//! table's UPDATE or DELETE, a MERGE or ON CONFLICT that isn't a one-row upsert of one key, a table with a UNIQUE:
+//! table's UPDATE or DELETE, a MERGE or ON CONFLICT that isn't an upsert by its keys, a table with a UNIQUE:
 //! `write::changes`) runs as a transaction of its own instead (`txn::alone`), so its rows are worked out here, where they
 //! can be returned, and still land in one commit. A job sent again writes nothing, and its first answer's rows aren't kept,
 //! so it is refused by name (55000) rather than answered with no rows.
@@ -767,7 +767,7 @@ fn parsed(r: &Returning) -> Result<Stmt> {
 }
 
 /// The write, run where its rows are worked out on this node: as it always runs, or, for a change the leader would work out
-/// (`write::changes`; a one-row upsert of one key is not one, an UPDATE or DELETE of more rows than row locks are taken for is,
+/// (`write::changes`; an upsert by its keys is not one, an UPDATE or DELETE of more rows than row locks are taken for is,
 /// `locks::Wide`), as a transaction of its own (`txn::alone`).
 async fn write(app: &App, r: &Returning, table: &str, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let leaders = match &stmt {

@@ -380,7 +380,11 @@ fn for_caller(lake: &Lake, spec: Spec) -> Result<Spec> {
 /// does, only that program again, with the node's own credentials.
 pub async fn check(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Result<()> {
     spec.urls.iter().try_for_each(|u| off_page(u))?;
-    if reads_any_url() || spec.urls.iter().all(|u| own_file(lake, u) || own_stage(lake, u, scope)) {
+    if reads_any_url() {
+        return Ok(());
+    }
+    spec.urls.iter().try_for_each(|u| shown_file(lake, u, scope))?;
+    if spec.urls.iter().all(|u| own_file(lake, u) || own_stage(lake, u, scope)) {
         return Ok(()); // (the lake's own files, or the caller's own staged rows: whoever reads the lake reads them, as GET /files/… does)
     }
     if let (Some(c), Some(name), [url]) = (Catalogs::get(), spec.options.get("catalog"), &spec.urls[..]) {
@@ -399,6 +403,20 @@ fn own_file(lake: &Lake, u: &str) -> bool {
     let area = format!("{}/files/", lake.url.trim_end_matches('/'));
     let u = if area.starts_with('/') { u.strip_prefix("file://").unwrap_or(u) } else { u }; // (a local lake's URL is a bare path; a file listed in it, as COPY INTO reads it again, is `file:///…`)
     u.starts_with(&area) && !crate::lake_files::leaves(&u[area.len()..])
+}
+
+/// `files::shown` of a file or a folder `u` names in the lake's own files. Its name is the one its listing reads (`listing_url`: a
+/// URL's escapes decoded, a glob's folder), so no spelling of a URL is another name here than there.
+fn shown_file(lake: &Lake, u: &str, scope: &crate::rights::Scope) -> Result<()> {
+    if !own_file(lake, u) || scope.shows_code() {
+        return Ok(());
+    }
+    let of = |u: &str| anyhow::Ok(crate::ext_names::listing_url(u)?.prefix().to_string());
+    let (name, files) = (of(u)?, of(&format!("{}/files/", lake.url.trim_end_matches('/')))?);
+    match name.strip_prefix(&files) {
+        Some(rest) => crate::files::shown(&format!("files{rest}"), scope),
+        None => Ok(()), // (`own_file` holds it in `files/`)
+    }
 }
 
 /// Where a file of a name is kept (`ext_names::listed`'s `places`): one of the lake's own (`files/<name>` under its root) as
@@ -456,6 +474,7 @@ pub async fn check_urls(lake: &Lake, urls: &[&str], scope: &crate::rights::Scope
     if reads_any_url() {
         return Ok(());
     }
+    urls.iter().try_for_each(|u| shown_file(lake, u, scope))?;
     let asked: Vec<&str> = urls.iter().copied().filter(|u| !own_file(lake, u) && !kept_file(lake, u) && delegated(u).is_none()).collect();
     if asked.is_empty() {
         return Ok(());
@@ -464,8 +483,18 @@ pub async fn check_urls(lake: &Lake, urls: &[&str], scope: &crate::rights::Scope
     asked.into_iter().try_for_each(|u| allowed(&secrets, u, scope))
 }
 
+/// Refuses a URL with a `..` in its path: the url crate collapses it, which would leave the folder that a secret's SCOPE, a
+/// connection or a lake names, each compared by its letters (`within`).
+pub(crate) fn in_its_folder(u: &str) -> Result<()> {
+    ensure!(!crate::lake_files::leaves(u), crate::codes::coded("42501", format!("{u}: write the path as it is, with no `.` or `..` in it")));
+    Ok(())
+}
+
 fn allowed(secrets: &[(String, Secret)], u: &str, scope: &crate::rights::Scope) -> Result<()> {
     off_page(u)?;
+    if scheme(u).is_some_and(|s| s != "file") {
+        in_its_folder(u)?;
+    }
     if crate::connections::named_in(u).is_some() {
         return through(u, "READ", scope);
     }
@@ -511,6 +540,7 @@ async fn check_files(lake: &Lake, m: &TableMeta, vouched: Option<&str>, scope: &
     folders.dedup();
     // (a data folder the client put in the lake's files is the lake's, as its files are: `own_file` says so, and only
     // a name that stays in `files/` passes it, so a table there reads as a page reads it)
+    folders.iter().try_for_each(|d| shown_file(lake, &format!("{d}/"), scope))?;
     folders.into_iter().filter(|d| !own_file(lake, &format!("{d}/"))).try_for_each(|d| allowed(&secrets, &format!("{d}/"), scope))
 }
 
@@ -764,6 +794,9 @@ async fn connected(lake: &Lake, url: &str) -> Result<()> {
     let name = crate::connections::named_in(url).unwrap_or_default();
     let made = || format!("CREATE CONNECTION {name} TYPE s3 WITH (url = 's3://bucket/folder')");
     let d: Definition = lake.cat.get(&key(name)).await?.ok_or_else(|| crate::codes::coded("42704", format!("no connection {name}: '@{name}/…' reads a connection's files ({})", made())))?;
+    if d.waiting {
+        return Err(crate::branch::connection_waits(name));
+    }
     let t = find(&d.ty).ok_or_else(|| crate::codes::coded("0A000", format!("connection {name} is of TYPE {}, which this node's build doesn't have", d.ty)))?;
     let opener = t.open.ok_or_else(|| crate::codes::coded("0A000", match t.holds {
         crate::connections::Holds::Files => format!("'@{name}/…': files are read through a TYPE {} connection in a later step", t.name),
@@ -1055,6 +1088,9 @@ fn attached_key(n: &str) -> String { format!("o/{n}") }
 /// Other engines' catalogs in this one (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "o/", owner: "ext", holds: "a database attached from another engine's catalog (attached_key)" }];
 
+/// Every database attached from another engine's catalog (`o/`), by its name: the one way to read them.
+pub const ATTACHED: Of<Attached> = Of::new("o/");
+
 /// The attached lakes as the catalog last read them, with its version (`attached`): one lake, one entry.
 pub struct AttachedRead(crate::lake_state::ByVersion<Arc<Vec<(String, Attached)>>>);
 
@@ -1073,10 +1109,11 @@ pub async fn attached(lake: &Lake) -> Result<Vec<(String, Attached)>> {
 
 /// `attached`'s read, as the catalog has it now: each attachment's, over a connection with the connection's url and options.
 async fn read_attached(lake: &Lake) -> Result<Vec<(String, Attached)>> {
-    let mut all: Vec<(String, Attached)> = lake.cat.scan::<Attached>("o/", "o0").await?.into_iter().map(|(k, a)| (k[2..].to_string(), a)).collect();
+    let mut all: Vec<(String, Attached)> = ATTACHED.all(&lake.cat).await?;
     for (_, a) in all.iter_mut().filter(|(_, a)| a.connection.is_some()) {
         // (attached over a connection: its url and options as the connection has them now, ALTER CONNECTION's too)
         let Some(d) = lake.cat.get::<crate::connections::Definition>(&crate::connections::key(a.connection.as_deref().unwrap_or_default())).await? else { continue };
+        a.waiting = d.waiting; // (over a connection a branch waits for, the attachment waits with it)
         let (url, options) = of_connection(&d);
         let declared = crate::connections::find(&d.ty).map(|t| t.option_names()).unwrap_or_default();
         a.url = url.trim_end_matches('/').to_string();
@@ -1095,7 +1132,7 @@ fn of_connection(d: &crate::connections::Definition) -> (String, BTreeMap<String
 
 /// The databases attached over the connection `name` (`ATTACH name`), by their names here.
 pub async fn attached_over(lake: &Lake, name: &str) -> Result<Vec<String>> {
-    Ok(lake.cat.scan::<Attached>("o/", "o0").await?.into_iter().filter(|(_, a)| a.connection.as_deref() == Some(name)).map(|(k, _)| k[2..].to_string()).collect())
+    Ok(ATTACHED.all(&lake.cat).await?.into_iter().filter(|(_, a)| a.connection.as_deref() == Some(name)).map(|(n, _)| n).collect())
 }
 
 /// Leader: `ATTACH shop [AS name]`, a connection's tables as a database: checked as ATTACH 'url' … (TYPE t, …) is, with the
@@ -1103,6 +1140,9 @@ pub async fn attached_over(lake: &Lake, name: &str) -> Result<Vec<String>> {
 pub async fn attach_connection(lake: &Lake, name: &str, connection: &str, scope: &crate::rights::Scope) -> Result<serde_json::Value> {
     let d: crate::connections::Definition = lake.cat.get(&crate::connections::key(connection)).await?
         .ok_or_else(|| crate::codes::coded("42704", format!("no connection {connection}: ATTACH {connection} attaches a connection's tables (CREATE CONNECTION {connection} TYPE delta WITH (url = '…'))")))?;
+    if d.waiting {
+        return Err(crate::branch::connection_waits(connection));
+    }
     let (url, options) = of_connection(&d);
     attach_as(lake, name, &url, &d.ty, options, Some(connection), scope).await
 }
@@ -1169,8 +1209,8 @@ async fn attach_as(lake: &Lake, name: &str, url: &str, kind: &str, options: BTre
         let found = list(lake).await?.into_iter().find(|(n, _)| n == secret).ok_or_else(|| crate::codes::coded("42704", format!("no secret {secret}")))?;
         ensure!(covering(&[found.clone()], &at, scope).is_some(), crate::codes::coded("22023", format!("secret {secret}'s SCOPE doesn't cover {at} (CREATE OR REPLACE SECRET {secret} (…, SCOPE '{at}'))")));
     }
-    let a = Attached { kind: kind.into(), url: url.trim_end_matches('/').into(), options, connection: connection.map(str::to_string) };
-    if let Some(had) = lake.cat.get::<Attached>(&attached_key(name)).await? {
+    let a = Attached { kind: kind.into(), url: url.trim_end_matches('/').into(), options, connection: connection.map(str::to_string), waiting: false };
+    if let Some(had) = lake.cat.get::<Attached>(&attached_key(name)).await?.filter(|h| !h.waiting) { // (a waiting copy is replaced: ATTACH binds it)
         ensure!(had.url == a.url && had.kind == a.kind, crate::codes::coded("42710", format!("{name} is attached already, to {}", had.url)));
         return Ok(serde_json::json!({"attached": name, "unchanged": true}));
     }
@@ -1933,9 +1973,10 @@ fn scoped<'a>(secrets: impl Iterator<Item = &'a (String, Secret)>, url: &str) ->
 }
 
 /// Is `url` inside `scope`? The scope whole, or followed by a path, a query or a fragment: so
-/// `http://127.0.0.1:979` doesn't cover port 9790, nor `s3://data` the bucket `data-other` (S7).
+/// `http://127.0.0.1:979` doesn't cover port 9790, nor `s3://data` the bucket `data-other` (S7), nor `s3://data/a` what
+/// `s3://data/a/../b` reads (`in_its_folder`).
 fn within(url: &str, scope: &str) -> bool {
-    url.strip_prefix(scope).is_some_and(|rest| scope.ends_with('/') || rest.is_empty() || rest.starts_with(['/', '?', '#']))
+    url.strip_prefix(scope).is_some_and(|rest| (scope.ends_with('/') || rest.is_empty() || rest.starts_with(['/', '?', '#'])) && !crate::lake_files::leaves(rest))
 }
 
 /// A secret's values by its name, for a procedure's code (`auth::lent_secret`): its settings, and
@@ -2405,6 +2446,10 @@ mod tests {
         assert!(!within("http://127.0.0.1:9790/x.csv", "http://127.0.0.1:979"), "another port");
         assert!(!within("s3://data-other/x", "s3://data") && !within("https://prod.example.com.evil.net/", "https://prod.example.com"), "another bucket, another host");
         assert!(!within("s3://data/ab/x", "s3://data/a"), "another folder");
+        for left in ["s3://data/a/../b/x", "s3://data/a/%2e%2E/b/x", "s3://data/a/.\t./b/x", "s3://data/a/.. "] {
+            assert!(!within(left, "s3://data/a") && !within(left, "s3://data/a/"), "{left:?}: another folder, once its `..` is read");
+            assert_eq!(crate::codes::of(&in_its_folder(left).unwrap_err()), "42501");
+        }
     }
 
     #[test]
@@ -2509,9 +2554,11 @@ mod tests {
         let files = format!("{}/files", lake.url.trim_end_matches('/'));
         assert!(own_file(&lake, &format!("{files}/orders.csv")));
         assert!(!own_file(&lake, &format!("{files}/%2E%2E/catalog")), "an escaped .. reaches past files/");
+        assert!(!own_file(&lake, &format!("file://{files}/.\t./catalog")), "a tab in it is nothing to a URL's parser");
         assert!(own_file(&lake, &format!("file://{files}/orders.csv")), "a file listed in the lake, as COPY INTO reads it, is the lake's too");
         assert!(!own_file(&lake, &format!("file://{files}/%2E%2E/catalog")));
         assert!(!own_file(&lake, "file:///elsewhere/files/x"));
+        assert!(!own_file(&lake, &format!("{files}/.\t./catalog")), "a tab in it is nothing to a URL's parser: `..` still");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
@@ -2545,6 +2592,57 @@ mod tests {
             anyhow::Ok(crate::engine::with_files(crate::query::session_for(lake, &expanded, "", None, node).await?).sql(&planned).await?.collect().await?)
         })
         .await
+    }
+
+    /// Each apply's files and a kept plan's are a database's code: every way SQL reads a file refuses them (42501) to a caller who may
+    /// not see code, whatever spelling names them, and a pattern above them passes over them for everyone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_applys_files_are_read_by_who_may_see_code_only() -> Result<()> {
+        use crate::rights::Scope;
+        let dir = std::env::temp_dir().join(format!("pondra-kept-read-{}", uuid::Uuid::new_v4().simple()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        for (at, text) in [("files/.deploys/1/seed.csv", "a\nsecret\n"), ("files/.versions/open.csv/1.csv", "a\nold\n"), ("files/open.csv", "a\nopen\n")] {
+            lake.put(at, bytes::Bytes::from(text)).await?;
+        }
+        let reads = |who: Scope, sql: String| {
+            let lake = lake.clone();
+            async move {
+                let expanded = crate::routines::expand(&lake, &sql, &who).await?;
+                let planned = crate::sys::planned(&expanded)?;
+                let rows = scope(false, async { anyhow::Ok(crate::engine::with_files(crate::query::session_for(&lake, &expanded, "", None, &who).await?).sql(&planned).await?.collect().await?) }).await?;
+                anyhow::Ok(datafusion::arrow::util::pretty::pretty_format_batches(&rows)?.to_string())
+            }
+        };
+        let files = format!("{}/files", lake.url.trim_end_matches('/'));
+        for sql in [
+            "SELECT decode(file_read('.deploys/1/seed.csv')) AS a".to_string(),
+            "SELECT decode(file_read('files//.deploys/1/seed.csv')) AS a".into(),
+            "SELECT * FROM read_csv('.deploys/1/seed.csv')".into(),
+            "SELECT * FROM '.deploys/*/seed.csv'".into(),
+            "SELECT * FROM read_csv('.deploys/**')".into(),
+            "SELECT * FROM read_csv(['open.csv', '.deploys/1/seed.csv'])".into(),
+            format!("SELECT * FROM read_csv('{files}/.deploys/1/seed.csv')"),
+            format!("SELECT * FROM read_csv('file://{files}/%2Edeploys/1/seed.csv')"),
+            format!("SELECT * FROM read_csv('file://{files}/.dep\tloys/1/seed.csv')"),
+        ] {
+            let e = reads(Scope::nothing(), sql.clone()).await.expect_err(&sql);
+            assert_eq!(crate::codes::of(&e), "42501", "{sql}: {e:#}");
+            assert!(reads(Scope::everything(), sql.clone()).await?.contains("secret"), "{sql}");
+        }
+        // (a name whose letters are another file's: none is there, so nothing is shown)
+        assert!(!reads(Scope::nothing(), "SELECT decode(file_read('%2Edeploys/1/seed.csv')) AS a".into()).await?.contains("secret"));
+        for who in [Scope::nothing(), Scope::everything()] {
+            for pattern in ["**/*.csv", ".*/**/*.csv", "**"] {
+                let seen = reads(who.clone(), format!("SELECT * FROM read_csv('{pattern}')")).await;
+                match pattern {
+                    ".*/**/*.csv" => assert_eq!(crate::codes::of(&seen.expect_err(pattern)), "42P01", "no file but the kept ones"),
+                    _ => assert!(seen.as_ref().is_ok_and(|s| s.contains("open") && !s.contains("secret") && !s.contains("old")), "{pattern}: {seen:?}"),
+                }
+            }
+        }
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// The one integer a query answers (`SELECT sum(…) AS …`).
