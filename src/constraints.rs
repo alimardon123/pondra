@@ -1989,7 +1989,8 @@ mod tests {
             RecordBatch::try_from_iter_with_nullable([(crate::text::ROW_ID, ids, true), ("u", Arc::new(StringArray::from_iter(of.iter().map(|(_, u)| *u))) as ArrayRef, true)]).unwrap()
         };
         let old = rows(&[(Some(1), Some("a")), (Some(2), Some("b")), (Some(3), None)]);
-        let u = ["u".to_string()];
+        let u: Constraint = serde_json::from_value(serde_json::json!({"name": "u", "kind": "unique", "columns": ["u"], "enforced": true}))?;
+        let t = TableMeta::default();
         for (new, kept) in [
             (vec![(Some(1), Some("a"))], true),
             (vec![(Some(3), None), (Some(2), Some("b"))], true),
@@ -1998,14 +1999,14 @@ mod tests {
             (vec![(Some(1), Some("a")), (None, Some("a"))], false), // (a new row)
             (vec![(Some(4), Some("a"))], false),
         ] {
-            assert_eq!(keeps(Some(&old), &rows(&new), &u)?, kept, "{new:?}");
+            assert_eq!(keeps(&t, &u, Some(&old), &rows(&new))?, kept, "{new:?}");
         }
-        assert!(!keeps(None, &old, &u)?, "a plain INSERT's or a loader's: nothing they replace");
+        assert!(!keeps(&t, &u, None, &old)?, "a plain INSERT's or a loader's: nothing they replace");
         let read = RecordBatch::try_from_iter_with_nullable([
             (crate::text::ROW_ID, old.column(0).clone(), true),
             ("u", Arc::new(StringViewArray::from(vec![Some("a"), Some("b"), None])) as ArrayRef, true),
         ])?;
-        assert!(keeps(Some(&read), &old, &u)?, "a scan's texts are the same texts");
+        assert!(keeps(&t, &u, Some(&read), &old)?, "a scan's texts are the same texts");
         Ok(())
     }
 
@@ -2262,6 +2263,7 @@ mod tests {
             on,
             full: false,
             index: false,
+            over: Default::default(),
             id: String::new(),
             held: Default::default(),
         };
