@@ -611,8 +611,8 @@ fn columns(text: &str) -> Vec<String> {
 /// The indexes on table `name` as a rewrite of it leaves them (`replace::replace`): of columns stored under the names SQL gives them in its
 /// entry before it, `old`.
 pub(crate) async fn rewritten(lake: &Lake, name: &str, old: &TableMeta) -> Result<Vec<(String, Vec<u8>)>> {
-    let mut puts = vec![];
-    for (key, mut i) in lake.cat.scan::<Index>("ix/", "ix0").await?.into_iter().filter(|(_, i)| i.table == name) {
+    let (all, mut puts) = (crate::records::Of::<Index>::new("ix/"), vec![]);
+    for (index, mut i) in all.all(&lake.cat).await?.into_iter().filter(|(_, i)| i.table == name) {
         if i.columns().iter().all(|c| old.name_of(c) == c) {
             continue;
         }
@@ -620,7 +620,7 @@ pub(crate) async fn rewritten(lake: &Lake, name: &str, old: &TableMeta) -> Resul
             *text = rewrite(text, true, &|c| Ok(old.name_of(c).to_string()))?;
         }
         i.include.iter_mut().for_each(|c| *c = old.name_of(c).to_string());
-        puts.push((key, json(&i)));
+        puts.push(all.put(&index, &i));
     }
     Ok(puts)
 }
