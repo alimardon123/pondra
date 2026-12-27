@@ -15,7 +15,7 @@ UPDATE sq SET (bal, kind) = (SELECT count(*), 'none' FROM sq WHERE id > 100) WHE
 ----
 0 none
 
-query IIT
+query IIT rowsort
 UPDATE sq SET (bal, kind) = (SELECT sum(x.bal), 'c' || sq.kind FROM sq x WHERE x.id < sq.id) WHERE id > 1 RETURNING id, bal, kind
 ----
 2 0 cb
