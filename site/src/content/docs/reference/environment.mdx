@@ -85,10 +85,11 @@ PONDRA_SECRET_KEY="$SECRET" pondra serve lake
 {/* /settings:projects */}
 
 [`pondra ci init`](/pondra/guides/deploy-from-ci/#the-one-command) also makes three
-GitHub secrets. `PONDRA_DEV_TOKEN` is the repository's, for the server branches are made on.
-`PONDRA_TEST_TOKEN` is the `test` environment's, for test's server. `PONDRA_PROD_TOKEN` is the `prod`
-environment's, which a reviewer approves. Both environments take jobs from `main` only. The workflow it
-writes hands each job the one it needs as `PONDRA_TOKEN`; Pondra itself never reads them.
+GitHub secrets. For a project named `sales`, `PONDRA_DEV_TOKEN_SALES` is the repository's, for the server branches
+are made on. `PONDRA_TEST_TOKEN` is the `sales-test` environment's, for test's server. `PONDRA_PROD_TOKEN` is the
+`sales-prod` environment's, which a reviewer approves, or Pondra's own approval with `approval = true`. Both
+environments take jobs from `main` only. The workflow it writes hands each job the one it needs as `PONDRA_TOKEN`;
+Pondra itself never reads them.
 
 ## Finding things
 
