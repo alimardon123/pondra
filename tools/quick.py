@@ -4,7 +4,7 @@ gates build with the release profile, as before; this only answers sooner.
 
     python3 tools/quick.py                    # builds this worktree's unit tests as its files are now (nothing committed)
     python3 tools/quick.py name [name…]       # and runs the tests whose names hold one of these (`--exact`, … after `--`)
-    python3 tools/quick.py --all              # and runs them all
+    python3 tools/quick.py --all              # and runs them all, the floors' own first where Cargo's files or a floor changed
     python3 tools/quick.py --crate catalog …  # a floor crate's own tests (base, catalog, platform)
     python3 tools/quick.py --program FILE     # the program itself: PONDRA_BIN=FILE for the harness, or an arm of an A/B
     python3 tools/quick.py --small …          # the tests, built in less memory: for a machine of 16 GB
@@ -99,14 +99,23 @@ def built(command, **env):
 
 
 def run(program, where, names, more):
-    """Runs the tests whose names hold one of `names` (all, for none), and leaves with their answer."""
+    """Runs the tests whose names hold one of `names` (all, for none): the test program's exit code."""
     # (a statement nested thousands deep takes more stack unoptimised than the 8 MB a test's thread has: `.cargo/config.toml`)
     env = {"PONDRA_SIM_SEEDS": "1", **os.environ, "RUST_MIN_STACK": str(64 << 20)}
     tests = subprocess.run([program, "--list"], env=env, check=True, capture_output=True, text=True).stdout.splitlines()
     for name in names:
         if not any(name in t for t in tests):
             sys.exit(f"no test's name holds {name}: nothing was run")  # (the test program itself says "ok, 0 passed")
-    sys.exit(subprocess.run([program, *names, *more], cwd=where, env=env).returncode)
+    return subprocess.run([program, *names, *more], cwd=where, env=env).returncode
+
+
+def floors_changed(worktree):
+    """Whether the worktree changes what a floor is built of, since it left main: the crates it names, or a floor itself."""
+    try:
+        since = git(worktree, "merge-base", "HEAD", "origin/main")
+    except subprocess.CalledProcessError:
+        return True  # (a clone that knows no main)
+    return any(p.startswith(FLOORS) for p in git(worktree, "diff", "--name-only", since).splitlines())
 
 
 def main():
@@ -125,15 +134,19 @@ def main():
         except BlockingIOError:
             print("another call builds or tests: waiting for it", file=sys.stderr)
             fcntl.flock(lock, fcntl.LOCK_EX)
-        sync(git(os.getcwd(), "rev-parse", "--show-toplevel"))
+        worktree = git(os.getcwd(), "rev-parse", "--show-toplevel")
+        sync(worktree)
         if free_gb() < MOST_GB:
             print(f"only {free_gb():.1f} GB of memory is free: the build may take {MOST_GB}, and the kernel stops what is too much (--small takes less)", file=sys.stderr)
         if a.program:
             return shutil.copy(built(["build", "--release", "-p", "pondra", "--bin", "pondra", "--config", UNITS]), a.program)
-        crate = [f"pondra-{a.crate}", "--features", "doors"] if a.crate else ["pondra"]  # (a floor as the program has it)
-        tests = built(["test", "--lib", "--no-run", "-p", *crate], CARGO_PROFILE_DEV_DEBUG="0", **(SMALL if a.small else {}))
-        if a.names or a.all or theirs:
-            run(tests, os.path.join(TREE, a.crate or ""), a.names, theirs)
+        floors = [c.rstrip("/") for c in FLOORS if c.endswith("/")] if a.all and not a.crate and floors_changed(worktree) else []
+        for of in [*floors, a.crate]:
+            crate = [f"pondra-{of}", "--features", "doors"] if of else ["pondra"]  # (a floor as the program has it)
+            tests = built(["test", "--lib", "--no-run", "-p", *crate], CARGO_PROFILE_DEV_DEBUG="0", **(SMALL if a.small else {}))
+            code = run(tests, os.path.join(TREE, of or ""), a.names, theirs) if a.names or a.all or theirs else 0
+            if code:
+                sys.exit(code)
 
 
 if __name__ == "__main__":
