@@ -18,10 +18,20 @@ impl Names<'_> {
     /// A new table: its name and columns as spelt, its query's columns under its list, its options and constraints read in its own scope.
     pub(super) fn create_table(&mut self, t: &mut CreateTable) {
         let names = self.named_anew(&mut t.name, t.temporary);
-        let list = t.columns.iter_mut().map(|c| self.spelt(&mut c.name)).collect::<Vec<_>>();
+        let mut list = vec![];
+        let mut known = true; // (each table a `LIKE t` in the list names has columns the lake knows)
+        for c in &mut t.columns {
+            match crate::rules::create::like_mut(c) {
+                Some(table) => match self.stored(table).1 {
+                    Some(cols) => list.extend(cols),
+                    None => known = false,
+                },
+                None => list.push(self.spelt(&mut c.name)),
+            }
+        }
         let made = match &mut t.query {
             Some(q) => Scopes::query(self, q).and_then(|cols| renamed(Some(names_of(cols)), list.clone())),
-            None => renamed(None, list.clone()),
+            None => known.then(|| renamed(None, list.clone())).flatten(),
         };
         self.once(made.as_deref().unwrap_or(&list[..]));
         let like = t.like.as_mut().map(|(CreateTableLikeKind::Parenthesized(l) | CreateTableLikeKind::Plain(l))| &mut l.name);
