@@ -20335,6 +20335,65 @@ mod tests {
         meta.fed.values().flatten().cloned().collect()
     }
 
+    /// A view of a join takes a write to either table whatever it works out of a row's STRUCT or JSON: `coalesce((a.s).x, 7)` reads the field
+    /// twice once it is planned, and the write to the other table was refused (`No field named a._row_id`, 12-26).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_joined_view_of_worked_out_fields_takes_every_write() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE a (id INT, s STRUCT(x INT, y TEXT), j JSONB)").await;
+            run("CREATE TABLE m (k INT, s STRUCT(x INT, y TEXT), j JSONB)").await;
+            run("INSERT INTO a VALUES (5, {'x': 1, 'y': 'a'}, '{\"n\": 1}'), (6, {'x': NULL, 'y': 'b'}, '{\"o\": {\"n\": 4}}'), (7, NULL, NULL)").await;
+            let views = ["coalesce((a.s).x, 7)", "coalesce((q.s).x, 7)", "coalesce(a.j ->> 'n', 'none')", "coalesce((q.j -> 'o' ->> 'n')::INT, (a.s).x)", "(a.s).x + (a.s).x", "nullif((q.s).y, 'b')"];
+            for (i, e) in views.iter().enumerate() {
+                for (j, join) in ["LEFT JOIN", "JOIN", "FULL JOIN"].into_iter().enumerate() {
+                    run(&format!("CREATE MATERIALIZED VIEW v{i}{j} AS SELECT a.id, {e} AS c, q.k FROM a {join} m q ON a.id = q.k")).await;
+                }
+            }
+            for write in ["INSERT INTO m VALUES (5, {'x': 4, 'y': 'b'}, '{\"o\": {\"n\": 9}}'), (2, NULL, NULL)", "INSERT INTO a VALUES (2, {'x': 8, 'y': 'c'}, '{\"n\": 3}')", "UPDATE m SET k = 6 WHERE k = 5", "DELETE FROM a WHERE id = 6"] {
+                run(write).await;
+                for (i, e) in views.iter().enumerate() {
+                    for (j, join) in ["LEFT JOIN", "JOIN", "FULL JOIN"].into_iter().enumerate() {
+                        let query = format!("SELECT a.id, {e} AS c, q.k FROM a {join} m q ON a.id = q.k ORDER BY ALL");
+                        tasks_until(&app, &node, &format!("SELECT * FROM v{i}{j} ORDER BY ALL"), &run(&query).await).await;
+                    }
+                }
+            }
+        }
+        .await
+    }
+
+    /// And so does one of three tables, an outer join among them: what a write changes is a union joined to the third, and a field moved
+    /// down to the union left its columns without their tables' names (a write to `g` was refused: `No field named x._row_id`, 12-27).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_of_three_tables_with_worked_out_fields_takes_every_write() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE b (id INT, k INT, n INT, j JSONB, s STRUCT(x INT, y TEXT))").await;
+            run("CREATE TABLE g (id INT, t TEXT, j JSONB)").await;
+            run("CREATE TABLE c (id INT, k INT, n INT)").await;
+            run("INSERT INTO b VALUES (1, 4, 2, '{\"k\": \"g1\"}', {'x': 1, 'y': 'a'}), (4, 5, NULL, NULL, NULL)").await;
+            run("INSERT INTO c VALUES (1, 2, 4), (2, 3, 5)").await;
+            let lists = ["coalesce(x.n, 7) + 1 AS c0, y.j ->> 'k' AS c1, x.j ->> 'k' AS c2, z.k AS c3", "coalesce(x.n, 7) + 1 AS c0, (x.s).x AS c1, y.t AS c2, z.k AS c3"];
+            let joins = ["b x LEFT JOIN g y ON x.k = y.id JOIN c z ON y.id = z.n", "b x LEFT JOIN g y ON x.k = y.id LEFT JOIN c z ON y.id = z.n", "b x LEFT JOIN g y ON x.k = y.id JOIN c z ON x.id = z.n", "b x FULL JOIN g y ON x.k = y.id JOIN c z ON y.id = z.n"];
+            let views: Vec<String> = lists.iter().flat_map(|l| joins.iter().map(move |j| format!("SELECT {l} FROM {j}"))).collect();
+            for (i, v) in views.iter().enumerate() {
+                run(&format!("CREATE MATERIALIZED VIEW v{i} AS {v}")).await;
+            }
+            for write in ["INSERT INTO g VALUES (4, 'x', '{\"k\": \"g2\"}'), (5, 'y', NULL)", "INSERT INTO b VALUES (4, 4, 3, '{\"k\": \"g3\"}', NULL)", "INSERT INTO c VALUES (3, 4, 4)", "UPDATE g SET t = 'q' WHERE t = 'x'", "DELETE FROM b WHERE id = 1", "DELETE FROM g WHERE t = 'y'"] {
+                run(write).await;
+                for (i, v) in views.iter().enumerate() {
+                    tasks_until(&app, &node, &format!("SELECT * FROM v{i} ORDER BY ALL"), &run(&format!("{v} ORDER BY ALL")).await).await;
+                }
+            }
+        }
+        .await
+    }
+
     /// A row is the same row by whichever door it comes: `/append`'s JSON and COPY INTO of a file read a uuid, a decimal and a
     /// date as INSERT reads their texts, and a delete marker finds its row by any spelling of its uuid (invariant 663).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

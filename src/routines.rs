@@ -3000,6 +3000,9 @@ mod tests {
         assert_eq!(named_apart("SELECT id + 1, id + 1, id + 1 FROM t").unwrap(), "SELECT id + 1, id + 1 AS \"id + 1\", id + 1 AS \"id + 1_1\" FROM t");
         assert_eq!(named_apart("INSERT INTO t SELECT value, NULL, NULL FROM r").unwrap(), "INSERT INTO t SELECT value, NULL, NULL AS \"NULL_1\" FROM r");
         assert_eq!(named_apart("SELECT count(*), count(*) FROM t").unwrap(), "SELECT count(*), count(*) AS \"count(*)_1\" FROM t");
+        // (a JSON operator's name says its column's table and its path as they are written)
+        assert_eq!(named_apart("SELECT p.j ->> 'k', max(p.j - 'k'), p.j ->> 'k', max(p.j - 'k'), p.n - 1, p.n - 1 FROM p").unwrap(),
+            "SELECT p.j ->> 'k', max(p.j - 'k'), p.j ->> 'k' AS \"p.j ->> 'k'_1\", max(p.j - 'k') AS \"max(p.j - 'k')_1\", p.n - 1, p.n - 1 AS \"p.n - 1\" FROM p");
     }
 
     /// A column beside a `*` that has it is named apart (`id_1`); one the `*`'s EXCLUDE takes out isn't there twice, and keeps

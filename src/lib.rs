@@ -260,6 +260,7 @@ mod keys_first;
 mod best_pages;
 #[cfg(feature = "lake")] mod word_lists; // (a scan of files asks their word lists what its filter asks: ADR-138)
 mod same_names;
+mod same_values; // (whether a plan whose select lists were moved still gives the values it gave)
 mod another_value;
 mod apart;
 mod late_rows;
