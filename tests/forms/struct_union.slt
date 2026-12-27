@@ -1,0 +1,116 @@
+# Two STRUCTs of other fields are one with the fields of both wherever two values are made one: a UNION's branches, a list's
+# items, VALUES' rows, CASE, coalesce, a comparison. One that lacks a field has NULL there. The answers are DuckDB 2.0's.
+query T
+SELECT s FROM (SELECT 1 AS i, {'a': 1, 'b': 2} AS s UNION ALL SELECT 2, {'b': 3, 'c': 4}) ORDER BY i
+----
+{a: 1, b: 2, c: NULL}
+{a: NULL, b: 3, c: 4}
+
+query T
+SELECT s FROM (SELECT 1 AS i, {'a': 1} AS s UNION ALL SELECT 2, {'z': 'x'}) ORDER BY i
+----
+{a: 1, z: NULL}
+{a: NULL, z: x}
+
+query T
+SELECT s FROM (SELECT 1 AS i, {'a': 1, 'b': 2} AS s UNION ALL SELECT 2, {'b': 3, 'a': 2.5}) ORDER BY i
+----
+{a: 1.0, b: 2}
+{a: 2.5, b: 3}
+
+query T
+SELECT [{'a': 1, 'b': 2}, {'b': 3, 'c': 4}]
+----
+[{a: 1, b: 2, c: NULL}, {a: NULL, b: 3, c: 4}]
+
+query T
+SELECT [{'a': 1, 'in': {'x': 1}}, {'in': {'y': 2}}]
+----
+[{a: 1, in: {x: 1, y: NULL}}, {a: NULL, in: {x: NULL, y: 2}}]
+
+query IT
+SELECT i, s FROM (VALUES (1, {'a': 1, 'b': 2}), (2, {'b': 3, 'c': 4})) t(i, s) ORDER BY i
+----
+1 {a: 1, b: 2, c: NULL}
+2 {a: NULL, b: 3, c: 4}
+
+query T
+SELECT coalesce(NULL::STRUCT(a INT), {'b': 2})
+----
+{a: NULL, b: 2}
+
+query T
+SELECT CASE WHEN x = 1 THEN {'a': x} ELSE {'b': x} END FROM (VALUES (1), (2)) t(x) ORDER BY x
+----
+{a: 1, b: NULL}
+{a: NULL, b: 2}
+
+query BBBB
+SELECT {'a': 1} = {'b': 1}, {'a': 1, 'b': 2} = {'b': 2, 'a': 1}, {'a': 1} = {'a': 1, 'b': NULL}, {'a': 1} = ROW(1)
+----
+false true true true
+
+# A ROW's fields have no names: they go by position, and take the other's.
+query T
+SELECT s FROM (SELECT 1 AS i, {'a': 1, 'b': 'x'} AS s UNION ALL SELECT 2, ROW(7, 'y')) ORDER BY i
+----
+{a: 1, b: x}
+{a: 7, b: y}
+
+query T
+SELECT s FROM (SELECT 1 AS i, ROW(7, 'y') AS s UNION ALL SELECT 2, {'a': 1, 'b': 'x'}) ORDER BY i
+----
+{a: 7, b: y}
+{a: 1, b: x}
+
+query T
+SELECT s FROM (SELECT 1 AS i, {'a': [{'x': 1}]} AS s UNION ALL SELECT 2, {'a': [{'y': 2}]}) ORDER BY i
+----
+{a: [{x: 1, y: NULL}]}
+{a: [{x: NULL, y: 2}]}
+
+query T
+SELECT s FROM (SELECT 1 AS i, MAP {'k': {'x': 1}} AS s UNION ALL SELECT 2, MAP {'k': {'y': 2}}) ORDER BY i
+----
+{k: {x: 1, y: NULL}}
+{k: {x: NULL, y: 2}}
+
+statement error
+SELECT ROW(7, 8) AS s UNION ALL SELECT ROW(1, 2, 3)
+
+# A list of STRUCTs that hold a STRUCT is a list: the brackets after a >> are the outer type's.
+statement ok
+CREATE TABLE nested_list (s STRUCT(a INT, b STRUCT(p INT))[])
+
+statement ok
+INSERT INTO nested_list VALUES ([{'a': 1, 'b': {'p': 2}}, {'b': {'p': 3}}])
+
+query TI
+SELECT s, (s[2]).b.p FROM nested_list
+----
+[{a: 1, b: {p: 2}}, {a: NULL, b: {p: 3}}] 3
+
+# A JOIN of two tables with aliases by a key that computes with a STRUCT's field: it was looked for by a name that the plan had changed (404).
+statement ok
+CREATE TABLE su_join (id INT, s STRUCT(a INT, t TEXT))
+
+statement ok
+INSERT INTO su_join VALUES (1, {'a': 1, 't': 'p'}), (2, {'a': 2, 't': 'q'}), (3, NULL)
+
+query II
+SELECT x.id, y.id FROM su_join x JOIN su_join y ON x.s.a + 1 = y.s.a + 1 ORDER BY 1
+----
+1 1
+2 2
+
+query II
+SELECT x.id, y.id FROM su_join x LEFT JOIN su_join y ON coalesce(x.s.a, 0) + 1 = y.id AND upper(x.s.t) = 'P' ORDER BY 1
+----
+1 2
+2 NULL
+3 NULL
+
+query I
+SELECT count(*) FROM su_join x JOIN su_join y ON abs(x.s.a) = y.s.a JOIN su_join z ON z.s.a * 2 = y.s.a + x.s.a
+----
+2

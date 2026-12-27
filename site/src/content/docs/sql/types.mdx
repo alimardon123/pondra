@@ -194,6 +194,26 @@ ORDER BY who;
 +-----+-------------+------+-----+
 ```
 
+Two structs with different fields become one struct with the fields of both where they meet in one column: in a `UNION`,
+a `CASE`, a `VALUES` or a list. A field that a value lacks is NULL there.
+
+```sql
+-- One struct has a and b, the other b and c
+SELECT {'a': 1, 'b': 2} AS s
+UNION ALL
+SELECT {'b': 3, 'c': 4}
+ORDER BY s.b;
+```
+
+```text
++-----------------------------+
+| s                           |
++-----------------------------+
+| {'a': 1, 'b': 2, 'c': NULL} |
+| {'a': NULL, 'b': 3, 'c': 4} |
++-----------------------------+
+```
+
 ## JSON
 
 | Type | Also written | Holds |

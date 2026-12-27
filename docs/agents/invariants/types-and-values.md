@@ -79,4 +79,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    and `left_out`): as written, else in any letters' case; one the value lacks is NULL; by position only where they are as many
    and no name is in both, or the value is a ROW, whose fields are c0, c1, … inside; else 42846. Arrow's kernel pairs them by position as soon as one is lacking, and
    DataFusion's cast by name: `placed` puts the fields where they go first, so both agree. Never hand a STRUCT to either without it.
-   `cargo test --lib a_structs_fields_go_where`; `tests/forms/struct_by_name.slt`.
+   Two STRUCTs made one type (a UNION, a list, CASE, an argument, a comparison) have the first's fields and then the other's:
+   `struct_coercion` in the changed `datafusion-expr-common`. Ask `nested_struct::can_cast` whether a value has a cast, not Arrow's
+   `can_cast_types`.
+   `cargo test --lib a_structs_fields_go_where`; `tests/forms/struct_by_name.slt`, `struct_union.slt`.
