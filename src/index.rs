@@ -336,7 +336,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 }
             }
             for (t, name) in uniques {
-                crate::constraints::apply(lake, &t, crate::constraints::Change::Drop { name, if_exists: false }).await?;
+                crate::constraints::apply(lake, &t, crate::constraints::Change::Drop { name, if_exists: false, cascade: false }).await?;
             }
             lake.cat.commit(vec![], &gone.iter().map(|n| key(n)).collect::<Vec<_>>()).await?;
             let mut out = j!({"index": gone.first(), "dropped": gone});
@@ -606,6 +606,23 @@ fn columns(text: &str) -> Vec<String> {
         });
     }
     out
+}
+
+/// The indexes on table `name` as a rewrite of it leaves them (`replace::replace`): of columns stored under the names SQL gives them in its
+/// entry before it, `old`.
+pub(crate) async fn rewritten(lake: &Lake, name: &str, old: &TableMeta) -> Result<Vec<(String, Vec<u8>)>> {
+    let (all, mut puts) = (crate::records::Of::<Index>::new("ix/"), vec![]);
+    for (index, mut i) in all.all(&lake.cat).await?.into_iter().filter(|(_, i)| i.table == name) {
+        if i.columns().iter().all(|c| old.name_of(c) == c) {
+            continue;
+        }
+        for text in i.keys.iter_mut().map(|k| &mut k.expr).chain(&mut i.predicate) {
+            *text = rewrite(text, true, &|c| Ok(old.name_of(c).to_string()))?;
+        }
+        i.include.iter_mut().for_each(|c| *c = old.name_of(c).to_string());
+        puts.push(all.put(&index, &i));
+    }
+    Ok(puts)
 }
 
 /// The column a key is, if it is one and not an expression.
