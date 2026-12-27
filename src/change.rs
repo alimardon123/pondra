@@ -106,9 +106,9 @@ impl Merge {
         sets
     }
 
-    /// Does it set one of `columns`: a WHEN MATCHED … UPDATE SET's, or an upsert's DO UPDATE SET's (`txn::sets_key`)?
     pub fn deletes(&self) -> bool { self.clauses.iter().any(|c| matches!(c.action, Action::Delete)) }
 
+    /// Does it set one of `columns`: a WHEN MATCHED … UPDATE SET's, or an upsert's DO UPDATE SET's (`txn::sets_key`)?
     pub fn sets(&self, columns: &[String]) -> bool {
         let set = |s: &[(String, String)]| s.iter().any(|(c, _)| columns.contains(c));
         self.clauses.iter().any(|c| matches!(&c.action, Action::Update(s) if set(s))) || self.upsert.as_ref().and_then(|u| u.update.as_ref()).is_some_and(|(s, _)| set(s))

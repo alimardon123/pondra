@@ -555,7 +555,7 @@ statement ok
 INSERT INTO pself VALUES (7, 'f', 1), (2, 'g', 2) ON CONFLICT (k) DO UPDATE SET n = 5 WHERE pself.k IN (SELECT k FROM pself)
 
 statement ok
-INSERT INTO pself AS p VALUES (8, 'f', 1), (1, 'g', 2) ON CONFLICT (k) DO UPDATE SET s = excluded.s WHERE EXISTS (SELECT 1 FROM pself z WHERE z.k = excluded.k AND z.n > p.n - 1)
+INSERT INTO pself VALUES (8, 'f', 1), (1, 'g', 2) ON CONFLICT (k) DO UPDATE SET s = excluded.s WHERE EXISTS (SELECT 1 FROM pself z WHERE z.k = excluded.k AND z.n > pself.n - 1)
 
 query TTT
 SELECT * FROM pself ORDER BY k
