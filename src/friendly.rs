@@ -314,6 +314,19 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: Hook::Infix { next: in_subquery_next, read: in_subquery_read, settle: |_| {} },
             }),
         },
+        // (`x = ANY (VALUES (1), (2))`: sqlparser looks for a SELECT or a WITH there, and reads VALUES as a function's name)
+        Pass {
+            name: "friendly.any_values",
+            order: 61,
+            words: vec![],
+            marks: vec![&["any", "(", "values"], &["some", "(", "values"], &["all", "(", "values"]],
+            literals: false,
+            run: Run::Parse(Parse {
+                claims: "values",
+                reads: &["SELECT * FROM t WHERE x = ANY (VALUES (1), (2))", "SELECT 1 <> ALL (VALUES (2), (3) LIMIT 1), x > SOME (VALUES (1), (NULL)) FROM t"],
+                hook: Hook::Prefix(values_query),
+            }),
+        },
         // (`x [NOT] BETWEEN SYMMETRIC a AND b`, and ASYMMETRIC, which is BETWEEN's own: GenericDialect reads SYMMETRIC as a name,
         // so `dialect::names_only` sends a BETWEEN that one follows to this hook. The words are not marks: a string's words fire nothing)
         Pass {
@@ -788,6 +801,12 @@ fn in_subquery_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserEr
         list.insert(0, crate::text::function("coalesce", vec![first]));
         Expr::InList { expr: Box::new(left.clone()), list, negated }
     }))
+}
+
+/// A VALUES where an expression starts, `= ANY (VALUES (1), (2))`'s: a query.
+fn values_query(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    let [values, open] = p.peek_tokens_ref::<2>();
+    (word_is(values, "values") && open.token == Token::LParen).then(|| p.parse_query().map(Expr::Subquery))
 }
 
 /// `found`, under NOT when `not` (`Expr::Nested`, as NOT's own is read): `[NOT] IN [list]`'s and `[NOT] GLOB`'s.
@@ -4367,7 +4386,6 @@ fn expression(e: &mut Expr) -> Result<()> {
 /// a select's names keep its text). DataFusion plans a literal's elements with no outer columns, CTEs or
 /// parameter types (`sql_array_literal`); a call with them is planned with the query's own, as any call is.
 fn arrays(s: &mut Statement) {
-    rows(s);
     let _ = crate::walk::visit_expressions_mut(s, |e| {
         match e {
             Expr::Array(Array { elem, .. }) => *e = crate::long_lists::one_text(elem).unwrap_or_else(|| make_array(std::mem::take(elem))), // (post-order: a nested literal is already a call)
@@ -4385,43 +4403,6 @@ fn arrays(s: &mut Statement) {
         }
         ControlFlow::<()>::Continue(())
     });
-}
-
-/// Each long VALUES that `s` reads as a table (`long_lists::of_rows`). One that is the statement, or an INSERT's own rows, stays as
-/// it is: `write::planned` reads those by the table's columns.
-fn rows(s: &mut Statement) {
-    #[derive(Default)]
-    struct Rows {
-        own: Vec<usize>, // (the addresses of the queries that stay)
-    }
-    impl Rows {
-        fn stays(&mut self, q: &Query) { self.own.push(std::ptr::from_ref(q) as usize); }
-    }
-    impl VisitorMut for Rows {
-        type Break = ();
-
-        fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<()> {
-            if let Statement::Query(q) | Statement::Insert(Insert { source: Some(q), .. }) = s {
-                self.stays(q);
-            }
-            ControlFlow::Continue(())
-        }
-
-        fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<()> {
-            if let TableFactor::Derived { subquery, alias: Some(alias), .. } = f && alias.name.value == crate::rules::rows::GIVEN {
-                self.stays(subquery);
-            }
-            ControlFlow::Continue(())
-        }
-
-        fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
-            if !self.own.contains(&(std::ptr::from_ref(&*q) as usize)) {
-                crate::long_lists::of_rows(&mut q.body);
-            }
-            ControlFlow::Continue(())
-        }
-    }
-    let _ = crate::walk::visit_mut(s, &mut Rows::default());
 }
 
 /// `make_array(elem, …)`: the call an array literal stands for (`make_array()` when it is empty).
@@ -7315,26 +7296,6 @@ mod tests {
         let SetExpr::Select(s) = &*q.body else { panic!("a select") };
         let SelectItem::UnnamedExpr(e) = &s.projection[0] else { panic!("an item") };
         assert!(matches!(columns_call(e), Some(Pattern::Names(n)) if n == ["a", "b"]));
-    }
-
-    /// A long VALUES that is read as a table is lists, a column each; an INSERT's own rows and a statement's stay a VALUES.
-    #[test]
-    fn a_long_values_read_as_a_table_is_lists() {
-        let values = format!("VALUES {}", (0..101).map(|i| format!("({i}, 'a{i}')")).collect::<Vec<_>>().join(", "));
-        for (sql, stays) in [
-            ("UPDATE t SET s = v.s FROM (@) AS v (id, s) WHERE t.id = v.id", false),
-            ("WITH v (id, s) AS (@) SELECT * FROM v", false),
-            ("SELECT * FROM t WHERE (id, s) IN (@)", false),
-            ("INSERT INTO t SELECT * FROM (@) AS v ON CONFLICT DO NOTHING", false),
-            ("INSERT INTO t @", true),
-            ("WITH a AS (INSERT INTO t @ RETURNING id) SELECT * FROM a", true),
-            ("INSERT INTO t SELECT * FROM (@) AS __pondra_v(id, s)", true),
-            ("@", true),
-        ] {
-            let mut stmt = crate::parsed::read(&sql.replace('@', &values)).unwrap().remove(0);
-            rows(&mut stmt);
-            assert_eq!(stmt.to_string().contains("VALUES"), stays, "{sql}");
-        }
     }
 
     /// DuckDB's `TRY(x)`: a cast is TRY_CAST; anything else a lambda of `tried`'s, which the planner reads as one.

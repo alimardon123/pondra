@@ -16,9 +16,10 @@ use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::unnest::UnnestExec;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::sql::sqlparser::ast::{self, Expr, Value};
+use datafusion::sql::sqlparser::ast::{self, Expr, Value, VisitorMut};
 use futures::{FutureExt, TryStreamExt};
 use std::fmt::Write;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 /// The longest list whose items are planned each: in a shorter one they are few, and what reads a statement's tree sees them.
@@ -47,6 +48,57 @@ pub(crate) fn alone(e: &mut Expr) {
     }
 }
 
+/// Whether `sql` may hold a VALUES that `made` writes.
+pub(crate) fn wanted(sql: &str) -> bool { crate::text::has_word_ci(sql, &["values"]) }
+
+/// Each long VALUES that `stmt` reads as a table, as lists (`of_rows`); and one it compares a value with, `x IN (VALUES (1), (2))`,
+/// as a SELECT of it, whose column DataFusion then finds. One that is the statement, or an INSERT's own rows, stays as it is:
+/// `write::planned` reads those by the table's columns.
+pub(crate) fn made(stmt: &mut ast::Statement) { let _ = crate::walk::visit_mut(stmt, &mut Values::default()); }
+
+#[derive(Default)]
+struct Values {
+    stay: Vec<usize>, // (the addresses of the queries that do)
+}
+
+impl Values {
+    fn stays(&mut self, q: &ast::Query) { self.stay.push(std::ptr::from_ref(q) as usize); }
+}
+
+impl VisitorMut for Values {
+    type Break = ();
+
+    fn pre_visit_statement(&mut self, s: &mut ast::Statement) -> ControlFlow<()> {
+        if let ast::Statement::Query(q) | ast::Statement::Insert(ast::Insert { source: Some(q), .. }) = s {
+            self.stays(q);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, f: &mut ast::TableFactor) -> ControlFlow<()> {
+        if let ast::TableFactor::Derived { subquery, alias: Some(alias), .. } = f && alias.name.value == crate::rules::rows::LISTED {
+            self.stays(subquery);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<()> {
+        if !self.stay.contains(&(std::ptr::from_ref(&*q) as usize)) {
+            of_rows(&mut q.body);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        if let Expr::InSubquery { subquery: q, .. } | Expr::Subquery(q) = e && matches!(*q.body, ast::SetExpr::Values(_)) {
+            let from = crate::text::derived(crate::text::query_of(std::mem::replace(&mut *q.body, crate::text::select_of(vec![], vec![], None))), "__l", vec![]);
+            let all = ast::SelectItem::Wildcard(ast::WildcardAdditionalOptions::default());
+            *q.body = crate::text::select_of(vec![all], vec![from], None);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// A long VALUES of plain values, each column of one kind, as the rows of a list a column: `SELECT unnest(column1) AS column1, … FROM
 /// (SELECT CAST('{1,2,…}' AS BIGINT[]) AS column1, …)`. Not an INSERT's own rows, which are read as its table's columns are (`rules::rows`).
 pub(crate) fn of_rows(body: &mut ast::SetExpr) {
@@ -66,7 +118,7 @@ pub(crate) fn of_rows(body: &mut ast::SetExpr) {
         if matches!(e, Expr::Value(_)) && let Some((text, of)) = columns.next() {
             *e = cast(text, of);
         }
-        std::ops::ControlFlow::<()>::Continue(())
+        ControlFlow::<()>::Continue(())
     });
     *body = *made.body;
 }
@@ -334,5 +386,30 @@ mod tests {
         assert!(!join.contains("DataSourceExec") && below.find("rows=150").or(below.find("partition_sizes=[1]")).is_some(), "{text}");
         let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await.unwrap();
         assert_eq!(datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string().lines().nth(3), Some("| 150      | 22650    | a1       |"));
+    }
+
+    /// A long VALUES that is read as a table is lists, a column each; an INSERT's own rows and a statement's stay a VALUES. One
+    /// that a value is compared with is a SELECT's, short or long.
+    #[test]
+    fn a_long_values_read_as_a_table_is_lists() {
+        let write = |sql: &str, rows: usize| {
+            let values = format!("VALUES {}", (0..rows).map(|i| format!("({i}, 'a{i}')")).collect::<Vec<_>>().join(", "));
+            let mut stmt = crate::parsed::read(&sql.replace('@', &values)).unwrap().remove(0);
+            made(&mut stmt);
+            stmt.to_string()
+        };
+        for (sql, stays) in [
+            ("UPDATE t SET s = v.s FROM (@) AS v (id, s) WHERE t.id = v.id", false),
+            ("WITH v (id, s) AS (@) SELECT * FROM v", false),
+            ("SELECT * FROM t WHERE (id, s) IN (@)", false),
+            ("INSERT INTO t SELECT * FROM (@) AS v ON CONFLICT DO NOTHING", false),
+            ("INSERT INTO t @", true),
+            ("WITH a AS (INSERT INTO t @ RETURNING id) SELECT * FROM a", true),
+            ("INSERT INTO t SELECT * FROM (@) AS __pondra_v(id, s)", true),
+            ("@", true),
+        ] {
+            assert_eq!(write(sql, 101).contains("VALUES"), stays, "{sql}");
+        }
+        assert_eq!(write("SELECT 1 WHERE (1, 'a') IN (@ LIMIT 1)", 2), "SELECT 1 WHERE (1, 'a') IN (SELECT * FROM (VALUES (0, 'a0'), (1, 'a1')) AS __l LIMIT 1)");
     }
 }
