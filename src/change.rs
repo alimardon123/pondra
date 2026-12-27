@@ -477,9 +477,12 @@ pub(crate) struct Brings<'a> {
 }
 
 /// The rows of a source that reads nothing but itself (`Merge::brings`), worked out by themselves: one more than are looked up at once, at
-/// most. None: it doesn't plan, which the MERGE's own plan says better.
-pub(crate) async fn brought(lake: &Lake, source: &str, upto: u64, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
-    let sql = format!("SELECT * FROM {source} LIMIT {}", crate::serve::BATCH + 1);
+/// most. None: it doesn't plan, or what its rows must meet draws a value, which the MERGE's own plan says (`steady`).
+pub(crate) async fn brought(lake: &Lake, b: &Brings<'_>, upto: u64, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
+    if drawing(lake, b.only.iter().map(|only| ("", only.as_str())), upto, scope).await?.is_some() {
+        return Ok(None);
+    }
+    let sql = format!("SELECT * FROM {} LIMIT {}", b.source, crate::serve::BATCH + 1);
     let ctx = session(lake, &sql, upto, scope).await?;
     let Ok(rows) = crate::engine::sql(&ctx, &sql).await else { return Ok(None) };
     let schema: SchemaRef = Arc::new(rows.schema().as_arrow().clone());
@@ -1540,29 +1543,30 @@ fn draws_apart(plan: &datafusion::logical_expr::LogicalPlan) -> Result<()> {
 
 /// A MERGE's ON and WHENs, refused when one may answer differently each time it is worked out (`random() < 0.5`): each
 /// column's CASE and each clause's query work a condition out again, so a row could take two clauses, or one clause with
-/// another's values, or none (11-29 and 11-30 audit M1). A function is known by its name, as the session registers it.
+/// another's values, or none (11-29 and 11-30 audit M1).
 async fn steady(lake: &Lake, m: &Merge, what: &str, upto: u64, scope: &crate::rights::Scope) -> Result<()> {
+    let whens = m.clauses.iter().filter_map(|c| Some(("a WHEN", c.when.as_deref()?)));
+    match drawing(lake, std::iter::once(("ON", m.on.as_str())).chain(whens), upto, scope).await? {
+        Some(part) => Err(unsteady(what, part)),
+        None => Ok(()),
+    }
+}
+
+/// The first of these conditions, by the name it comes with, that calls a function which draws its value: one known by its name, as the
+/// session registers it. (What doesn't parse is refused as its plan is.)
+async fn drawing<'a>(lake: &Lake, conditions: impl Iterator<Item = (&'a str, &'a str)>, upto: u64, scope: &crate::rights::Scope) -> Result<Option<&'a str>> {
     use std::ops::ControlFlow;
+    let calls = |e: &ast::Expr, which: &dyn Fn(&ast::Function) -> bool| crate::walk::visit_expressions(e, |x| if matches!(x, ast::Expr::Function(f) if which(f)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
     // (most call none, an upsert's `t.k = s.k`: no session is made to look one up, 12-01 audit L10)
-    let calls = |text: &str| expr(text).is_some_and(|e| crate::walk::visit_expressions(&e, |x| if matches!(x, ast::Expr::Function(_)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break());
-    if !std::iter::once(m.on.as_str()).chain(m.clauses.iter().filter_map(|c| c.when.as_deref())).any(calls) {
-        return Ok(());
+    let calling: Vec<_> = conditions.filter_map(|(part, text)| Some((part, expr(text)?))).filter(|(_, e)| calls(e, &|_| true)).collect();
+    if calling.is_empty() {
+        return Ok(None);
     }
     let ctx = session(lake, "", upto, scope).await?;
     let state = ctx.state();
     let volatile = |name: &str| state.scalar_functions().get(name).is_some_and(|f| f.signature().volatility == datafusion::logical_expr::Volatility::Volatile);
-    let conditions = std::iter::once(("ON", m.on.as_str())).chain(m.clauses.iter().filter_map(|c| Some(("a WHEN", c.when.as_deref()?))));
-    for (part, text) in conditions {
-        let Some(e) = expr(text) else { continue }; // (what doesn't parse is refused as its plan is)
-        let found = crate::walk::visit_expressions(&e, |x| match x {
-            ast::Expr::Function(f) if volatile(crate::text::object(&f.name).rsplit('.').next().unwrap_or_default()) => ControlFlow::Break(()),
-            _ => ControlFlow::Continue(()),
-        });
-        if found.is_break() {
-            return Err(unsteady(what, part));
-        }
-    }
-    Ok(())
+    let draws = |f: &ast::Function| volatile(crate::text::object(&f.name).rsplit('.').next().unwrap_or_default());
+    Ok(calling.into_iter().find(|(_, e)| calls(e, &draws)).map(|(part, _)| part))
 }
 
 fn unsteady(what: &str, part: &str) -> anyhow::Error {

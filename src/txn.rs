@@ -8290,7 +8290,7 @@ pub(crate) async fn change_keys(lake: &Lake, name: &str, meta: &TableMeta, c: &P
 /// rows are worked out once, before any lock. None: SQL matches them: more than are looked up at once, a key given twice, or one of
 /// a type that isn't the key's own.
 async fn given_change<'a>(l: &Locks<'_>, b: crate::change::Brings<'a>, snapshot: u64) -> Result<Option<PointChange<'a>>> {
-    let Some(rows) = crate::change::brought(&l.app.lake, b.source, snapshot, l.scope).await? else { return Ok(None) };
+    let Some(rows) = crate::change::brought(&l.app.lake, &b, snapshot, l.scope).await? else { return Ok(None) };
     // (a key that SQL compares by a rule of its own, as a jsonb or a CHAR, is SQL's to match)
     if !crate::serve::batched(l.meta, rows.num_rows()) || !l.meta.key.iter().all(|k| crate::serve::compared(l.meta, k)) {
         return Ok(None);
