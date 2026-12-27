@@ -90,21 +90,25 @@ SELECT CAST(0.1 AS REAL) = 0.1 AS same,
 
 ## Text patterns
 
-`LIKE` reads a backslash as an escape, and `SIMILAR TO` takes SQL's pattern, as Postgres does.
+`LIKE` reads a backslash as an escape, and `SIMILAR TO` takes SQL's pattern, as Postgres does. A dot takes a line's
+end in `~`, `regexp_replace` and `regexp_matches`, as in Postgres. The functions that only DuckDB has,
+`regexp_extract`, `regexp_extract_all`, `regexp_full_match` and `string_split_regex`, read it as DuckDB does: the dot
+stops at a line's end, and the option `'s'` lets it go on.
 
 ```sql
--- LIKE escapes a backslash; SIMILAR TO's dot is a literal dot; a dot takes a line end
+-- LIKE escapes a backslash; SIMILAR TO's dot is a literal dot; a dot takes a line end in ~, not in regexp_extract
 SELECT 'a_b' LIKE 'a\_b' AS like_escape,
   'abc' SIMILAR TO 'a.c' AS similar,
-  E'a\nb' ~ 'a.b' AS dot_newline;
+  E'a\nb' ~ 'a.b' AS dot_newline,
+  regexp_extract(E'a\nb', 'a.b') = '' AS extracts_none;
 ```
 
 ```text
-+-------------+---------+-------------+
-| like_escape | similar | dot_newline |
-+-------------+---------+-------------+
-| true        | false   | true        |
-+-------------+---------+-------------+
++-------------+---------+-------------+---------------+
+| like_escape | similar | dot_newline | extracts_none |
++-------------+---------+-------------+---------------+
+| true        | false   | true        | true          |
++-------------+---------+-------------+---------------+
 ```
 
 | Query | Postgres | DuckDB |
