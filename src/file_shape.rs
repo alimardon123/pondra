@@ -680,9 +680,10 @@ mod tests {
         (names, types, rows(read).await.unwrap())
     }
 
-    /// The rows of one CSV file `text` of columns `id` and `text`, read in `ranges` ranges (a filter's input is cut in ranges, a bare read's isn't).
+    /// The rows of one CSV file `text` of columns `id` and `text`, read in `ranges` ranges of as many as its size allows, or in one of four (a
+    /// filter's input is cut in ranges, a bare read's isn't).
     async fn read_in(ranges: usize, text: &str, options: &[(&str, &str)]) -> anyhow::Result<String> {
-        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4).with_repartition_file_min_size(MB));
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(if ranges == 1 { 4 } else { ranges }).with_repartition_file_min_size(MB));
         let (_, _, read) = frame_in(&ctx, "csv", &[("big.csv", text.as_bytes().to_vec())], options).await?;
         let read = read.filter(col("id").is_not_null())?;
         let plan = displayable(read.clone().create_physical_plan().await?.as_ref()).indent(false).to_string();
@@ -953,26 +954,31 @@ mod tests {
         assert_eq!((names.as_str(), read.as_str()), ("x y", "5\" pipe,2 z,3"));
     }
 
-    /// A file of 12 MB whose values hold line ends only past its first 5 MB is read in ranges, one of which would cut such a value: it is
-    /// refused, unless the statement says `newlines_in_values`, and then it is read right. (The range that ends inside a value and the
-    /// one that begins there are read at once: either may refuse, and both name the option.)
+    /// A file of 12 MB whose values hold line ends only where no place is looked at is read in ranges, one of which would cut such a value:
+    /// it is refused, unless the statement says `newlines_in_values`, and then it is read right. (The range that ends inside a value and
+    /// the one that begins there are read at once: either may refuse, and both name the option.) Where a place shows one, it is read right
+    /// with no word of it.
     #[tokio::test]
     async fn a_value_past_the_sample_is_refused_unless_the_option_is_given() {
-        let mut text = String::from("id,text\n");
-        let mut rows = 0;
-        while text.len() < 5 * MB {
-            text += &format!("{rows},{}\n", "p".repeat(90));
-            rows += 1;
-        }
-        while text.len() < 12 * MB {
-            text += &format!("{rows},\"a\n{}b\"\n", "l\n".repeat(40)); // (nearly every line ends inside a value, so every range does)
-            rows += 1;
-        }
-        let refused = format!("{:#}", read_in(4, &text, &[]).await.unwrap_err());
+        // (of the places an eighth of the file apart none is about its third, where the first of three ranges ends)
+        let file = |over: Range<usize>| {
+            let (mut text, mut rows) = (String::from("id,text\n"), 0);
+            while text.len() < 12 * MB {
+                // (nearly every line there ends inside a value, so a range does)
+                text += &if over.contains(&text.len()) { format!("{rows},\"a\n{}b\"\n", "l\n".repeat(40)) } else { format!("{rows},{}\n", "p".repeat(90)) };
+                rows += 1;
+            }
+            (text, rows)
+        };
+        let (text, rows) = file(37 * MB / 10..43 * MB / 10);
+        let refused = format!("{:#}", read_in(3, &text, &[]).await.unwrap_err());
         assert!(refused.contains("newlines_in_values => true"), "{refused}");
-        let read = read_in(1, &text, &[("newlines_in_values", "true")]).await.unwrap();
-        assert_eq!(read.split(' ').count(), rows);
-        assert!(read.contains("a\nl\n"));
+        let (seen, all) = file(5 * MB..12 * MB);
+        for (text, rows, options) in [(text, rows, vec![("newlines_in_values", "true")]), (seen, all, vec![])] {
+            let read = read_in(1, &text, &options).await.unwrap();
+            assert_eq!(read.split(' ').count(), rows);
+            assert!(read.contains("a\nl\n"));
+        }
     }
 
     /// A file of 12 MB with one `5" pipe` value is read in ranges, and right: a quote in an unquoted value ends no range's record.
