@@ -482,7 +482,8 @@ fn test_decimal_precision_overflow_cross_variant() -> Result<()> {
 fn numbers_are_typed_as_their_kernels_type_them() -> Result<()> {
     use DataType::*;
     let numbers = [
-        Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float16, Float32, Float64,
+        Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float16, Float32,
+        Float64,
     ];
     for op in [
         Operator::Plus,
@@ -491,7 +492,10 @@ fn numbers_are_typed_as_their_kernels_type_them() -> Result<()> {
         Operator::Divide,
         Operator::Modulo,
     ] {
-        for (l, r) in numbers.iter().flat_map(|l| numbers.iter().map(move |r| (l, r))) {
+        for (l, r) in numbers
+            .iter()
+            .flat_map(|l| numbers.iter().map(move |r| (l, r)))
+        {
             let asked = BinaryTypeCoercer::new(l, &op, r);
             let want = if l == r {
                 asked.get_result(l, r)?
@@ -503,8 +507,43 @@ fn numbers_are_typed_as_their_kernels_type_them() -> Result<()> {
                 mathematics_numerical_coercion(l, r).expect("two numbers")
             };
             assert_eq!(asked.get_result_type()?, want, "{l} {op} {r}");
-            assert_eq!(asked.get_input_types()?, (want.clone(), want), "{l} {op} {r}");
+            assert_eq!(
+                asked.get_input_types()?,
+                (want.clone(), want),
+                "{l} {op} {r}"
+            );
         }
     }
     Ok(())
+}
+
+#[test]
+fn decimals_are_typed_as_their_kernels_type_them() {
+    use arrow::compute::kernels::numeric::{add_wrapping, mul_wrapping, sub_wrapping};
+    let precisions = [1u8, 2, 9, 15, 18, 25, 37, 38];
+    let scales = [-38i8, -3, 0, 1, 2, 9, 15, 18, 20, 37, 38];
+    let decimals = precisions
+        .iter()
+        .flat_map(|p| scales.iter().map(|s| (*p, *s)));
+    let decimals = decimals.filter(|(p, s)| i16::from(*s) <= i16::from(*p));
+    let decimals = decimals
+        .map(|(p, s)| DataType::Decimal128(p, s))
+        .collect::<Vec<_>>();
+    let negative = |t: &DataType| matches!(t, DataType::Decimal128(_, ..0));
+    for (l, r) in decimals
+        .iter()
+        .flat_map(|l| decimals.iter().map(move |r| (l, r)))
+    {
+        let (x, y) = (new_empty_array(l), new_empty_array(r));
+        for (op, kernel) in [
+            (Operator::Plus, add_wrapping(&x, &y)),
+            (Operator::Minus, sub_wrapping(&x, &y)),
+            (Operator::Multiply, mul_wrapping(&x, &y)),
+        ] {
+            let kernel = kernel.ok().map(|x| x.data_type().clone());
+            let told = of_decimals(l, &op, r);
+            assert!(told.is_none() || told == kernel, "{l} {op} {r}: {told:?}");
+            assert!(told.is_some() || kernel.is_none() || negative(l) || negative(r));
+        }
+    }
 }

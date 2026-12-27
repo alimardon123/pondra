@@ -94,12 +94,16 @@ where
 
     fn consume_batch(&mut self) -> Result<ArrayRef> {
         let len = self.record_reader.values_written();
-        let values = ScalarBuffer::from(self.record_reader.consume_record_data());
+        let mut values = self.record_reader.consume_record_data();
+        if values.len() < values.capacity() / 2 {
+            values.shrink_to_fit(); // (a row group's last few rows)
+        }
         let nulls = self
             .record_reader
             .consume_compact_bitmap()
             .and_then(|b| NullBuffer::from_unsliced_buffer(b, len));
-        let array = Decimal128Array::try_new(values, nulls)?.with_data_type(self.data_type.clone());
+        let array = Decimal128Array::try_new(ScalarBuffer::from(values), nulls)?
+            .with_data_type(self.data_type.clone());
         self.def_levels_buffer = self.record_reader.consume_def_levels();
         self.rep_levels_buffer = self.record_reader.consume_rep_levels();
         self.record_reader.reset();
