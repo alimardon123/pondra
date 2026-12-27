@@ -94,6 +94,14 @@ macro_rules! numbers {
         }
     };
 }
+pub(crate) use numbers;
+
+/// The whole number `of` holds at `i`; None for a null, or another type.
+#[cfg(feature = "lake")]
+pub(crate) fn number(of: &ArrayRef, i: usize) -> Option<i64> {
+    let held = of.to_data();
+    of.is_valid(i).then(|| numbers!(held, |all| Some(all[i].into()), None))?
+}
 
 /// The keys a join's build side has, as a scan of its probe side looks them up (the module's doc): a bit for each of the
 /// `span` values its `column` may hold, from `least` on. The scan's partitions share it.
@@ -355,7 +363,7 @@ impl PhysicalOptimizerRule for KeysInScan {
 fn looked_up(join: &Asks) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(j) = join.join.downcast_ref::<HashJoinExec>().filter(|j| asks(j)) else { return Ok(None) };
     let [(_, probed)] = j.on() else { return Ok(None) };
-    column(probed).map_or(Ok(None), |column| asked(j.right(), column, join))
+    column(probed).map_or(Ok(None), |column| below(j.right(), column, &|scan, c| crate::unread::asked(scan, c, join), false))
 }
 
 /// Whether the scans of `join`'s probe side look its keys up (`KeysInScan`) as it is now, one table built: for a rule before that
@@ -365,7 +373,7 @@ pub(crate) fn pays(join: &Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Res
 }
 
 /// The column whose numbers are what `e` is, made longer at most.
-fn column(e: &Arc<dyn PhysicalExpr>) -> Option<usize> {
+pub(crate) fn column(e: &Arc<dyn PhysicalExpr>) -> Option<usize> {
     let e = match e.downcast_ref::<CastExpr>() {
         Some(c) if *c.cast_type() == DataType::Int64 => c.expr(),
         _ => e,
@@ -373,16 +381,19 @@ fn column(e: &Arc<dyn PhysicalExpr>) -> Option<usize> {
     e.downcast_ref::<Column>().map(|c| c.index())
 }
 
-/// `plan` with the scans its `column` comes from looking up the keys of `join`; None where none does, or where a step between
-/// counts its rows (a LIMIT's).
-fn asked(plan: &Arc<dyn ExecutionPlan>, at: usize, join: &Asks) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    if let Some(scan) = crate::unread::asked(plan, at, join) {
+/// What a scan becomes, asked with its column's place; None where it stays.
+pub(crate) type Scan<'a> = &'a dyn Fn(&Arc<dyn ExecutionPlan>, usize) -> Option<Arc<dyn ExecutionPlan>>;
+
+/// `plan` with the scans its column `at` comes from as `scan` makes them, which may drop rows by that column; None where it
+/// makes none, or where a step between counts its rows (a LIMIT's). `all`: None too where some of them stay.
+pub(crate) fn below(plan: &Arc<dyn ExecutionPlan>, at: usize, scan: Scan, all: bool) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if let Some(scan) = scan(plan, at) {
         return Ok(Some(scan));
     }
     if plan.fetch().is_some() {
         return Ok(None);
     }
-    let below = if let Some(p) = plan.downcast_ref::<ProjectionExec>() {
+    let input = if let Some(p) = plan.downcast_ref::<ProjectionExec>() {
         p.expr().get(at).and_then(|e| column(&e.expr))
     } else if let Some(f) = plan.downcast_ref::<FilterExec>() {
         f.projection().as_ref().map_or(Some(at), |p| p.get(at).copied())
@@ -399,7 +410,7 @@ fn asked(plan: &Arc<dyn ExecutionPlan>, at: usize, join: &Asks) -> Result<Option
             _ => None,
         };
         let Some(probe) = probe else { return Ok(None) };
-        let Some(right) = asked(j.right(), probe, join)? else { return Ok(None) };
+        let Some(right) = below(j.right(), probe, scan, all)? else { return Ok(None) };
         return Ok(Some(replace_children_if_necessary(plan.clone(), vec![j.left().clone(), right])?));
     } else if plan.is::<BufferExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<RepartitionExec>() || plan.is::<UnionExec>()
         || plan.is::<crate::spmd::ShareExec>() || plan.is::<crate::keys_below::KeysExec>() || plan.is::<crate::held::LeanExec>() {
@@ -407,13 +418,16 @@ fn asked(plan: &Arc<dyn ExecutionPlan>, at: usize, join: &Asks) -> Result<Option
     } else {
         None
     };
-    let Some(below) = below else { return Ok(None) };
+    let Some(at) = input else { return Ok(None) };
     let mut any = false;
     let mut inputs = vec![];
     for c in plan.children() {
-        let scan = asked(c, below, join)?;
-        any |= scan.is_some();
-        inputs.push(scan.unwrap_or_else(|| c.clone()));
+        let read = below(c, at, scan, all)?;
+        if all && read.is_none() {
+            return Ok(None);
+        }
+        any |= read.is_some();
+        inputs.push(read.unwrap_or_else(|| c.clone()));
     }
     any.then(|| replace_children_if_necessary(plan.clone(), inputs)).transpose()
 }

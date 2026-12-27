@@ -298,7 +298,7 @@ async fn materialized_in(l: &Lake) -> Result<std::collections::HashMap<String, S
         // (and the table it keeps beside its own, `views::kept_table`: a window view's `_final`, an EMIT FINAL view's groups. A
         // table named `{v}_final` beside a view that keeps none is a table of its own. Read as `Value` first, as today: an
         // attached lake's record this build can't read still lists, as a view keeping none)
-        let kept = serde_json::from_value::<crate::views::View>(v).ok().and_then(|view| crate::views::kept_table(&k[2..], &view));
+        let kept = crate::from_json::held::<crate::views::View>(&v).ok().and_then(|view| crate::views::kept_table(&k[2..], &view));
         materialized.extend(kept.map(|kept| (kept, sql.clone())));
         materialized.insert(k[2..].to_string(), sql);
     }
