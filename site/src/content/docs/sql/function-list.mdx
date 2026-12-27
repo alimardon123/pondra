@@ -1,0 +1,963 @@
+---
+title: Every function
+description: All the SQL functions Pondra has, by topic. Each one with what it gives, and an example with its answer.
+tableOfContents:
+  maxHeadingLevel: 2
+---
+
+Each function has a row here: its names, what it gives, and an example with its answer. Names on one line are the
+same function. The examples are what you write after `SELECT`.
+
+The same list is a table, so you can search it from any client:
+
+```sql
+-- What gives the last day of something?
+SELECT name, about, example
+FROM pondra.functions
+WHERE about ILIKE '%last day%'
+ORDER BY name;
+```
+
+[SQL functions](/pondra/sql/functions/) explains the larger groups: JSON, vectors, files, models and more.
+To add your own, see [`CREATE FUNCTION`](/pondra/sql/create-function/).
+
+## Text
+
+{/* functions:text */}
+| Function | What it gives, and an example |
+|---|---|
+| `alias` | The name a result column would get: the column's own, or the one given with AS.<br/>`alias(2.5)` is `2.5` |
+| `ascii`, `ord` | The Unicode number of the first character, so 'A' gives 65 and an empty text gives 0.<br/>`ascii('Ångström')` is `197` |
+| `btrim` | The text with spaces, or the given characters, removed from both ends.<br/>`btrim('xxtea!xx', 'x')` is `tea!` |
+| `byte_length` | The number of bytes the text takes in UTF-8, which can be more than its character count.<br/>`byte_length('Ångström')` is `10` |
+| `char` | The character with the given code, where the code is taken modulo 256, so 321 gives the same as 65.<br/>`char(65)` is `A` |
+| `char_length`, `character_length` | The number of characters in the text, where an accented letter counts as one.<br/>`char_length('café')` is `4` |
+| `chr` | The character with the given Unicode code point, a whole number from 0 up.<br/>`chr(9749)` is `☕` |
+| `concat` | The texts joined end to end, where a NULL piece is skipped rather than making the whole result NULL.<br/>`concat('tea', NULL, 'cake')` is `teacake` |
+| `concat_ws` | The texts joined with the separator between each pair, and NULL pieces skipped with no extra separator.<br/>`concat_ws('-', 'tea', NULL, 'cake')` is `tea-cake` |
+| `contains` | Whether the text contains the search text, with capitals and small letters counted apart, as true or false.<br/>`contains('Tea Cake', 'tea')` is `false` |
+| `damerau_levenshtein` | The fewest single-letter edits to turn one text into the other, where swapping two neighbouring letters counts as one.<br/>`damerau_levenshtein('ca', 'ac')` is `1` |
+| `ends_with` | Whether the text ends with the given ending, as true or false, and NULL when either is NULL.<br/>`ends_with('cake', 'ke')` is `true` |
+| `find_in_set` | The place of a text in a comma-separated list, counted from 1, or 0 when it is not in the list.<br/>`find_in_set('b', 'a,b,c')` is `2` |
+| `format` | Fills the %s marks in the first text with the values after it. Only %s, %I and %L are known, so %d is an error.<br/>`format('%s has %s', 'tea', 3)` is `tea has 3` |
+| `format_string` | Fills the printf-style marks in the first text with the values after it, such as %05d for a number padded with zeros.<br/>`format_string('%05d', 42)` is `00042` |
+| `hamming` | The number of places where two texts of the same length differ, and an error when the lengths differ.<br/>`hamming('tea', 'tee')` is `1` |
+| `ilike` | Like like, but it ignores case, so the capital T still matches the pattern t%.<br/>`ilike('Tea', 't%')` is `true` |
+| `ilike_escape` | Like like_escape, but it ignores case.<br/>`ilike_escape('TEA%', 'tea!%', '!')` is `true` |
+| `initcap` | The text with each word's first letter in capitals and its other letters small, words split at spaces and punctuation.<br/>`initcap('sweet TEA, cake')` is `Sweet Tea, Cake` |
+| `instr` | The position of the first match of the substring, counting from 1, or 0 when there is none.<br/>`instr('coffee', 'ff')` is `3` |
+| `jaccard` | How alike two texts are as sets of characters, from 0 for no letter shared to 1 for the same letters.<br/>`jaccard('tea', 'tee')` is `0.6666666666666666` |
+| `jaro_similarity` | How alike two texts are, from 0 for nothing in common to 1 for identical texts.<br/>`jaro_similarity('tea', 'tee')` is `0.7777777777777777` |
+| `jaro_winkler_similarity` | Like jaro_similarity, but it gives more credit when the two texts start with the same letters, from 0 to 1.<br/>`jaro_winkler_similarity('MARTHA', 'MARHTA')` is `0.9611111111111112` |
+| `left` | The first n characters of the text, or the whole text when it is shorter.<br/>`left('London', 3)` is `Lon` |
+| `left_grapheme` | The first n visible characters of the text, where an accent or an emoji stays with its letter.<br/>`left_grapheme('coffee', 3)` is `cof` |
+| `length`, `len` | The number of characters in the text, where an accented letter counts as one.<br/>`length('café')` is `4` |
+| `length_grapheme` | The number of visible characters in the text, where an emoji with a skin tone counts as one, unlike char_length.<br/>`length_grapheme('👍🏽')` is `1` |
+| `levenshtein`, `editdist3` | The fewest single-letter inserts, deletes and replacements that turn one text into the other.<br/>`levenshtein('kitten', 'sitting')` is `3` |
+| `like` | Whether the text matches the pattern, where % is any run of characters and _ is one character. It is case sensitive.<br/>`like('Tea', 't%')` is `false` |
+| `like_escape` | Whether the text matches the pattern as like does, with the escape character making the next % or _ a plain character.<br/>`like_escape('100%', '100!%', '!')` is `true` |
+| `lower`, `lcase` | The text in lower case, so TEA becomes tea.<br/>`lower('TEA')` is `tea` |
+| `lpad` | The text padded on the left with the pad text (spaces by default) to the given length, and cut from the right when longer.<br/>`lpad('tea', 2, 'x')` is `te` |
+| `ltrim` | The text with spaces, or the given characters, removed from its start.<br/>`ltrim('xxtea', 'x')` is `tea` |
+| `mismatches` | The number of places where two texts of the same length differ, letter by letter. It is an error when the lengths differ.<br/>`mismatches('cake', 'cape')` is `1` |
+| `nfc_normalize` | The text in Unicode NFC form, where a letter and its separate accent are joined into one character.<br/>`length(nfc_normalize('é'))` is `1` |
+| `not_ilike_escape` | The opposite of ilike_escape: true when the text does not match the pattern, ignoring case.<br/>`not_ilike_escape('TEA', 'tea!%', '!')` is `true` |
+| `not_like_escape` | The opposite of like_escape: true when the text does not match the pattern.<br/>`not_like_escape('100x', '100!%', '!')` is `true` |
+| `octet_length` | The number of bytes the text takes in UTF-8, so an accented letter takes two.<br/>`octet_length('café')` is `5` |
+| `overlay` | Replaces characters of the text from a position with another text: as many as FOR says, or as many as that text is long.<br/>`overlay('Txxxxas' PLACING 'hom' FROM 2 FOR 4)` is `Thomas` |
+| `parse_ident` | The parts of a dotted SQL name as a list, with the double quotes taken off each part.<br/>`parse_ident('schema."Tea Shop"')` is `["schema", "Tea Shop"]` |
+| `parse_url` | One part of a web address, such as HOST, PATH or QUERY, or the value of a named key in the QUERY part.<br/>`parse_url('https://x.com/a?b=1', 'QUERY', 'b')` is `1` |
+| `position` | The place, counting from 1, where the search text first appears inside the text, or 0 when it is not there.<br/>`position('ea' IN 'tea')` is `2` |
+| `prefix` | Whether the text starts with the prefix, the same as starts_with.<br/>`prefix('London', 'Lon')` is `true` |
+| `printf` | The text made by filling a C-style pattern such as %d or %.2f with the values given after it.<br/>`printf('%.2f', 2.5)` is `2.50` |
+| `quote` | The text in single quotes, with any quote inside it escaped with a backslash.<br/>`quote('it''s')` is `'it\'s'` |
+| `quote_ident` | The name in double quotes, ready to use as a column or table name.<br/>`quote_ident('my col')` is `"my col"` |
+| `quote_literal` | The text in single quotes, ready to paste into SQL as a string.<br/>`quote_literal('tea')` is `'tea'` |
+| `quote_nullable` | The text in single quotes, or NULL when the input is NULL.<br/>`quote_nullable(NULL)` is `NULL` |
+| `repeat` | The text joined to itself n times, or an empty text when n is 0 or less.<br/>`repeat('ab', 3)` is `ababab` |
+| `replace` | The text with every occurrence of the second text swapped for the third.<br/>`replace('tea and cake', 'a', 'o')` is `teo ond coke` |
+| `reverse` | The text with its characters in the opposite order.<br/>`reverse('tea')` is `aet` |
+| `right` | The last n characters of the text. A negative n drops that many characters from the start instead.<br/>`right('London', 3)` is `don` |
+| `right_grapheme` | The last `n` letters of the text, counting a letter with its accent as one.<br/>`right_grapheme('cake', 3)` is `ake` |
+| `rpad` | The text padded on the right with the pad text up to `n` characters, or cut to `n` when it is longer.<br/>`rpad('tea', 6, '.')` is `tea...` |
+| `rtrim` | The text with spaces removed from its end, or only the characters in `trim_str` if given.<br/>`rtrim('cake   ')` is `cake` |
+| `soundex` | A code of one letter and three digits, the same for names that sound alike.<br/>`soundex('Robert')` is `R163` |
+| `space` | A text of n spaces, empty when n is 0.<br/>`concat('tea', space(2), 'pot')` is `tea pot` |
+| `split_part` | The piece at position `pos` once the text is cut at each delimiter, counting from 1, or empty when there is none.<br/>`split_part('London,Paris,Rome', ',', 2)` is `Paris` |
+| `starts_with` | Whether the text begins with the prefix, or NULL when either one is NULL.<br/>`starts_with('London', 'Lon')` is `true` |
+| `strip_accents` | The text with the accents taken off its letters, so é becomes e.<br/>`strip_accents('café')` is `cafe` |
+| `strlen` | The number of bytes in the text, so an accented letter counts as two.<br/>`strlen('café')` is `5` |
+| `strpos` | The position where the second text first appears in the first, counting from 1, or 0 when it is not there.<br/>`strpos('coffee', 'ff')` is `3` |
+| `substr_index`, `substring_index` | The text before the `count`th copy of the delimiter, counting from the end when `count` is negative.<br/>`substr_index('a.b.c', '.', 2)` is `a.b` |
+| `substring`, `substr` | The part of the text from position `pos`, counting from 1, that is `n` characters long.<br/>`substring('London', 2, 3)` is `ond` |
+| `substring_grapheme` | Like substring, but a letter with its accent counts as one character.<br/>`substring_grapheme('London', 2, 3)` is `ond` |
+| `suffix` | Whether the text ends with the ending, the same as ends_with.<br/>`suffix('cake', 'ke')` is `true` |
+| `translate` | Replaces each character with the one at the same place in the second text, and drops a character that has no match in it.<br/>`translate('tea', 'e', '')` is `ta` |
+| `trim` | The text with spaces removed from both ends, or only the characters in `trim_str` if given.<br/>`trim('  tea  ')` is `tea` |
+| `try_parse_url` | One part of a web address, such as HOST or PATH, or NULL when the address cannot be read.<br/>`try_parse_url('https://x.com/a', 'HOST')` is `x.com` |
+| `try_url_decode` | The text with %-codes turned back into characters, or NULL when a code is broken.<br/>`try_url_decode('%zz')` is `NULL` |
+| `unicode` | The code number of the first character, such as 233 for é, or -1 for an empty text.<br/>`unicode('é')` is `233` |
+| `upper`, `ucase` | The text in capitals.<br/>`upper('tea')` is `TEA` |
+| `url_decode` | The text with %-codes turned back into characters, such as %20 into a space.<br/>`url_decode('a%20b')` is `a b` |
+| `url_encode` | The text with spaces and symbols written as %-codes, so it can sit in a web address.<br/>`url_encode('a b')` is `a%20b` |
+{/* /functions:text */}
+
+## Regular expressions
+
+The patterns are written as in Rust and RE2: no look-around and no back-references.
+
+{/* functions:regular_expressions */}
+| Function | What it gives, and an example |
+|---|---|
+| `regexp_count` | The number of times the pattern matches in the text.<br/>`regexp_count('banana', 'an')` is `2` |
+| `regexp_escape` | The pattern text with each special character backslashed, so it matches exactly as written.<br/>`regexp_escape('a.b')` is `a\.b` |
+| `regexp_extract` | The text that group `n` of the first match holds, where 0 is the whole match, or empty when nothing matches.<br/>`regexp_extract('price 42 USD', '([0-9]+)', 1)` is `42` |
+| `regexp_extract_all` | Every match of the pattern in the text, as a list of strings.<br/>`regexp_extract_all('a1b22c333', '[0-9]+')` is `["1", "22", "333"]` |
+| `regexp_full_match` | Whether the whole text matches the pattern, from its first letter to its last.<br/>`regexp_full_match('tea', 't.a')` is `true` |
+| `regexp_instr` | The position where the first match starts, counting from 1, or 0 when nothing matches.<br/>`regexp_instr('coffee shop', 'shop')` is `8` |
+| `regexp_like` | Whether the pattern matches anywhere in the text.<br/>`regexp_like('London 2026', '[0-9]{4}')` is `true` |
+| `regexp_match` | The groups of the first match as a list, or NULL when nothing matches.<br/>`regexp_match('a1b2', '([a-z])([0-9])')` is `["a", "1"]` |
+| `regexp_replace` | The text with the matches of the pattern replaced, only the first unless the flag is 'g'.<br/>`regexp_replace('2026-03-01', '-', '/', 'g')` is `2026/03/01` |
+| `regexp_split_to_array` | The text cut at each match of the pattern, as a list of pieces.<br/>`regexp_split_to_array('a,b;c', '[,;]')` is `["a", "b", "c"]` |
+| `regexp_substr` | The first match of the pattern in the text, or NULL when nothing matches.<br/>`regexp_substr('order 42', '[0-9]+')` is `42` |
+| `similar_to_escape` | The regular expression that a SIMILAR TO pattern stands for, where % means any text and _ means any one character.<br/>`similar_to_escape('a%')` is `(?s)^(?:a.*)$` |
+{/* /functions:regular_expressions */}
+
+## Numbers
+
+{/* functions:numbers */}
+| Function | What it gives, and an example |
+|---|---|
+| `abs` | The size of a number without its sign, so -3.5 gives 3.5.<br/>`abs(-3.5)` is `3.5` |
+| `acos` | The angle in radians whose cosine is the number, between 0 and pi.<br/>`acos(0.5)` is `1.047197551196598` |
+| `acosh` | The inverse hyperbolic cosine of a number that is 1 or more.<br/>`acosh(1.5)` is `0.9624236501192068` |
+| `add` | The sum of two numbers, the same as writing the plus sign.<br/>`add(2.5, 6.0)` is `8.5` |
+| `asin` | The angle in radians whose sine is the number, between -1.57 and 1.57.<br/>`asin(1)` is `1.5707963267948966` |
+| `asinh` | The inverse hyperbolic sine of a number, defined for every number.<br/>`asinh(1)` is `0.881373587019543` |
+| `atan` | The angle in radians whose tangent is the number, between -1.57 and 1.57.<br/>`atan(1)` is `0.7853981633974483` |
+| `atan2` | The angle in radians from zero to the point given as y then x, between -3.14 and 3.14.<br/>`atan2(1, 2)` is `0.4636476090008061` |
+| `atanh` | The inverse hyperbolic tangent of a number between -1 and 1.<br/>`atanh(0.5)` is `0.5493061443340548` |
+| `bar` | A bar of block characters as wide as `width`, filled in proportion to where the value sits between min and max.<br/>`bar(5, 0, 10, 20)` is `██████████` |
+| `binom` | The number of ways to choose k items out of n, when their order does not matter.<br/>`binom(5, 2)` is `10` |
+| `cbrt` | The cube root of a number, so 27 gives 3.<br/>`cbrt(27)` is `3.0` |
+| `ceil`, `ceiling` | The whole number the number rounds up to, so 2.1 gives 3 and -2.1 gives -2.<br/>`ceil(2.1)` is `3` |
+| `cos` | The cosine of an angle in radians, between -1 and 1.<br/>`cos(0)` is `1.0` |
+| `cosh` | The hyperbolic cosine of a number, always 1 or more.<br/>`cosh(1)` is `1.5430806348152435` |
+| `cot` | The cotangent of an angle in radians: one over its tangent.<br/>`cot(1)` is `0.6420926159343306` |
+| `csc` | The cosecant of an angle in radians: one over its sine.<br/>`csc(1)` is `1.1883951057781212` |
+| `degrees` | Converts an angle from radians to degrees, so pi() gives 180.<br/>`degrees(pi())` is `180.0` |
+| `div` | Divides and drops the fraction, cutting toward zero: 7 by 2 gives 3 and -7 by 2 gives -3.<br/>`div(7, 2)` is `3` |
+| `divide` | Divides a by b: 3.5 for 7.0 and 2, but 3 when both are whole numbers, and an error when b is 0.<br/>`divide(7.0, 2)` is `3.5` |
+| `equi_width_bins` | The upper ends of `bins` equal-width bins from min to max, rounded to round numbers when `nice` is true.<br/>`equi_width_bins(0, 100, 4, true)` is `[20, 40, 60, 80, 100]` |
+| `even` | Rounds a number away from zero to the next even whole number, so 2.5 gives 4 and -1 gives -2.<br/>`even(2.5)` is `4.0` |
+| `exp` | The number e raised to the power given, so 1 gives 2.718281828459045.<br/>`exp(1)` is `2.718281828459045` |
+| `expm1` | The number e raised to the power given, minus 1.<br/>`expm1(1)` is `1.718281828459045` |
+| `factorial` | The product of the whole numbers from 1 up to n, so 5 gives 120, and an error for a negative number.<br/>`factorial(5)` is `120` |
+| `fdiv` | Divides and rounds down, always as a double: 7 and 2 give 3.0, and -7 and 2 give -4.0.<br/>`fdiv(7, 2)` is `3.0` |
+| `floor` | The whole number the number rounds down to, so 2.9 gives 2 and -2.1 gives -3.<br/>`floor(2.9)` is `2` |
+| `fmod` | The remainder of a divided by b with the sign of b, as a double: -7 by 3 gives 2.0.<br/>`fmod(-7, 3)` is `2.0` |
+| `format_bytes`, `formatreadablesize` | The size in bytes written in binary units, where 1024 bytes make 1 KiB, rounded to one decimal place.<br/>`format_bytes(1500000)` is `1.4 MiB` |
+| `formatreadabledecimalsize` | The size in bytes written in decimal units, where 1000 bytes make 1 KB.<br/>`formatreadabledecimalsize(1500000)` is `1.5 MB` |
+| `gamma` | The gamma function: for a whole number n, the factorial of n minus 1, so 5 gives 24.0.<br/>`gamma(5)` is `24.0` |
+| `gcd`, `greatest_common_divisor` | The largest whole number that divides both numbers evenly, and 0 when both are 0.<br/>`gcd(12, 18)` is `6` |
+| `hypot` | The length of the hypotenuse: the square root of a squared plus b squared.<br/>`hypot(3, 4)` is `5.0` |
+| `isfinite` | Whether the number is a real, finite value, as true or false, so NaN and infinity give false.<br/>`isfinite(CAST('nan' AS DOUBLE))` is `false` |
+| `isinf` | Whether the number is positive or negative infinity, as true or false.<br/>`isinf(CAST('inf' AS DOUBLE))` is `true` |
+| `isnan` | Whether the number is NaN, not a number, as true or false.<br/>`isnan(CAST('nan' AS DOUBLE))` is `true` |
+| `iszero` | Whether the number is zero, as true or false, and minus zero counts as zero too.<br/>`iszero(-0.0)` is `true` |
+| `lcm` | The smallest whole number that both numbers divide into evenly, and 0 when either is 0.<br/>`lcm(4, 6)` is `12` |
+| `least_common_multiple` | The smallest whole number that both numbers divide into evenly, or 0 when either number is 0.<br/>`least_common_multiple(4, 6)` is `12` |
+| `lgamma` | The natural log of the gamma function, which for a whole number n is the log of (n-1)!.<br/>`lgamma(5.0)` is `3.1780538303479458` |
+| `ln` | The natural logarithm of a number, or NULL when the number is zero or below.<br/>`ln(10)` is `2.302585092994046` |
+| `log` | The logarithm of the second number in the base given first, or in base 10 when only one number is given, and NULL for zero.<br/>`log(2, 8)` is `3.0` |
+| `log10` | The base-10 logarithm of a number, so 1000 gives 3.<br/>`log10(1000)` is `3.0` |
+| `log2` | The base-2 logarithm of a number, so 8 gives 3.<br/>`log2(8)` is `3.0` |
+| `luhn_check` | Whether the digits pass the Luhn check that card numbers carry, which catches a single mistyped digit.<br/>`luhn_check('4539319503436467')` is `true` |
+| `min_scale` | The fewest digits after the decimal point that still show the number exactly, with trailing zeros dropped.<br/>`min_scale(CAST('1.2500' AS DECIMAL(10, 4)))` is `2` |
+| `mod` | The remainder after dividing the first number by the second, with the sign of the first.<br/>`mod(-7, 3)` is `-1` |
+| `multiply` | The product of two numbers, the same as a * b.<br/>`multiply(3, 4)` is `12` |
+| `nanvl` | The first number unless it is NaN, in which case the second number.<br/>`nanvl(CAST('NaN' AS DOUBLE), 0)` is `0.0` |
+| `negative` | The number with its sign flipped, so 5 gives -5.<br/>`negative(5)` is `-5` |
+| `nextafter` | The next floating-point number after the first, one tiny step toward the second number.<br/>`nextafter(1.0, 2.0)` is `1.0000000000000002` |
+| `parse_formatted_bytes` | The number of bytes in a size written with a unit, so 1.5 MB is 1500000. Text that is not a size is an error.<br/>`parse_formatted_bytes('1.5 MB')` is `1500000` |
+| `pi` | The number pi, 3.14159 and more, as a float.<br/>`pi()` is `3.141592653589793` |
+| `pmod` | The remainder after dividing the first number by the second, which is never negative.<br/>`pmod(-7, 3)` is `2` |
+| `pow`, `power` | The first number raised to the power of the second.<br/>`pow(2, 10)` is `1024.0` |
+| `radians` | Converts an angle in degrees to radians, so 180 gives pi.<br/>`radians(180)` is `3.141592653589793` |
+| `random`, `rand` | A random float from 0 up to but not including 1, new for each row.<br/>`random()` gives a new number each time |
+| `rint` | Rounds to the nearest whole number as a float, with halves going to the even whole number.<br/>`rint(CAST(2.5 AS DOUBLE))` is `2.0` |
+| `round` | Rounds to a whole number, or to the decimal places given second, with halves going away from zero.<br/>`round(-2.5)` is `-3` |
+| `round_even`, `roundbankers` | Rounds to the decimal places given second, with halves going to the even neighbour, so 2.5 gives 2.<br/>`round_even(2.5, 0)` is `2` |
+| `safe_divide` | The first number divided by the second, or NULL when the second is 0 instead of an error.<br/>`safe_divide(7, 0)` is `NULL` |
+| `scale` | The number of digits after the decimal point as the decimal is written, trailing zeros included.<br/>`scale(CAST('1.2500' AS DECIMAL(10, 4)))` is `4` |
+| `sec` | The secant of an angle in radians, which is 1 divided by its cosine.<br/>`sec(0)` is `1.0` |
+| `sign`, `signum` | The sign of a number: -1 when it is negative, 0 when it is zero, and 1 when it is positive.<br/>`sign(-3)` is `-1.0` |
+| `signbit` | Whether the number is below zero, or a DOUBLE that is minus zero.<br/>`signbit(-2.5)` is `true` |
+| `sin` | The sine of an angle in radians.<br/>`sin(pi() / 2)` is `1.0` |
+| `sinh` | The hyperbolic sine of a number.<br/>`sinh(1)` is `1.1752011936438014` |
+| `sqrt` | The square root of a number, or NULL when the number is negative.<br/>`sqrt(16)` is `4.0` |
+| `subtract` | The first number minus the second, the same as a - b.<br/>`subtract(5, 2)` is `3` |
+| `tan` | The tangent of an angle in radians, as a float, so pi over 4 gives a value just under 1.<br/>`tan(pi() / 4)` is `1.0` |
+| `tanh` | The hyperbolic tangent of a number, always between -1 and 1.<br/>`tanh(1)` is `0.7615941559557649` |
+| `to_base` | The whole number written in a base from 2 to 36, with capital letters for the digits above 9.<br/>`to_base(255, 16)` is `FF` |
+| `to_number` | The number that the text means in the pattern given second, where 9 marks a digit and a comma is only a grouping mark.<br/>`to_number('1,234.5', '9,999.9')` is `1234.5` |
+| `trunc` | Drops the decimal part toward zero, or keeps the given number of decimal places.<br/>`trunc(-2.7)` is `-2` |
+| `width_bucket` | The bucket from 1 that a value falls in when low to high is split into equal buckets: 0 below low, count + 1 at or above high.<br/>`width_bucket(5.35, 0.024, 10.06, 5)` is `3` |
+{/* /functions:numbers */}
+
+## Bits
+
+{/* functions:bits */}
+| Function | What it gives, and an example |
+|---|---|
+| `bin` | The binary digits of a whole number as text, with a negative number shown in all 64 of its bits.<br/>`bin(5)` is `101` |
+| `bit_count` | The number of bits set to 1 in the number.<br/>`bit_count(255)` is `8` |
+| `bit_get`, `getbit` | One bit of the number, 0 or 1, counted from 0 at the lowest bit of the number.<br/>`bit_get(5, 1)` is `0` |
+| `bit_length` | The number of bits the text takes in UTF-8, which is eight times its bytes.<br/>`bit_length('café')` is `40` |
+| `bitmap_bit_position` | Where a number sits in its bitmap bucket, counted from 0, since each bucket holds 32768 numbers.<br/>`bitmap_bit_position(7)` is `6` |
+| `bitmap_bucket_number` | The bitmap bucket a number falls in, counted from 1, where each bucket holds 32768 numbers.<br/>`bitmap_bucket_number(40000)` is `2` |
+| `bitmap_count` | The number of bits set to 1 in a bitmap given as binary bytes, such as the bytes of a hex string.<br/>`bitmap_count(from_hex('0F'))` is `4` |
+| `bitwise_not` | The number with every bit flipped, so 0 becomes -1 and 5 becomes -6.<br/>`bitwise_not(5)` is `-6` |
+| `set_bit` | The binary value with the bit at position `n` set to `v`, where bit 0 is the lowest bit of the first byte.<br/>`set_bit(X'00', 7, 1)` is `80` |
+| `set_byte` | The binary value with the byte at position `n` replaced by `v`, counting bytes from 0.<br/>`set_byte(X'0000', 1, 255)` is `00ff` |
+| `shiftleft` | Moves the bits of a whole number left by n places, dropping bits off the top, and n counts modulo 64.<br/>`shiftleft(1, 3)` is `8` |
+| `shiftright` | Moves the bits of a whole number right by n places, keeping the sign, so negative numbers stay negative.<br/>`shiftright(-16, 2)` is `-4` |
+| `shiftrightunsigned` | Moves the bits right by n places and fills from the left with zeros, so -1 shifted by 60 gives 15.<br/>`shiftrightunsigned(-1, 60)` is `15` |
+| `to_hex` | The integer written in hexadecimal digits, so 255 becomes ff.<br/>`to_hex(255)` is `ff` |
+| `xor` | The bitwise exclusive or of two whole numbers: a bit is 1 when exactly one of the two has it set.<br/>`xor(5, 3)` is `6` |
+{/* /functions:bits */}
+
+## Dates and times
+
+A time without a zone is read in the session's zone, UTC unless you set another. For a time and its parts, see [Types](/pondra/sql/types/).
+
+{/* functions:dates_and_times */}
+| Function | What it gives, and an example |
+|---|---|
+| `add_months` | The date a number of months later, stopping at the month's last day when the day is missing.<br/>`add_months(DATE '2026-01-31', 1)` is `2026-02-28` |
+| `age` | The time from the second date to the first, in years, months and days.<br/>`age(DATE '2026-03-01', DATE '2026-02-15')` is `14 days` |
+| `ago` | The time a given interval before now, as a UTC timestamp.<br/>`ago(INTERVAL '2 days')` gives a new time each run |
+| `century` | The century a date falls in, so 2026 is in the 21st and 2000 in the 20th.<br/>`century(DATE '2026-03-01')` is `21` |
+| `clock_timestamp` | The current time in UTC, the same in every row of one query.<br/>`clock_timestamp()` gives a new time each run |
+| `current_date`, `today` | Today's date in the session's time zone, the same in every row of one query.<br/>`current_date()` gives today's date, which changes each day |
+| `current_localtime` | The time of day right now, with no date and no time zone.<br/>`current_localtime()` gives a new time each run |
+| `current_localtimestamp` | The date and time right now, with no time zone.<br/>`current_localtimestamp()` gives a new time each run |
+| `current_time`, `get_current_time` | The time of day right now in the session's time zone, the same in every row of one query.<br/>`current_time()` gives a new time each run |
+| `current_timestamp`, `now`, `get_current_timestamp` | The date and time now in UTC, the same in every row of one query.<br/>`current_timestamp()` gives a new time each run |
+| `date_add` | The date a number of days after the given date.<br/>`date_add(DATE '2026-03-01', 7)` is `2026-03-08` |
+| `date_bin`, `time_bucket` | The start of the fixed-width bin that holds a time, with bins counted from 1 January 1970 unless an origin is given.<br/>`date_bin(INTERVAL '15 minutes', TIMESTAMP '2026-03-01 10:37:00')` is `2026-03-01T10:30:00` |
+| `date_diff` | The number of day boundaries from the first date to the second, so 11 pm to 1 am the next day gives 1.<br/>`date_diff('day', DATE '2026-03-01', DATE '2026-03-10')` is `9` |
+| `date_format` | The date or time as text in the pattern given, such as '%d %B %Y'. A '%M' pattern is refused as ambiguous.<br/>`date_format(TIMESTAMP '2026-03-01 10:37:00', '%d %B %Y')` is `01 March 2026` |
+| `date_part`, `datepart` | One named part of a date or time as a number, such as 'month', where 'dow' counts Sunday as 0.<br/>`date_part('month', DATE '2026-03-01')` is `3` |
+| `date_sub` | The date a number of days before the given date.<br/>`date_sub(DATE '2026-03-01', 7)` is `2026-02-22` |
+| `date_trunc`, `datetrunc` | The start of the named unit that holds a time, such as the first moment of the month. Weeks start on Monday.<br/>`date_trunc('month', TIMESTAMP '2026-03-17 10:37:00')` is `2026-03-01T00:00:00` |
+| `dateadd` | The date a number of units after the given date, where the unit is a word such as 'day' or 'month'.<br/>`dateadd('month', 1, DATE '2026-01-31')` is `2026-02-28` |
+| `datediff` | The days from the second date to the first, negative when the first date is earlier.<br/>`datediff(DATE '2026-03-10', DATE '2026-03-01')` is `9` |
+| `datesub` | The number of whole units from the first date to the second: 23 days are 0 months.<br/>`datesub('month', DATE '2026-01-31', DATE '2026-02-23')` is `0` |
+| `day`, `dayofmonth` | The day of the month, from 1 to 31.<br/>`day(DATE '2026-03-17')` is `17` |
+| `dayname` | The name of the day of the week, such as Monday.<br/>`dayname(DATE '2026-03-02')` is `Monday` |
+| `dayofweek`, `weekday` | The day of the week as a number: 0 for Sunday, 6 for Saturday, so Monday is 1.<br/>`dayofweek(DATE '2026-03-01')` is `0` |
+| `dayofyear` | The day of the year, counted from 1 on 1 January.<br/>`dayofyear(DATE '2026-03-01')` is `60` |
+| `days_in_month` | The number of days in the month of a date, so February 2026 has 28.<br/>`days_in_month(DATE '2026-02-10')` is `28` |
+| `decade` | The decade of a date, counted as the year divided by 10 and rounded down, so 2026 gives 202.<br/>`decade(DATE '2026-03-01')` is `202` |
+| `epoch` | The seconds since 1 January 1970 in UTC, as a decimal number.<br/>`epoch(TIMESTAMP '2026-03-01 00:00:00')` is `1772323200.0` |
+| `epoch_ms` | The milliseconds since 1 January 1970 in UTC, as a whole number.<br/>`epoch_ms(TIMESTAMP '2026-03-01 00:00:00')` is `1772323200000` |
+| `epoch_ns` | The nanoseconds since 1 January 1970 in UTC, as a whole number.<br/>`epoch_ns(TIMESTAMP '2026-03-01 00:00:00')` is `1772323200000000000` |
+| `epoch_us` | The microseconds since 1 January 1970 in UTC, as a whole number.<br/>`epoch_us(TIMESTAMP '2026-03-01 00:00:00.5')` is `1772323200500000` |
+| `era` | The era of a date: 1 for AD and 0 for BC.<br/>`era(DATE '2026-03-01')` is `1` |
+| `from_unixtime` | Seconds since 1 January 1970 turned into a timestamp in UTC, with no zone shown.<br/>`from_unixtime(1772323200)` is `2026-03-01T00:00:00` |
+| `from_utc_timestamp` | A UTC time turned into the clock time in the named zone, with its daylight saving applied.<br/>`from_utc_timestamp(TIMESTAMP '2026-07-01 10:00:00', 'Europe/London')` is `2026-07-01T11:00:00` |
+| `hour` | The hour of the day, from 0 to 23.<br/>`hour(TIMESTAMP '2026-03-01 10:37:00')` is `10` |
+| `isodow` | The ISO day of the week: 1 for Monday up to 7 for Sunday.<br/>`isodow(DATE '2026-03-01')` is `7` |
+| `isoyear` | The ISO year of a date, which can differ from its calendar year near New Year, so 1 January 2027 is 2026.<br/>`isoyear(DATE '2027-01-01')` is `2026` |
+| `julian` | The Julian day number of a date, counted from noon, so 1 March 2026 is 2461101.0.<br/>`julian(DATE '2026-03-01')` is `2461101.0` |
+| `justify_days` | Turns days beyond 30 into months, so 45 days becomes 1 month and 15 days.<br/>`justify_days(INTERVAL '45 days')` is `1 mon 15 days` |
+| `justify_hours` | Turns hours beyond 24 into days, so 50 hours becomes 2 days and 2 hours.<br/>`justify_hours(INTERVAL '50 hours')` is `2 days 02:00:00` |
+| `justify_interval` | Tidies an interval so that days beyond 30 become months and hours beyond 24 become days.<br/>`justify_interval(INTERVAL '1 mon 45 days')` is `2 mons 15 days` |
+| `last_day` | The last day of the month of a date or timestamp.<br/>`last_day(DATE '2026-02-10')` is `2026-02-28` |
+| `make_date` | A date from separate year, month and day numbers. A date that does not exist, such as 30 February, is an error.<br/>`make_date(2026, 3, 1)` is `2026-03-01` |
+| `make_dt_interval` | An interval from days, hours, minutes and seconds given as numbers.<br/>`make_dt_interval(1, 2, 3, 4)` is `1 day 02:03:04` |
+| `make_interval` | An interval from years, months, weeks, days, hours, minutes and seconds, given in that order.<br/>`make_interval(1, 2)` is `1 year 2 mons` |
+| `make_time` | A time of day from hour, minute and second numbers. An hour of 24 or more is an error.<br/>`make_time(10, 37, 0)` is `10:37:00` |
+| `make_timestamp` | A timestamp with no zone from year, month, day, hour, minute and second numbers.<br/>`make_timestamp(2026, 3, 1, 10, 37, 0)` is `2026-03-01T10:37:00` |
+| `make_timestamp_ms` | A timestamp with no zone from a count of milliseconds since 1 January 1970 in UTC.<br/>`make_timestamp_ms(1772323200000)` is `2026-03-01T00:00:00` |
+| `make_timestamp_ns` | A timestamp with no zone from a count of nanoseconds since 1 January 1970 in UTC.<br/>`make_timestamp_ns(1772323200000000000)` is `2026-03-01T00:00:00` |
+| `make_timestamptz` | A moment from its date, time and zone name, shown in UTC: 10 am in London in July is 09:00 UTC.<br/>`make_timestamptz(2026, 7, 1, 10, 0, 0, 'Europe/London')` is `2026-07-01T09:00:00Z` |
+| `microsecond` | The part of a time below one second, in microseconds, from 0 to 999999.<br/>`microsecond(TIMESTAMP '2026-03-01 10:37:00.123456')` is `123456` |
+| `millennium` | The millennium of a date, so 2026 is in the 3rd.<br/>`millennium(DATE '2026-03-01')` is `3` |
+| `millisecond` | The part of a time below one second, in milliseconds, from 0 to 999.<br/>`millisecond(TIMESTAMP '2026-03-01 10:37:00.5')` is `500` |
+| `minute` | The minute of the hour, from 0 to 59.<br/>`minute(TIMESTAMP '2026-03-01 10:37:12.5')` is `37` |
+| `month` | The month of the year, from 1 to 12.<br/>`month(DATE '2026-03-01')` is `3` |
+| `monthname` | The name of the month, such as March.<br/>`monthname(DATE '2026-03-01')` is `March` |
+| `nanosecond` | The part of a time below one second, in nanoseconds, from 0 to 999999999.<br/>`nanosecond(TIMESTAMP '2026-03-01 10:37:00.5')` is `500000000` |
+| `next_day` | The first date after the given date that falls on the named weekday, such as 'Friday'.<br/>`next_day(DATE '2026-03-01', 'Friday')` is `2026-03-06` |
+| `normalized_interval` | Rewrites an interval in its normal form, so 1 day 25 hours becomes 2 days 01:00:00.<br/>`normalized_interval(INTERVAL '1 day 25 hours')` is `2 days 01:00:00` |
+| `quarter` | The quarter of the year, from 1 to 4.<br/>`quarter(DATE '2026-11-01')` is `4` |
+| `second` | The seconds part of a time, from 0 to 59, without the fraction.<br/>`second(TIMESTAMP '2026-03-01 10:37:12.5')` is `12` |
+| `strftime` | Text from a date or time in the pattern given, such as '%d/%m/%Y' for 01/03/2026.<br/>`strftime(DATE '2026-03-01', '%d/%m/%Y')` is `01/03/2026` |
+| `strptime`, `duck_strptime` | Text turned into a timestamp by the pattern given, such as '%d/%m/%Y', at midnight if no time is given. A mismatch is an error.<br/>`strptime('01/03/2026', '%d/%m/%Y')` is `2026-03-01T00:00:00` |
+| `time_trunc` | The time of day cut back to the named unit, such as 'minute', with the smaller parts set to zero.<br/>`time_trunc('minute', TIME '10:37:45')` is `10:37:00` |
+| `timezone` | A local time in the named zone turned into its UTC moment, so midnight in Kolkata is 18:30 UTC the day before.<br/>`timezone('Asia/Kolkata', TIMESTAMP '2026-03-01 00:00:00')` is `2026-02-28T18:30:00Z` |
+| `timezone_hour` | The hour part of a timestamp's zone offset, which is 0 here because times are kept in UTC.<br/>`timezone_hour(CAST('2026-03-01T00:00:00+05:30' AS TIMESTAMP WITH TIME ZONE))` is `0` |
+| `timezone_minute` | The minute part of a timestamp's zone offset, which is 0 here because times are kept in UTC.<br/>`timezone_minute(CAST('2026-03-01T00:00:00+05:30' AS TIMESTAMP WITH TIME ZONE))` is `0` |
+| `to_centuries` | An interval of the given number of centuries, shown in years.<br/>`to_centuries(2)` is `200 years` |
+| `to_char` | The date written as text in the layout given, such as 'DD Mon YYYY' for 01 Mar 2026.<br/>`to_char(DATE '2026-03-01', 'DD Mon YYYY')` is `01 Mar 2026` |
+| `to_date` | A date read from text, by the pattern given or as an ISO date without one, or taken from a timestamp. A mismatch is an error.<br/>`to_date('01/03/2026', '%d/%m/%Y')` is `2026-03-01` |
+| `to_days` | An interval of the given number of days.<br/>`to_days(36)` is `36 days` |
+| `to_decades` | An interval of the given number of decades, shown in years.<br/>`to_decades(2)` is `20 years` |
+| `to_hours` | An interval of the given number of hours, which can go past 24, so 36 is 36:00:00.<br/>`to_hours(36)` is `36:00:00` |
+| `to_local_time` | The clock time of a timestamp with a zone, with the zone dropped and read in the session's time zone.<br/>`to_local_time(make_timestamptz(2026, 7, 1, 10, 0, 0, 'Europe/London'))` is `2026-07-01T09:00:00` |
+| `to_microseconds` | An interval of the given number of microseconds, shown as a clock time.<br/>`to_microseconds(1500)` is `00:00:00.0015` |
+| `to_millennia` | An interval of the given number of millennia, shown in years.<br/>`to_millennia(1)` is `1000 years` |
+| `to_milliseconds` | An interval of the given number of milliseconds, shown as a clock time.<br/>`to_milliseconds(1500)` is `00:00:01.5` |
+| `to_minutes` | An interval of the given number of minutes, shown as hours, minutes and seconds.<br/>`to_minutes(90)` is `01:30:00` |
+| `to_months` | An interval of the given number of months.<br/>`to_months(3)` is `3 mons` |
+| `to_quarters` | An interval of the given number of quarters, so 2 quarters is 6 months.<br/>`to_quarters(2)` is `6 mons` |
+| `to_seconds` | An interval of the given number of seconds, shown as a clock time.<br/>`to_seconds(5)` is `00:00:05` |
+| `to_time` | A time of day read from text such as '10:37' (seconds set to zero if missing), or taken from a timestamp.<br/>`to_time('10:37')` is `10:37:00` |
+| `to_timestamp` | A timestamp read from text. A zone in the text is converted to UTC, and a plain number is not accepted.<br/>`to_timestamp('2026-03-01T10:00:00+02:00')` is `2026-03-01T08:00:00` |
+| `to_timestamp_micros` | A timestamp from a count of microseconds since 1 January 1970, or from text such as '2026-03-01'.<br/>`to_timestamp_micros(1772323200123456)` is `2026-03-01T00:00:00.123456` |
+| `to_timestamp_millis` | A timestamp from a count of milliseconds since 1 January 1970, or from text such as '2026-03-01'.<br/>`to_timestamp_millis(1772323200123)` is `2026-03-01T00:00:00.123` |
+| `to_timestamp_nanos` | A timestamp from a count of nanoseconds since 1 January 1970, or from text such as '2026-03-01'.<br/>`to_timestamp_nanos(1772323200123456789)` is `2026-03-01T00:00:00.123456789` |
+| `to_timestamp_seconds` | A timestamp from a count of seconds since 1 January 1970, or from text such as '2026-03-01'.<br/>`to_timestamp_seconds(1772323200)` is `2026-03-01T00:00:00` |
+| `to_unixtime` | Seconds since 1 January 1970 in UTC as a whole number, from a timestamp, a date or text.<br/>`to_unixtime(TIMESTAMP '2026-03-01 00:00:00')` is `1772323200` |
+| `to_utc_timestamp` | A local time in the named zone turned into UTC, so 10:00 in New York on 1 March 2026 is 15:00.<br/>`to_utc_timestamp(TIMESTAMP '2026-03-01 10:00:00', 'America/New_York')` is `2026-03-01T15:00:00` |
+| `to_weeks` | An interval of the given number of weeks, shown in days.<br/>`to_weeks(2)` is `14 days` |
+| `to_years` | An interval of the given number of years.<br/>`to_years(3)` is `3 years` |
+| `transaction_timestamp` | The time the query started in UTC, the same in every row.<br/>`transaction_timestamp()` gives a new time each run |
+| `try_strptime` | Like strptime, but NULL instead of an error when the text does not match the pattern.<br/>`try_strptime('x', '%d/%m/%Y')` is `NULL` |
+| `unix_date` | The days since 1 January 1970 for a date, as a whole number.<br/>`unix_date(DATE '2026-03-01')` is `20513` |
+| `unix_micros` | Microseconds since 1 January 1970 in UTC, as a whole number.<br/>`unix_micros(TIMESTAMP '2026-03-01 00:00:00.5')` is `1772323200500000` |
+| `unix_millis` | Milliseconds since 1 January 1970 in UTC, as a whole number.<br/>`unix_millis(TIMESTAMP '2026-03-01 00:00:00.9')` is `1772323200900` |
+| `unix_seconds` | Whole seconds since 1 January 1970 in UTC, with the fraction dropped.<br/>`unix_seconds(TIMESTAMP '2026-03-01 00:00:00.9')` is `1772323200` |
+| `week`, `weekofyear` | The ISO week number of a date, from 1 to 53, with weeks starting on Monday.<br/>`week(DATE '2026-03-01')` is `9` |
+| `year` | The year of a date or timestamp.<br/>`year(DATE '2026-03-01')` is `2026` |
+| `yearweek` | The ISO year and week as one number, so 1 March 2026 is 202609.<br/>`yearweek(DATE '2026-03-01')` is `202609` |
+{/* /functions:dates_and_times */}
+
+## Lists
+
+Positions count from 1. A list is written `[1, 2, 3]`.
+
+{/* functions:lists */}
+| Function | What it gives, and an example |
+|---|---|
+| `apply`, `array_apply`, `list_apply` | The list with the lambda applied to each item, giving a list of the same length.<br/>`apply([1, 2, 3], x -> x * 2)` is `[2, 4, 6]` |
+| `array` | A list made of the values given, in the order given.<br/>`array(1, 2)` is `[1, 2]` |
+| `array_aggr`, `array_aggregate`, `list_aggr`, `list_aggregate` | Runs the named aggregate over the items, such as 'sum', 'avg' or 'max'.<br/>`array_aggr([1, 2, 3], 'avg')` is `2.0` |
+| `array_any_value`, `list_any_value` | The first item that is not NULL, NULL when the list is empty or holds only NULLs.<br/>`array_any_value([NULL, 2, 3])` is `2` |
+| `array_avg`, `list_avg` | The mean of the items, with NULL items left out of the count, NULL for an empty list.<br/>`array_avg([2, NULL, 4])` is `3.0` |
+| `array_compact`, `list_compact` | The list without its NULL items.<br/>`array_compact([1, NULL, 2])` is `[1, 2]` |
+| `array_concat`, `array_cat`, `list_concat`, `list_cat` | Joins two lists end to end, a NULL list adds nothing.<br/>`array_concat([1], [2, 3])` is `[1, 2, 3]` |
+| `array_lower` | The first position of the list along the given dimension, counting from 1, NULL for an empty list.<br/>`array_lower(['tea', 'cake', 'coffee'], 1)` is `1` |
+| `array_push_front` | The list with the item added at its start, the list given first.<br/>`array_push_front([1, 2], 0)` is `[0, 1, 2]` |
+| `array_upper` | The last position of the list along the given dimension, counting from 1: the item count for a plain list.<br/>`array_upper(['tea', 'cake', 'coffee'], 1)` is `3` |
+| `arrays_overlap` | Whether two lists share at least one element, as true or false.<br/>`arrays_overlap([1, 2], [2, 3])` is `true` |
+| `arrays_zip` | A list of structs pairing the elements of the lists by position, with NULL padding the shorter lists.<br/>`arrays_zip([1, 2], ['a', 'b'])` is `[{"1": 1, "2": "a"}, {"1": 2, "2": "b"}]` |
+| `cardinality` | The number of elements in a list, 0 for an empty list, and NULL when the list is NULL.<br/>`cardinality([1, 2, 3])` is `3` |
+| `empty` | Whether a list has no elements, as true or false.<br/>`empty(['tea'])` is `false` |
+| `flatten` | Joins the lists inside a list into one flat list, with their elements in order.<br/>`flatten([[1], [2, 3]])` is `[1, 2, 3]` |
+| `generate_subscripts` | One row for each position of the list, counting from 1, so one row per item.<br/>`generate_subscripts(['tea', 'cake', 'coffee'], 1)` is `1; 2; 3` |
+| `list_approx_count_distinct` | An estimate, not an exact count, of how many different items the list holds.<br/>`list_approx_count_distinct(['tea', 'tea', 'cake'])` is `2` |
+| `list_bit_and` | The bits that every item has set, combined with AND.<br/>`list_bit_and([6, 3])` is `2` |
+| `list_bit_or` | The bits that any item has set, combined with OR.<br/>`list_bit_or([4, 1])` is `5` |
+| `list_bit_xor` | The bits set in an odd number of items, combined with XOR.<br/>`list_bit_xor([6, 3])` is `5` |
+| `list_bool_and` | Whether every item is true, NULL items are skipped.<br/>`list_bool_and([true, false])` is `false` |
+| `list_bool_or` | Whether any item is true.<br/>`list_bool_or([true, false])` is `true` |
+| `list_count` | The number of items that are not NULL.<br/>`list_count([1, 2, NULL])` is `2` |
+| `list_dims`, `array_dims` | The size of each dimension as text, such as [1:2][1:2] for a two by two grid.<br/>`list_dims([[1, 2], [3, 4]])` is `[1:2][1:2]` |
+| `list_distinct`, `array_distinct` | The list with repeated items removed, keeping the first of each.<br/>`list_distinct(['tea', 'cake', 'tea'])` is `["tea", "cake"]` |
+| `list_element`, `list_extract`, `array_element`, `array_extract` | The item at position `n`, counted from 1, or from the end when `n` is negative, and NULL when `n` is 0 or past the end.<br/>`list_element(['tea', 'coffee', 'cake'], 2)` is `coffee` |
+| `list_empty`, `array_empty` | Whether the list has no items, as true or false.<br/>`list_empty([])` is `true` |
+| `list_entropy` | How spread out the values are, in bits: 0 when they are all the same.<br/>`list_entropy([1, 2, 3, 4])` is `2.0` |
+| `list_except`, `array_except` | The items of the first list that the second list does not hold, each listed once.<br/>`list_except(['tea', 'coffee', 'cake'], ['tea'])` is `["coffee", "cake"]` |
+| `list_filter`, `filter`, `array_filter` | The items for which the lambda is true, in order.<br/>`list_filter(['tea', 'coffee', 'cake'], x -> x LIKE 'c%')` is `["coffee", "cake"]` |
+| `list_first` | The first item of the list, NULL or not, or NULL when the list is empty.<br/>`list_first(['tea', 'coffee', 'cake'])` is `tea` |
+| `list_grade_up`, `array_grade_up`, `grade_up` | The positions of the items in the order they would sort in, smallest first, counted from 1.<br/>`list_grade_up(['tea', 'cake', 'milk'])` is `[2, 3, 1]` |
+| `list_has`, `array_contains`, `array_has`, `list_contains` | Whether the list holds the value, as true or false, or NULL when the value is NULL.<br/>`list_has(['tea', 'coffee', 'cake'], 'cake')` is `true` |
+| `list_has_all`, `array_has_all` | Whether the list holds every item of the second list, as true or false.<br/>`list_has_all(['tea', 'cake', 'milk'], ['tea', 'milk'])` is `true` |
+| `list_has_any`, `array_has_any` | Whether the two lists share at least one item, as true or false.<br/>`list_has_any(['tea', 'cake'], ['milk', 'cake'])` is `true` |
+| `list_histogram` | A map from each value to how many times it appears.<br/>`list_histogram(['tea', 'tea', 'cake'])` is `{"cake": 1, "tea": 2}` |
+| `list_intersect`, `array_intersect` | The items that both lists hold.<br/>`list_intersect(['tea', 'coffee'], ['coffee', 'cake'])` is `["coffee"]` |
+| `list_join`, `list_to_string`, `array_to_string`, `array_join` | Joins the items into one text with the delimiter between them, leaving out NULL items.<br/>`list_join(['tea', NULL, 'cake'], ' + ')` is `tea + cake` |
+| `list_kurtosis` | How heavy the tails of the numbers are, by the sample formula: 0 for a normal bell curve.<br/>`list_kurtosis([1, 2, 3, 10])` is `3.227999999999999` |
+| `list_kurtosis_pop` | How heavy the tails of the numbers are, by the population formula: 0 for a normal bell curve.<br/>`list_kurtosis_pop([1, 2, 3, 10])` is `-0.7696000000000001` |
+| `list_last` | The last item of the list, NULL or not, or NULL when the list is empty.<br/>`list_last(['tea', 'coffee', 'cake'])` is `cake` |
+| `list_length`, `array_length` | How many items the list holds, or NULL when the list is NULL.<br/>`list_length(['tea', 'coffee', 'cake'])` is `3` |
+| `list_mad` | The median of how far each number is from the median, a spread that one outlier barely moves.<br/>`list_mad([1, 2, 3, 10])` is `1.0` |
+| `list_max`, `array_max` | The largest item, leaving out NULLs.<br/>`list_max([3, 9, 2])` is `9` |
+| `list_median` | The middle value of the numbers, or the mean of the two middle ones when the count is even, leaving out NULLs.<br/>`list_median([1, 2, 3, 10])` is `2.5` |
+| `list_min`, `array_min` | The smallest item, leaving out NULLs.<br/>`list_min([3, 1, 2])` is `1` |
+| `list_mode` | The value that appears most often.<br/>`list_mode(['tea', 'tea', 'cake'])` is `tea` |
+| `list_ndims`, `array_ndims` | How many dimensions the list has, 1 for a flat list and 2 for a list of lists.<br/>`list_ndims([[1, 2], [3, 4]])` is `2` |
+| `list_pop_back`, `array_pop_back` | The list without its last item.<br/>`list_pop_back(['tea', 'coffee', 'cake'])` is `["tea", "coffee"]` |
+| `list_pop_front`, `array_pop_front` | The list without its first item.<br/>`list_pop_front(['tea', 'coffee', 'cake'])` is `["coffee", "cake"]` |
+| `list_position`, `list_indexof`, `array_position`, `array_indexof` | The place of the first matching item, counted from 1, or NULL when the list does not hold it.<br/>`list_position(['tea', 'coffee', 'cake'], 'cake')` is `3` |
+| `list_positions`, `array_positions` | The places of every matching item, counted from 1, as a list.<br/>`list_positions(['tea', 'cake', 'tea'], 'tea')` is `[1, 3]` |
+| `list_product`, `array_product` | The product of the numbers, leaving out NULLs, or NULL for a list with no items.<br/>`list_product([2, NULL, 4])` is `8.0` |
+| `list_push_back`, `array_append`, `array_push_back`, `list_append` | The list with the value added at the end.<br/>`list_push_back(['tea', 'cake'], 'milk')` is `["tea", "cake", "milk"]` |
+| `list_push_front`, `list_prepend`, `array_prepend` | The list with the value added at the front.<br/>`list_push_front('milk', ['tea', 'cake'])` is `["milk", "tea", "cake"]` |
+| `list_reduce`, `reduce`, `array_reduce` | Folds the items into one value, passing the running result and each item to the lambda, from the start value when one is given.<br/>`list_reduce([1, 2, 3], (a, b) -> a * b)` is `6` |
+| `list_remove_all`, `list_remove`, `array_remove`, `array_remove_all` | The list with every item equal to the value taken out.<br/>`list_remove_all(['tea', 'coffee', 'tea'], 'tea')` is `["coffee"]` |
+| `list_remove_n`, `array_remove_n` | The list with the first `max` items equal to the value taken out.<br/>`list_remove_n(['tea', 'coffee', 'tea'], 'tea', 1)` is `["coffee", "tea"]` |
+| `list_repeat`, `array_repeat` | A list of the element repeated `count` times, empty when `count` is 0.<br/>`list_repeat('tea', 3)` is `["tea", "tea", "tea"]` |
+| `list_replace_all`, `list_replace`, `array_replace`, `array_replace_all` | The list with every item equal to `from` changed to `to`.<br/>`list_replace_all(['tea', 'coffee', 'tea'], 'tea', 'milk')` is `["milk", "coffee", "milk"]` |
+| `list_replace_n`, `array_replace_n` | The list with the first `max` items equal to `from` changed to `to`.<br/>`list_replace_n(['tea', 'coffee', 'tea'], 'tea', 'milk', 1)` is `["milk", "coffee", "tea"]` |
+| `list_resize`, `array_resize` | The list cut or padded at the end to `size` items, padding with NULL unless a `value` is given.<br/>`list_resize(['tea', 'coffee'], 3, 'milk')` is `["tea", "coffee", "milk"]` |
+| `list_reverse`, `array_reverse` | The items in reverse order.<br/>`list_reverse(['tea', 'coffee', 'cake'])` is `["cake", "coffee", "tea"]` |
+| `list_reverse_sort`, `array_reverse_sort` | The items sorted largest first.<br/>`list_reverse_sort(['tea', 'cake', 'milk'])` is `["tea", "milk", "cake"]` |
+| `list_select`, `array_select` | The items at the given positions, counted from 1, with NULL where a position is outside the list.<br/>`list_select(['tea', 'coffee', 'cake'], [3, 1, 7])` is `["cake", "tea", null]` |
+| `list_sem` | The standard error of the average, from the population spread: how far the average is likely to be off.<br/>`list_sem([1, 2, 3, 4])` is `0.5590169943749475` |
+| `list_skewness` | How lopsided the numbers are: 0 when even on both sides, positive when a long tail runs high.<br/>`list_skewness([1, 2, 3, 10])` is `1.763632614803888` |
+| `list_slice`, `array_slice` | The items from position `begin` to position `end`, both counted from 1 and included, or from the end when negative.<br/>`list_slice(['tea', 'coffee', 'cake', 'milk'], 2, 3)` is `["coffee", "cake"]` |
+| `list_sort`, `array_sort` | The items sorted smallest first, with NULLs last, unless a second argument says otherwise.<br/>`list_sort([3, 1, 2])` is `[1, 2, 3]` |
+| `list_stddev_pop` | The population standard deviation of the numbers, the square root of the population variance.<br/>`list_stddev_pop([1, 2, 3])` is `0.816496580927726` |
+| `list_stddev_samp` | The sample standard deviation of the numbers, the square root of the sample variance.<br/>`list_stddev_samp([1, 2, 3])` is `1.0` |
+| `list_string_agg` | Joins the text items with commas, leaving out NULLs, or gives NULL for a list with no items.<br/>`list_string_agg(['tea', NULL, 'cake'])` is `tea,cake` |
+| `list_sum`, `array_sum` | The total of the numbers, leaving out NULLs, or NULL for a list with no items.<br/>`list_sum([1.5, 2.25])` is `3.75` |
+| `list_transform`, `array_transform` | Each item changed by the lambda, as a list of the same length.<br/>`list_transform(['tea', 'cake'], x -> upper(x))` is `["TEA", "CAKE"]` |
+| `list_union`, `array_union` | Every item that either list holds, with repeats removed.<br/>`list_union(['tea', 'cake'], ['cake', 'milk'])` is `["tea", "cake", "milk"]` |
+| `list_unique`, `array_unique` | How many different items the list holds, leaving out NULLs.<br/>`list_unique(['tea', 'tea', 'cake'])` is `2` |
+| `list_value`, `list_pack`, `array_value` | A list of the arguments, in order.<br/>`list_value('tea', 'cake')` is `["tea", "cake"]` |
+| `list_var_pop` | The population variance of the numbers, dividing by the count.<br/>`list_var_pop([1, 2, 3])` is `0.6666666666666666` |
+| `list_var_samp` | The sample variance of the numbers, dividing by one less than the count.<br/>`list_var_samp([1, 2, 3])` is `1.0` |
+| `list_where`, `array_where` | The items whose matching mask item is true, in order, where a NULL in the mask counts as false.<br/>`list_where(['tea', 'coffee', 'cake'], [true, false, true])` is `["tea", "cake"]` |
+| `list_zip`, `array_zip` | The items of several lists paired up by position as a list of structs, with NULL where a list runs short.<br/>`list_zip([1, 2], ['a', 'b'])` is `[{"1": 1, "2": "a"}, {"1": 2, "2": "b"}]` |
+| `make_array`, `make_list` | A list of the values given, in the order given.<br/>`make_array(1, 2, 3)` is `[1, 2, 3]` |
+| `range` | The whole numbers from start up to but not including stop, stepping by step, and empty when start is at or above stop.<br/>`range(0, 10, 4)` is `[0, 4, 8]` |
+| `shuffle` | The list with its items in a random order.<br/>`shuffle([1, 2, 3, 4])` gives a different order each time |
+| `size` | How many items a list or map holds, or NULL when it is NULL.<br/>`size([1, 2])` is `2` |
+| `slice` | The items of a list from a start position for a count, counting from 1, and a negative start counts from the end.<br/>`slice(['a', 'b', 'c'], 2, 5)` is `["b", "c"]` |
+| `split`, `str_split`, `string_split` | The text cut at each copy of the delimiter, as a list of pieces. The delimiter is plain text, not a pattern.<br/>`split('a,b', ',')` is `["a", "b"]` |
+| `str_split_regex`, `string_split_regex` | The text cut at each match of the pattern, as a list, keeping a trailing empty piece.<br/>`str_split_regex('a1b2', '[0-9]')` is `["a", "b", ""]` |
+| `string_to_array`, `string_to_list` | The text cut at each copy of the delimiter, as a list of pieces. The delimiter is plain text, not a pattern.<br/>`string_to_array('a,b,c', ',')` is `["a", "b", "c"]` |
+| `trim_array` | The list with its last `n` items removed.<br/>`trim_array([1, 2, 3], 1)` is `[1, 2]` |
+{/* /functions:lists */}
+
+## Maps and structs
+
+A map is written `MAP {'tea': 2.5}` and a struct `{'item': 'tea', 'price': 2.5}`.
+
+{/* functions:maps_and_structs */}
+| Function | What it gives, and an example |
+|---|---|
+| `element_at` | The value stored under a key in a map, as a list holding that one value, or an empty list when the key is missing.<br/>`element_at(MAP {'tea': 2.5, 'cake': 6.0}, 'cake')` is `["6.0"]` |
+| `get_field` | The value of one field of a struct or map, found by its name, and NULL when the struct is NULL.<br/>`get_field({'item': 'tea', 'price': 2.5}, 'price')` is `2.5` |
+| `map` | A map pairing each key with the value at the same place in the two lists, and a key may not repeat.<br/>`map(['tea', 'coffee'], [2.5, 4.0])` is `{"tea": "2.5", "coffee": "4.0"}` |
+| `map_concat` | One map with the entries of all the maps, where a later map's value wins for a repeated key.<br/>`map_concat(MAP {'a': 1}, MAP {'a': 2})` is `{"a": 2}` |
+| `map_contains` | Whether the map holds the key, as true or false.<br/>`map_contains(MAP {'tea': 1, 'cake': 2}, 'tea')` is `true` |
+| `map_contains_entry` | Whether the map holds the key with exactly that value, as true or false.<br/>`map_contains_entry(MAP {'tea': 1}, 'tea', 2)` is `false` |
+| `map_contains_value` | Whether any entry of the map holds the value, as true or false.<br/>`map_contains_value(MAP {'tea': 1, 'cake': 2}, 2)` is `true` |
+| `map_entries` | A list of the map's entries, each a struct with a key and a value.<br/>`map_entries(MAP {'tea': 1})` is `[{"key": "tea", "value": 1}]` |
+| `map_extract` | A list holding the value for the key, or an empty list when the key is missing.<br/>`map_extract(MAP {'tea': 1, 'cake': 2}, 'cake')` is `[2]` |
+| `map_extract_value` | The value for the key, or NULL when the map does not hold the key.<br/>`map_extract_value(MAP {'tea': 1, 'cake': 2}, 'cake')` is `2` |
+| `map_from_arrays` | A map from a list of keys and a list of values, paired by position, which must be the same length.<br/>`map_from_arrays(['tea', 'cake'], [2.5, 6.0])` is `{"tea": "2.5", "cake": "6.0"}` |
+| `map_from_entries` | A map from a list of key and value pairs, each written as a row of two.<br/>`map_from_entries([('tea', 2.5), ('cake', 6.0)])` is `{"tea": "2.5", "cake": "6.0"}` |
+| `map_keys` | A list of the keys in the map, in order.<br/>`map_keys(MAP {'tea': 1, 'cake': 2})` is `["tea", "cake"]` |
+| `map_values` | A list of the values in the map, in the same order as the keys.<br/>`map_values(MAP {'tea': 1, 'cake': 2})` is `[1, 2]` |
+| `named_struct` | A struct with the given field names and values, passed as name then value pairs.<br/>`named_struct('city', 'London', 'n', 2)` is `{"city": "London", "n": 2}` |
+| `row` | A struct of the values given, with fields named c0, c1 and so on.<br/>`row('tea', 2.5)` is `{"c0": "tea", "c1": "2.5"}` |
+| `str_to_map` | A map made by cutting the text into pairs at the first delimiter, then each pair into key and value at the second.<br/>`str_to_map('a:1,b:2', ',', ':')` is `{"a": "1", "b": "2"}` |
+| `struct` | A struct with one field for each value, named c0, c1 and so on unless you name them with AS.<br/>`struct('tea', 2.5)` is `{"c0": "tea", "c1": "2.5"}` |
+| `struct_concat` | One struct with the fields of all the structs, where a field name in two of them is an error.<br/>`struct_concat(struct_pack(item := 'tea'), struct_pack(price := 2.5))` is `{"item": "tea", "price": "2.5"}` |
+| `struct_contains` | Whether any field of the struct holds the value, as true or false.<br/>`struct_contains(struct_pack(item := 'tea', price := 2.5), 'tea')` is `true` |
+| `struct_extract` | The value of the named field, or an error when the struct has no such field.<br/>`struct_extract(struct_pack(item := 'tea', price := 2.5), 'price')` is `2.5` |
+| `struct_extract_at` | The value of the field at position `n`, counted from 1.<br/>`struct_extract_at(struct_pack(item := 'tea', price := 2.5), 2)` is `2.5` |
+| `struct_has` | Whether a field holds the value, as true or false. It checks the values, not the field names.<br/>`struct_has(struct_pack(item := 'tea', price := 2.5), 'tea')` is `true` |
+| `struct_indexof`, `struct_position` | The position, counted from 1, of the first field that holds the value, or NULL when none does.<br/>`struct_indexof(struct_pack(item := 'tea', price := 2.5), 2.5)` is `2` |
+| `struct_insert` | The struct with a new field added at the end, named and set by the arguments.<br/>`struct_insert(struct_pack(item := 'tea'), price := 2.5)` is `{"item": "tea", "price": "2.5"}` |
+| `struct_keys` | The field names of the struct, in order, as a list.<br/>`struct_keys(struct_pack(item := 'tea', price := 2.5))` is `["item", "price"]` |
+| `struct_pack` | A struct from named arguments, with one field for each `name := value`.<br/>`struct_pack(item := 'tea', price := 2.5)` is `{"item": "tea", "price": "2.5"}` |
+| `struct_update` | The struct with the named fields set to the new values, the other fields kept.<br/>`struct_update(struct_pack(item := 'tea', price := 2.5), price := 3.0)` is `{"item": "tea", "price": "3.0"}` |
+| `struct_values` | The values of the struct in order, as a struct with fields named 1, 2 and so on.<br/>`struct_values(struct_pack(item := 'tea', price := 2.5))` is `{"1": "tea", "2": "2.5"}` |
+{/* /functions:maps_and_structs */}
+
+## JSON
+
+JSON is text here, so these take a `JSON` column or any text. [JSON](/pondra/sql/functions/#json) shows them at work, with the operators `->` and `->>`.
+
+{/* functions:json */}
+| Function | What it gives, and an example |
+|---|---|
+| `array_to_json` | The array as JSON text, with its items in the same order.<br/>`array_to_json(['tea', 'cake'])` is `["tea","cake"]` |
+| `from_json` | The JSON text read again, with each field given the SQL type named in the second argument, such as `{"a":"INT"}`.<br/>`from_json('{"a":"5"}', '{"a":"BIGINT"}')` is `{"a": 5}` |
+| `from_json_strict` | The same as from_json, but a value that does not fit its type is an error, not a NULL.<br/>`from_json_strict('{"a":"5"}', '{"a":"BIGINT"}')` is `{"a": 5}` |
+| `json` | The text checked and kept as JSON. Text that is not JSON is an error.<br/>`json('{"a":1}')` is `{"a":1}` |
+| `json_array` | A JSON array made from the values given, where a NULL becomes the JSON null.<br/>`json_array(1, 'x', NULL)` is `[1,"x",null]` |
+| `json_array_element`, `jsonb_array_element` | The item at a position in a JSON array as JSON text, counted from 0, or from the end when negative.<br/>`json_array_element('[10,20,30]', -1)` is `30` |
+| `json_array_length`, `jsonb_array_length` | The number of items in a JSON array. An object or a plain value is an error.<br/>`json_array_length('[1,2,3]')` is `3` |
+| `json_as_text` | The value at a key of a JSON object as text, with a nested array or object kept as its JSON text.<br/>`json_as_text('{"a":[1,2]}', 'a')` is `[1,2]` |
+| `json_build_array` | A JSON array built from the values given, with a NULL written as the JSON null.<br/>`json_build_array(1, 'tea', NULL)` is `[1, "tea", null]` |
+| `json_build_object` | A JSON object built from alternating key and value arguments, with each value kept as its SQL type.<br/>`json_build_object('city', 'London', 'pounds', 4.5)` is `{"city" : "London", "pounds" : 4.5}` |
+| `json_contains` | Whether a JSON object has the key, or an array the position, counted from 0.<br/>`json_contains('{"drink":"tea"}', 'drink')` is `true` |
+| `json_deep_merge` | The second JSON object merged into the first, nested objects too. A list in the second replaces the first's.<br/>`json_deep_merge('{"a":{"x":1}}', '{"a":{"y":2}}')` is `{"a":{"x":1,"y":2}}` |
+| `json_exists` | Whether a JSON path, such as $.a[1], finds a value in the JSON text.<br/>`json_exists('{"a":[1,2]}', '$.a[1]')` is `true` |
+| `json_extract` | The value at a JSON path as JSON text, so a string keeps its quotes, or NULL when the path is not there.<br/>`json_extract('{"drink":"tea"}', '$.drink')` is `"tea"` |
+| `json_extract_path` | The value at a path of keys or positions, one per argument, as JSON text, so a string keeps its quotes.<br/>`json_extract_path('{"a":"x"}', 'a')` is `"x"` |
+| `json_extract_path_text`, `jsonb_extract_path_text` | The value at a path of keys or positions as plain text, with a string's quotes removed.<br/>`json_extract_path_text('{"a":{"b":"tea"}}', 'a', 'b')` is `tea` |
+| `json_extract_string` | The text at a JSON path, such as $.drink, with a string's quotes removed, NULL when the path is missing.<br/>`json_extract_string('{"drink":"tea"}', '$.drink')` is `tea` |
+| `json_get` | The value at a key or a position as text, with an array or object shown as JSON.<br/>`json_get('[10,20]', 1)` is `20` |
+| `json_get_array` | The items of the JSON array at a key, each as JSON text, or NULL when the value is not an array.<br/>`json_get_array('{"tags":["tea","cake"]}', 'tags')` is `["\"tea\"", "\"cake\""]` |
+| `json_get_bool` | The true or false at a key, or NULL when the value is not a boolean.<br/>`json_get_bool('{"open":true}', 'open')` is `true` |
+| `json_get_float` | The number at a key as a decimal, or NULL when the value is not a number.<br/>`json_get_float('{"price":2.5}', 'price')` is `2.5` |
+| `json_get_int` | The whole number at a key, read from a number or from text such as `"5"`, or NULL when it is neither.<br/>`json_get_int('{"qty":"5"}', 'qty')` is `5` |
+| `json_get_json` | The value at a key as JSON text, so a string keeps its quotes.<br/>`json_get_json('{"a":"x"}', 'a')` is `"x"` |
+| `json_get_str` | The text at a key without its quotes, or NULL when the value is not a string.<br/>`json_get_str('{"drink":"tea"}', 'drink')` is `tea` |
+| `json_insert` | Adds a value at a JSON path only where nothing is yet, so an existing value stays.<br/>`json_insert('{"a":1}', '$.b', 2)` is `{"a":1,"b":2}` |
+| `json_keys` | The keys of a JSON object as a JSON array of text, in the order they were written.<br/>`json_keys('{"b":1,"a":2}')` is `["b", "a"]` |
+| `json_length`, `json_len` | The number of keys in an object or items in an array, NULL for a plain value such as a string.<br/>`json_length('[1,2,3]')` is `3` |
+| `json_merge_patch` | Merges the second JSON object into the first, and a null in the second removes that key.<br/>`json_merge_patch('{"a":1,"b":2}', '{"b":null}')` is `{"a":1}` |
+| `json_normalize` | The JSON text written in its shortest form, with the spaces removed.<br/>`json_normalize('{ "a" : [ 1 , 2 ] }')` is `{"a":[1,2]}` |
+| `json_object` | A JSON object from alternating key and value arguments, with each value kept as its SQL type.<br/>`json_object('a', 1, 'b', 'x')` is `{"a":1,"b":"x"}` |
+| `json_object_field`, `jsonb_object_field` | The value at a key of a JSON object as JSON text, or NULL when the key is missing.<br/>`json_object_field('{"a":"x"}', 'a')` is `"x"` |
+| `json_pretty`, `jsonb_pretty` | The JSON text laid out over several lines, indented four spaces.<br/>`json_pretty('{"a":1}')` is `{ "a": 1 }` |
+| `json_quote` | The text as a JSON string, in double quotes, with any quotes inside it escaped.<br/>`json_quote('tea')` is `"tea"` |
+| `json_remove` | The JSON without the value at a path. A path that is not there changes nothing.<br/>`json_remove('{"a":1,"b":2}', '$.a')` is `{"b":2}` |
+| `json_replace` | Changes the value at a JSON path only where that path already exists.<br/>`json_replace('{"a":1}', '$.a', 5)` is `{"a":5}` |
+| `json_set` | Sets the value at a JSON path, adding the key when it is missing.<br/>`json_set('{"a":1}', '$.b', 2)` is `{"a":1,"b":2}` |
+| `json_strip_nulls` | The JSON without the keys whose value is null, at every depth. Nulls inside an array stay.<br/>`json_strip_nulls('{"a":null,"b":1}')` is `{"b":1}` |
+| `json_structure` | The shape of a JSON value, with each field's SQL type in its place, such as UBIGINT for a whole number.<br/>`json_structure('{"a":1}')` is `{"a":"UBIGINT"}` |
+| `json_transform` | The JSON read into the SQL types named in the second argument, with NULL for a value that does not fit.<br/>`json_transform('{"a":"5"}', '{"a":"BIGINT"}')` is `{"a": 5}` |
+| `json_transform_strict` | The same as json_transform, but a value that does not fit its type is an error.<br/>`json_transform_strict('{"a":"5"}', '{"a":"BIGINT"}')` is `{"a": 5}` |
+| `json_tuple` | Several values of a JSON object at once, one per key given, returned as the fields c0, c1 and so on, as text.<br/>`json_tuple('{"a":1,"b":"x"}', 'a', 'b')` is `{"c0": "1", "c1": "x"}` |
+| `json_type` | The SQL type a JSON value reads as, such as UBIGINT for 1, VARCHAR for text, or ARRAY for an array.<br/>`json_type('[1,2]')` is `ARRAY` |
+| `json_typeof`, `jsonb_typeof` | The JSON kind of a value in lowercase: object, array, string, number, boolean or null.<br/>`json_typeof('[1,2]')` is `array` |
+| `json_valid` | Whether the text is well-formed JSON. Broken text gives false, not an error.<br/>`json_valid('{bad')` is `false` |
+| `json_value` | The value at a JSON path as text: a string without its quotes, a number as its digits, an array as JSON.<br/>`json_value('{"a":"x"}', '$.a')` is `x` |
+| `jsonb_array_element_text` | The item at a position in a JSON array as text, counted from 0, or NULL when that item is null.<br/>`jsonb_array_element_text('["tea",1]', 0)` is `tea` |
+| `jsonb_build_array` | A JSON array built from the values given, with a NULL written as the JSON null.<br/>`jsonb_build_array(1, 'tea', NULL)` is `[1, "tea", null]` |
+| `jsonb_build_object` | A JSON object built from alternating key and value arguments, with a space after each colon and comma.<br/>`jsonb_build_object('city', 'London', 'pounds', 4.5)` is `{"city": "London", "pounds": 4.5}` |
+| `jsonb_concat` | Two JSON objects joined into one. Where both have a key, the second one wins.<br/>`jsonb_concat('{"a":1}', '{"a":2,"c":3}')` is `{"a": 2, "c": 3}` |
+| `jsonb_contained` | Whether the first JSON value is contained in the second, so every key and value of the first is there.<br/>`jsonb_contained('{"a":1}', '{"a":1,"b":2}')` is `true` |
+| `jsonb_contains` | Whether the first JSON value contains the second, such as an object with a key and value that match.<br/>`jsonb_contains('{"a":1,"b":2}', '{"a":1}')` is `true` |
+| `jsonb_delete` | Removes a key from a JSON object, or the item at a position from an array, and keeps the rest.<br/>`jsonb_delete('[1,2,3]', 1)` is `[1, 3]` |
+| `jsonb_delete_path` | Removes the value at a path given as an array of keys, such as `{a,b}`, and keeps the rest.<br/>`jsonb_delete_path('{"a":{"b":1,"c":2}}', '{a,b}')` is `{"a": {"c": 2}}` |
+| `jsonb_exists` | Whether a JSON object has this key at its top level.<br/>`jsonb_exists('{"a":1}', 'a')` is `true` |
+| `jsonb_exists_all` | Whether a JSON object has every key in the array given.<br/>`jsonb_exists_all('{"a":1,"b":2}', ['a', 'b'])` is `true` |
+| `jsonb_exists_any` | Whether a JSON object has at least one of the keys in the array given.<br/>`jsonb_exists_any('{"a":1}', ['b', 'a'])` is `true` |
+| `jsonb_extract_path` | The value at a path of keys, one per argument, as JSON text with a space after each colon and comma.<br/>`jsonb_extract_path('{"a":{"b":1}}', 'a')` is `{"b": 1}` |
+| `jsonb_insert` | Inserts a value into a JSON array at a position, before the item already there.<br/>`jsonb_insert('{"a":[1,2]}', '{a,1}', '9')` is `{"a": [1, 9, 2]}` |
+| `jsonb_object` | A JSON object from an array of keys and an array of values, or from one array of alternating keys and values.<br/>`jsonb_object(['a', 'b'], ['1', '2'])` is `{"a": "1", "b": "2"}` |
+| `jsonb_set` | Sets the value at a path of keys, and changes nothing when the parent of that key is missing.<br/>`jsonb_set('{"a":1}', '{b}', '2')` is `{"a": 1, "b": 2}` |
+| `jsonb_strip_nulls` | The same as json_strip_nulls, but the JSON it returns has a space after each colon and comma.<br/>`jsonb_strip_nulls('{"a":null,"b":1}')` is `{"b": 1}` |
+| `row_to_json` | The fields of a row as a JSON object, named c0, c1 and so on.<br/>`row_to_json(row('tea', 3))` is `{"c0":"tea","c1":3}` |
+| `to_json`, `to_jsonb` | The SQL value as JSON text: text gets quotes, a number stays bare, and NULL gives NULL.<br/>`to_json('tea')` is `"tea"` |
+{/* /functions:json */}
+
+## Binary data and hashes
+
+Bytes are shown as hex digits.
+
+{/* functions:binary_data_and_hashes */}
+| Function | What it gives, and an example |
+|---|---|
+| `base64` | The bytes of the text written as base64, a plain-letter form of binary data.<br/>`base64('tea')` is `dGVh` |
+| `convert_from` | The bytes read back as text in the encoding named, such as 'UTF8'.<br/>`convert_from(convert_to('tea', 'UTF8'), 'UTF8')` is `tea` |
+| `convert_to` | The text as its bytes in the encoding named, shown as hex digits: 'tea' in UTF8 is 746561.<br/>`convert_to('tea', 'UTF8')` is `746561` |
+| `crc32` | A 32-bit checksum of the text as one unsigned number, the same value zlib gives.<br/>`crc32('tea')` is `2391201714` |
+| `decode` | The bytes that a text in base64, hex or escape form stands for, shown as hex digits.<br/>`decode('dGVh', 'base64')` is `746561` |
+| `digest` | A hash of the text under the named algorithm, such as sha256, shown as hex digits.<br/>`digest('tea', 'sha256')` is `a9f74d1ec36ebdeb2da3f6e5868090cd2a2d20b3dcca7b62f60304b1d3d9ef42` |
+| `encode` | The bytes of the text written in base64, hex or escape form, the reverse of decode.<br/>`encode('tea', 'base64')` is `dGVh` |
+| `from_base64` | The bytes that a base64 text stands for, shown as hex digits. Text that is not base64 is an error.<br/>`from_base64('dGVh')` is `746561` |
+| `from_binary` | The bytes of a binary number written with 0 and 1 digits, shown in hex: '1010' is 0a.<br/>`from_binary('1010')` is `0a` |
+| `from_hex` | The bytes that the hex digits stand for, shown again as hex digits.<br/>`from_hex('7465')` is `7465` |
+| `gen_random_bytes` | The number of random bytes asked for, shown as hex digits, as used for keys and salts.<br/>`gen_random_bytes(4)` gives a new value each time |
+| `get_bit` | One bit of the bytes, 0 or 1, where bit 0 is the lowest bit of the first byte.<br/>`get_bit('tea'::bytea, 2)` is `1` |
+| `get_byte` | The byte at the position, a number from 0 to 255, counted from 0 at the first byte.<br/>`get_byte('tea'::bytea, 0)` is `116` |
+| `hex` | The hex digits of a number, in capitals, or of the bytes of a text.<br/>`hex(255)` is `FF` |
+| `hmac` | The keyed hash of the data, as hex digits, for the key given and the hash named such as 'sha256'.<br/>`hmac('tea', 'secret', 'sha256')` is `7d8d22cd82a0539aeb6d0f83ebb5f28b61a4d9454551d16cc1da0b0aa04229c5` |
+| `is_valid_utf8` | Whether the bytes are valid UTF-8 text, so false for bytes that cannot be read as letters.<br/>`is_valid_utf8(from_hex('ff'))` is `false` |
+| `make_valid_utf8` | The bytes with each invalid UTF-8 part replaced by the replacement character, so the result reads as text.<br/>`make_valid_utf8(from_hex('74ff'))` is `t�` |
+| `md5` | The MD5 hash of the text as 32 hex digits. The same text always gives the same hash.<br/>`md5('tea')` is `7239ea2b5dc943f61f3c0a0276c20974` |
+| `md5_number_lower` | The last 8 bytes of the text's MD5 hash, read as one unsigned number in little-endian order.<br/>`md5_number_lower('tea')` is `8361427995286191135` |
+| `md5_number_upper` | The first 8 bytes of the text's MD5 hash, read as one unsigned number in little-endian order.<br/>`md5_number_upper('tea')` is `17745248358775798130` |
+| `sha1`, `sha` | The SHA-1 hash of the text, as 40 hex digits.<br/>`sha1('tea')` is `75490f32c06a50051804339453d3fe2f0cd5564b` |
+| `sha2` | The SHA-2 hash of the text for the bit length given (224, 256, 384 or 512), as hex digits.<br/>`sha2('tea', 256)` is `a9f74d1ec36ebdeb2da3f6e5868090cd2a2d20b3dcca7b62f60304b1d3d9ef42` |
+| `sha224` | The SHA-224 hash of the text, 28 bytes, shown as hex digits.<br/>`sha224('tea')` is `ab2f614346b6ca34caf73da3b89fdf3988f06f87e9e990f7d51180d7` |
+| `sha256` | The SHA-256 hash of the text, 32 bytes, shown as hex digits.<br/>`sha256('tea')` is `a9f74d1ec36ebdeb2da3f6e5868090cd2a2d20b3dcca7b62f60304b1d3d9ef42` |
+| `sha384` | The SHA-384 hash of the text, 48 bytes long.<br/>`length(sha384('tea'))` is `48` |
+| `sha512` | The SHA-512 hash of the text, 64 bytes long.<br/>`length(sha512('tea'))` is `64` |
+| `to_base64` | The text written as base64 letters, a form that carries any bytes as plain text.<br/>`to_base64('tea')` is `dGVh` |
+| `to_binary` | The number written in binary digits, or the bytes of a text written as 0 and 1 digits.<br/>`to_binary(12)` is `1100` |
+| `unbase64` | The bytes that a base64 text stands for, shown as hex digits.<br/>`unbase64('dGVh')` is `746561` |
+| `unbin` | The bytes that a text of 0 and 1 digits stands for, read as one binary number and cut into whole bytes.<br/>`hex(unbin('11111111'))` is `FF` |
+| `unhex` | The bytes that a string of hex digits stands for, two digits to each byte.<br/>`unhex('6d6f6f6e')` is `6d6f6f6e` |
+| `xxhash64` | A 64-bit number that fingerprints the text: the same text always gives the same number.<br/>`xxhash64('tea')` is `7087775321671827707` |
+{/* /functions:binary_data_and_hashes */}
+
+## Files and paths
+
+{/* functions:files_and_paths */}
+| Function | What it gives, and an example |
+|---|---|
+| `hive_partition_component` | A folder name in a table's partitioned path, as name=value, with symbols written as %-codes.<br/>`hive_partition_component('city', 'New York')` is `city=New%20York` |
+| `parse_dirname` | The first part of a path, so `path/to/file.csv` gives `path`, and a leading slash gives `/`.<br/>`parse_dirname('path/to/file.csv')` is `path` |
+| `parse_dirpath` | The folder part of a path, without the file name, or an empty text when the path has no folder.<br/>`parse_dirpath('/a/b/c.txt')` is `/a/b` |
+| `parse_filename` | The file name at the end of a path, without its folder.<br/>`parse_filename('/a/b/c.txt')` is `c.txt` |
+| `parse_path` | The parts of a path as a list, with a leading / as its own part when the path is absolute.<br/>`parse_path('/a/b/c.txt')` is `["/", "a", "b", "c.txt"]` |
+| `path_join` | The path made by joining the parts with one slash between each pair, so a trailing slash is not doubled.<br/>`path_join('/a/', 'b')` is `/a/b` |
+{/* /functions:files_and_paths */}
+
+## Vectors
+
+A vector is a list of numbers. [Search by meaning](/pondra/sql/functions/#vectors) shows them at work.
+
+{/* functions:vectors */}
+| Function | What it gives, and an example |
+|---|---|
+| `array_add`, `list_add` | The item-by-item sum of two lists of numbers, as decimals.<br/>`array_add([1, 2], [10, 20])` is `[11.0, 22.0]` |
+| `array_cosine_distance`, `list_cosine_distance` | One minus the cosine similarity: 0 for vectors that point the same way, 1 at right angles.<br/>`array_cosine_distance([1.0, 0.0], [0.0, 1.0])` is `1.0` |
+| `array_cosine_similarity`, `list_cosine_similarity` | How alike two vectors point: 1 for the same way, 0 at right angles, -1 for opposite ways.<br/>`array_cosine_similarity([1.0, 0.0], [0.0, 1.0])` is `0.0` |
+| `array_cross_product` | The vector at right angles to both of two 3-item vectors: their cross product.<br/>`array_cross_product([1, 0, 0], [0, 1, 0])` is `[0.0, 0.0, 1.0]` |
+| `cosine_distance` | How far apart two vectors point, from 0 for the same direction to 1 at right angles.<br/>`cosine_distance([1.0, 0.0], [0.0, 1.0])` is `1.0` |
+| `cosine_similarity` | How alike two vectors point: 1 for the same way, 0 at right angles, -1 for opposite ways.<br/>`cosine_similarity([1.0, 0.0], [1.0, 1.0])` is `0.7071067811865475` |
+| `dot_product`, `inner_product` | The products of the matching numbers of two vectors, added up.<br/>`dot_product([1.0, 2.0], [3.0, 4.0])` is `11.0` |
+| `l2_distance` | The straight-line distance between two vectors of the same length.<br/>`l2_distance([3.0, 0.0], [0.0, 4.0])` is `5.0` |
+| `list_distance`, `array_distance` | The straight-line distance between two vectors of the same length.<br/>`list_distance([1.0, 2.0], [4.0, 6.0])` is `5.0` |
+| `list_dot_product`, `list_inner_product`, `array_dot_product`, `array_inner_product` | The sum of the products of the matching numbers in two vectors.<br/>`list_dot_product([1.0, 2.0], [3.0, 4.0])` is `11.0` |
+| `list_negative_dot_product`, `list_negative_inner_product`, `array_negative_dot_product`, `array_negative_inner_product` | The dot product with its sign flipped, so a lower number means a closer match.<br/>`list_negative_dot_product([1.0, 2.0], [3.0, 4.0])` is `-11.0` |
+| `list_normalize`, `array_normalize` | The vector scaled to length 1, or NULL for a zero vector.<br/>`list_normalize([3.0, 4.0])` is `[0.6, 0.8]` |
+| `list_scale`, `array_scale` | Each number multiplied by the factor, with a NULL item kept as NULL.<br/>`list_scale([1.5, 2.0], 2)` is `[3.0, 4.0]` |
+| `list_subtract`, `array_subtract` | The difference of two vectors, number by number, with a NULL on either side giving NULL there.<br/>`list_subtract([5.0, 5.0], [1.0, 2.0])` is `[4.0, 3.0]` |
+{/* /functions:vectors */}
+
+## AI
+
+They call the model your node is set to: see [Models](/pondra/sql/functions/#models).
+
+{/* functions:ai */}
+| Function | What it gives, and an example |
+|---|---|
+| `ai_complete` | What a language model answers to the text. The model is the one the node is set to, or one you name.<br/>`ai_complete('Name a tea in one word')` gives the text the model gives |
+| `ai_embed` | The vector that a model makes of the text, to search by meaning.<br/>`ai_embed('green tea')` gives a list of numbers |
+{/* /functions:ai */}
+
+## Types and casts
+
+{/* functions:types_and_casts */}
+| Function | What it gives, and an example |
+|---|---|
+| `arrow_cast` | The value converted to the Arrow type named, such as 'Float64', and an error when the value cannot be converted.<br/>`arrow_cast(7, 'Float64')` is `7.0` |
+| `arrow_field` | A struct describing the value: its name, its Arrow data type, whether it can be NULL, and its metadata.<br/>`arrow_field(NULL)` is `{"name": "lit", "data_type": "Null", "nullable": true, "metadata": {}}` |
+| `arrow_metadata` | The metadata Arrow keeps on a value as a map, which is empty for a plain value, or the value of the key given.<br/>`arrow_metadata(7)` is `{}` |
+| `arrow_try_cast` | The value converted to the Arrow type named, or NULL when the conversion fails.<br/>`arrow_try_cast('tea', 'Int32')` is `NULL` |
+| `arrow_typeof` | The Arrow type name of a value: a plain 1.5 is Decimal128(2, 1), and 1.5::DOUBLE is Float64.<br/>`arrow_typeof(1.5)` is `Decimal128(2, 1)` |
+| `cast_to_type` | Converts the first value to the type of the second, and ignores the second's value.<br/>`cast_to_type('12', 1)` is `12` |
+| `pg_typeof` | The type of a value in Postgres's words, such as bigint for a whole number or text for text.<br/>`pg_typeof('tea')` is `text` |
+| `try_cast_to_type` | The first value cast to the type of the second, or NULL when the cast fails. Only the second value's type is used.<br/>`try_cast_to_type('tea', CAST(1 AS INT))` is `NULL` |
+| `typeof` | The type of a value as the engine names it, such as BIGINT, or DECIMAL(2,1) for 1.5.<br/>`typeof(1.5)` is `DECIMAL(2,1)` |
+| `with_metadata` | The value unchanged, with the key and value pairs attached to its field as Arrow metadata.<br/>`with_metadata('tea', 'k', 'v')` is `tea` |
+{/* /functions:types_and_casts */}
+
+## Choosing a value
+
+{/* functions:choosing_a_value */}
+| Function | What it gives, and an example |
+|---|---|
+| `coalesce` | The first of its values that is not NULL, or NULL when all of them are.<br/>`coalesce(NULL, 'tea', 'cake')` is `tea` |
+| `constant_or_null` | The first value, unless any of the others is NULL, and then NULL.<br/>`constant_or_null('tea', NULL)` is `NULL` |
+| `elt` | The text at the place given in a list of texts, counted from 1, and an error when the place is out of range.<br/>`elt(2, 'a', 'b')` is `b` |
+| `error` | Stops the query with the text given as its error message, and only when the query reaches it.<br/>`CASE WHEN 1 > 2 THEN error('stock is out') ELSE 'tea' END` is `tea` |
+| `greatest` | The largest of the values given, skipping NULLs, and NULL only when all of them are NULL.<br/>`greatest(2.5, NULL, 6.0)` is `6.0` |
+| `if` | The second value when the condition is true, otherwise the third.<br/>`if(1 > 2, 'tea', 'cake')` is `cake` |
+| `ifnull` | The first value, unless it is NULL, and then the second: a default for NULL.<br/>`ifnull(NULL, 2.5)` is `2.5` |
+| `least` | The smallest of the values, ignoring NULLs, and NULL only when every value is NULL.<br/>`least(3, NULL, 1)` is `1` |
+| `nullif` | NULL when the two values are equal, otherwise the first value.<br/>`nullif('tea', 'tea')` is `NULL` |
+| `nvl` | The second value when the first is NULL, otherwise the first.<br/>`nvl(NULL, 'coffee')` is `coffee` |
+| `nvl2` | The second value when the first is not NULL, otherwise the third.<br/>`nvl2(NULL, 'paid', 'due')` is `due` |
+{/* /functions:choosing_a_value */}
+
+## Unique ids
+
+{/* functions:unique_ids */}
+| Function | What it gives, and an example |
+|---|---|
+| `gen_random_uuid` | A random version 4 UUID, the standard 36-character id.<br/>`gen_random_uuid()` gives a new id each time |
+| `uuid`, `uuidv4`, `uuid_generate_v4` | A new random id in UUID version 4 form, different for each row.<br/>`uuid()` gives a new id each time |
+| `uuid_extract_timestamp` | The time a version 7 UUID was made, in UTC, read from its first 48 bits. Other versions are an error.<br/>`uuid_extract_timestamp('018f3c5e-7b2a-7c1d-8e9f-0a1b2c3d4e5f')` is `2024-05-03T02:52:55.978Z` |
+| `uuid_extract_version` | The version number inside a UUID: 4 for a random id, 7 for a time-ordered one.<br/>`uuid_extract_version(uuidv7())` is `7` |
+| `uuidv7` | A new id in UUID version 7 form, which sorts in the order it was made.<br/>`uuidv7()` gives a new id each time |
+{/* /functions:unique_ids */}
+
+## The session
+
+{/* functions:the_session */}
+| Function | What it gives, and an example |
+|---|---|
+| `current_database` | The name of the database that the query runs in.<br/>`current_database()` is `lake` |
+| `current_role` | The name of the role that the session runs as.<br/>`current_role` is `admin` |
+| `current_schema` | The schema where names without one are looked up: public, unless the session sets another.<br/>`current_schema()` is `public` |
+| `getvariable` | The value of the variable with the name given, or NULL when no variable has that name.<br/>`getvariable('tea')` is `NULL` |
+| `pg_sleep` | Pauses the session for that many seconds, then gives back nothing.<br/>`pg_sleep(0)` is `` |
+| `version` | The version of the SQL engine inside Pondra, Apache DataFusion, and the kind of machine it runs on.<br/>`version()` gives the version and the machine |
+{/* /functions:the_session */}
+
+## Tables
+
+These are read in `FROM`. The readers of files are on [their own page](/pondra/sql/functions/#files-outside-the-lake).
+
+{/* functions:tables */}
+| Function | What it gives, and an example |
+|---|---|
+| `generate_series` | Every whole number from start to stop, both included, counted up by the step, which is 1 when left out.<br/>`* FROM generate_series(1, 3)` is `1; 2; 3` |
+| `pg_partition_tree` | Lists the partitions of a partitioned table, one row each, and no rows for a table that is not partitioned.<br/>`* FROM pg_partition_tree('sales')` gives no rows |
+| `regexp_matches` | The groups of the first match as one row, or no row when nothing matches.<br/>`* FROM regexp_matches('a1b2', '([a-z])([0-9])')` is `["a", "1"]` |
+| `regexp_split_to_table` | One row for each piece of the text cut at each match of the pattern.<br/>`* FROM regexp_split_to_table('a,b', ',')` is `a; b` |
+{/* /functions:tables */}
+
+## Aggregates
+
+These examples read the table `sales`, over all its rows. With `GROUP BY` they give a row for each group.
+
+```sql
+-- Four sales, for the examples of this section and the next
+CREATE TABLE sales AS
+SELECT *
+FROM (VALUES
+  ('tea', 'North', 2.5::DOUBLE, 4::INT, DATE '2026-03-01'),
+  ('coffee', 'North', 4.0, 2, DATE '2026-03-01'),
+  ('tea', 'South', 2.5, 6, DATE '2026-03-02'),
+  ('cake', 'South', 6.0, 1, DATE '2026-03-03')
+) t(item, region, price, qty, sold_on);
+```
+
+{/* functions:aggregates */}
+| Function | What it gives, and an example |
+|---|---|
+| `any_value`, `arbitrary` | One non-NULL value from the group, with no rule for which one, or NULL when every value is NULL.<br/>`any_value(item)` is `tea` |
+| `approx_count_distinct`, `approx_distinct` | The number of distinct values: exact up to 256 values, and an estimate beyond that.<br/>`approx_count_distinct(item)` is `3` |
+| `approx_median` | The approximate median: exact for up to 1,024 values, and within 0.5% beyond that.<br/>`approx_median(price)` is `3.25` |
+| `approx_percentile_accumulate` | The percentile sketch of the values as binary data, to read with approx_percentile_estimate.<br/>`approx_percentile_accumulate(price) FILTER (WHERE item = 'cake')` is `01010000000000000000001840` |
+| `approx_percentile_combine` | Merges percentile sketches into one sketch, as binary data, skipping NULL sketches.<br/>`approx_percentile_estimate(approx_percentile_combine(X'01010000000000000000001840'), 0.5)` is `6.0` |
+| `approx_percentile_cont` | An approximate percentile of the values: exact up to 1,024 values, and within 0.5% beyond that.<br/>`approx_percentile_cont(0.9) WITHIN GROUP (ORDER BY qty)` is `5.4` |
+| `approx_percentile_cont_with_weight` | The approximate percentile of the values, where each value counts as many times as its weight.<br/>`approx_percentile_cont_with_weight(qty, 0.5) WITHIN GROUP (ORDER BY price)` is `2.5` |
+| `approx_percentile_estimate` | The approximate percentile of a sketch from approx_percentile_accumulate, at p from 0 to 1: the same as approx_percentile_cont.<br/>`approx_percentile_estimate(approx_percentile_accumulate(price), 0.5)` is `3.25` |
+| `approx_quantile` | The approximate percentile at the fraction given, the same as approx_percentile_cont.<br/>`approx_quantile(price, 0.5)` is `3.25` |
+| `approx_top_k` | The `k` most common values of the group as a list, most common first.<br/>`approx_top_k(item, 2)` is `["tea", "coffee"]` |
+| `arg_max`, `argmax`, `max_by`, `arg_max_nulls_last` | The first column's value in the row where the second column is largest, skipping rows where the second is NULL.<br/>`arg_max(item, price)` is `cake` |
+| `arg_max_null` | The first column's value in the row where the second is largest, even when that value is NULL.<br/>`arg_max_null(item, price)` is `cake` |
+| `arg_min`, `argmin`, `min_by`, `arg_min_nulls_last` | The first column's value in the row where the second column is smallest, skipping rows where the second is NULL.<br/>`arg_min(item, price)` is `tea` |
+| `arg_min_null` | The first column's value in the row where the second is smallest, even when that value is NULL.<br/>`arg_min_null(item, price)` is `tea` |
+| `array_agg` | The values of the group as a list, NULLs included, in the ORDER BY given when one is written.<br/>`array_agg(item ORDER BY price)` is `["tea", "tea", "coffee", "cake"]` |
+| `avg`, `mean`, `favg` | The average of the non-NULL values.<br/>`avg(price)` is `3.75` |
+| `bit_and` | The bits that every non-NULL integer in the group has set, as one integer.<br/>`bit_and(qty)` is `0` |
+| `bit_or` | The bits that any non-NULL integer in the group has set, as one integer.<br/>`bit_or(qty)` is `7` |
+| `bit_xor` | The bits that an odd number of non-NULL integers in the group have set, as one integer.<br/>`bit_xor(qty)` is `1` |
+| `bool_and` | True when every non-NULL value is true, false when any is false, and NULL when all are NULL.<br/>`bool_and(price > 3)` is `false` |
+| `bool_or` | True when any non-NULL value is true, false when none is, and NULL when all are NULL.<br/>`bool_or(price > 3)` is `true` |
+| `collect_set` | The distinct values of the group as a list, in no guaranteed order.<br/>`collect_set(item)` gives the three names, in any order |
+| `corr` | The correlation of two columns, from -1 when they move opposite to 1 when they move together.<br/>`corr(price, qty)` is `-0.8838562377437064` |
+| `count` | The number of rows where the value is not NULL, and count(*) counts every row.<br/>`count(qty)` is `4` |
+| `count_if`, `countif` | The number of rows where the condition is true.<br/>`count_if(price > 3)` is `2` |
+| `count_star` | The number of rows in the group, NULLs included, the same as count(*).<br/>`count_star()` is `4` |
+| `covar`, `covar_samp` | The sample covariance of two columns: positive when they rise together, negative when they move opposite.<br/>`covar(price, qty)` is `-3.25` |
+| `covar_pop` | The population covariance of two columns, dividing by the row count rather than one less.<br/>`covar_pop(price, qty)` is `-2.4375` |
+| `entropy` | The Shannon entropy of the values in bits: 0 when all are equal, more as they spread out.<br/>`entropy(qty)` is `2.0` |
+| `first` | The first value of the group in the order the rows come, which is not fixed without ORDER BY.<br/>`first(item)` is `tea` |
+| `first_value` | The first value of the group in the ORDER BY given, or any value when there is none.<br/>`first_value(item ORDER BY price)` is `tea` |
+| `geomean`, `geometric_mean` | The geometric mean: the nth root of the product of the n values.<br/>`geomean(price)` is `3.499635511580583` |
+| `group_concat` | Joins the non-NULL values into one text, separated by commas unless a second argument gives the separator.<br/>`group_concat(item)` is `tea,coffee,tea,cake` |
+| `grouping` | 1 on the total row that a ROLLUP sums over the column, and 0 on a row grouped by it.<br/>`(SELECT grouping(item) FROM sales GROUP BY ROLLUP(item) ORDER BY 1 DESC LIMIT 1)` is `1; 1; 1; 1` |
+| `histogram` | Counts the rows for each value, as a map from each value to its count.<br/>`histogram(item)` is `{"cake": 1, "coffee": 1, "tea": 2}` |
+| `histogram_exact` | Counts the rows for each listed value, with all other values counted under an empty key.<br/>`histogram_exact(item, ['tea', 'cake'])` is `{"tea": 2, "cake": 1, "": 1}` |
+| `hll_accumulate` | The distinct-count sketch of the values as binary data, to read with hll_estimate or merge with hll_combine.<br/>`hll_accumulate(item)` is `0147b2de8e3195b43e0313faeb254521b6caa713e686321cc1` |
+| `hll_combine` | Merges distinct-count sketches into one sketch, as binary data, skipping NULL sketches.<br/>`hll_estimate(hll_combine(X'0147b2de8e3195b43e0313faeb254521b6caa713e686321cc1'))` is `3` |
+| `hll_estimate` | The approximate count of distinct values in a sketch from hll_accumulate: exact up to 256 values, estimated beyond that.<br/>`hll_estimate(hll_accumulate(item))` is `3` |
+| `json_group_array` | The values of the group as a JSON array, as text.<br/>`json_group_array(item)` is `["tea","coffee","tea","cake"]` |
+| `json_group_object` | The key and value pairs of the group as a JSON object, as text, keeping a repeated key twice.<br/>`json_group_object(item, qty)` is `{"tea":4,"coffee":2,"tea":6,"cake":1}` |
+| `json_group_structure` | The data type of the group's values as JSON text, such as VARCHAR for text.<br/>`json_group_structure(item)` is `"VARCHAR"` |
+| `kahan_sum`, `sumkahan`, `fsum` | Adds the non-NULL values with Kahan compensation, so the float rounding error stays small.<br/>`kahan_sum(price)` is `15.0` |
+| `kurtosis` | The sample excess kurtosis: 0 for a bell curve, above 0 when the tails are heavier than a bell curve's.<br/>`kurtosis(price)` is `-0.0495867768595053` |
+| `kurtosis_pop` | The population excess kurtosis, dividing by the row count rather than one less.<br/>`kurtosis_pop(price)` is `-1.206611570247934` |
+| `last` | The last value of the group in the order the rows come, which is not fixed without ORDER BY.<br/>`last(item)` is `cake` |
+| `last_value` | The last value of the group in the ORDER BY given, or any value when there is none.<br/>`last_value(item ORDER BY price)` is `cake` |
+| `list`, `collect_list` | The values of the group as a list, NULLs included, in no guaranteed order.<br/>`list(item)` is `["tea", "coffee", "tea", "cake"]` |
+| `lttb` | Picks n points that best keep the shape of the series, as a list of x and y pairs.<br/>`lttb(price, qty, 2)` is `[{"x": 2.5, "y": 4.0}, {"x": 6.0, "y": 1.0}]` |
+| `mad` | The median absolute deviation: the median distance of each value from the median.<br/>`mad(price)` is `0.75` |
+| `max` | The largest non-NULL value of the group.<br/>`max(price)` is `6.0` |
+| `median` | The middle value of the group, halfway between the two middle values when the count is even.<br/>`median(price)` is `3.25` |
+| `min` | The smallest non-NULL value of the group.<br/>`min(price)` is `2.5` |
+| `mode` | The most common value of the group, the smallest one when several tie, and NULL when all are NULL.<br/>`mode(item)` is `tea` |
+| `nth_value` | The nth value of the group in the ORDER BY given, counting from 1.<br/>`nth_value(item, 3 ORDER BY price)` is `coffee` |
+| `percentile_cont` | The exact percentile of the values, interpolated between two values when needed.<br/>`percentile_cont(0.5) WITHIN GROUP (ORDER BY price)` is `3.25` |
+| `percentile_disc` | The percentile as one of the values, never a value between two: the first one that reaches the fraction.<br/>`percentile_disc(0.5) WITHIN GROUP (ORDER BY price)` is `2.5` |
+| `product` | The product of the non-NULL values, as a decimal number.<br/>`product(qty)` is `48.0` |
+| `quantile`, `quantile_disc` | The percentile as one of the values, never a value between two, the same as percentile_disc.<br/>`quantile(price, 0.5)` is `2.5` |
+| `quantile_cont` | The exact percentile of the values, interpolated between two values when needed, the same as percentile_cont.<br/>`quantile_cont(price, 0.5)` is `3.25` |
+| `regr_avgx` | The average of the second column over the rows where both columns are set.<br/>`regr_avgx(price, qty)` is `3.25` |
+| `regr_avgy` | The average of the first column over the rows where both columns are set.<br/>`regr_avgy(price, qty)` is `3.75` |
+| `regr_count` | The number of rows where both columns are set.<br/>`regr_count(price, qty)` is `4` |
+| `regr_intercept` | The intercept b of the least-squares line y = kx + b, with the first column as y and the second as x.<br/>`regr_intercept(price, qty)` is `5.898305084745763` |
+| `regr_r2` | How well the line fits, from 0 to 1: the square of the correlation of the two columns.<br/>`regr_r2(price, qty)` is `0.7812018489984592` |
+| `regr_slope` | The slope k of the least-squares line y = kx + b, with the first column as y and the second as x.<br/>`regr_slope(price, qty)` is `-0.6610169491525424` |
+| `regr_sxx` | The sum of squared distances of the second column from its average, over rows where both are set.<br/>`regr_sxx(price, qty)` is `14.75` |
+| `regr_sxy` | The sum of the products of each column's distance from its average, over rows where both are set.<br/>`regr_sxy(price, qty)` is `-9.75` |
+| `regr_syy` | The sum of squared distances of the first column from its average, over rows where both are set.<br/>`regr_syy(price, qty)` is `8.25` |
+| `reservoir_quantile` | An approximate percentile of the values, estimated from a sample of them.<br/>`reservoir_quantile(price, 0.5)` is `2.5` |
+| `sem` | The standard error of the mean: the population standard deviation divided by the square root of the row count.<br/>`sem(price)` is `0.7180703308172536` |
+| `skewness` | The skew of the values: 0 when symmetric, above 0 when the long tail is on the high side.<br/>`skewness(price)` is `1.0964048893736855` |
+| `stddev`, `stddev_samp` | The sample standard deviation: how far the values spread from their average.<br/>`stddev(price)` is `1.6583123951777` |
+| `stddev_pop` | The population standard deviation, dividing by the row count rather than one less.<br/>`stddev_pop(price)` is `1.4361406616345072` |
+| `string_agg`, `listagg` | Joins the values into one text with the separator between them, in ORDER BY order when one is given.<br/>`string_agg(item, ', ')` is `tea, coffee, tea, cake` |
+| `sum`, `sum_no_overflow` | The total of the non-NULL values, and an error when an integer total is too big for a bigint.<br/>`sum(price * qty)` is `39.0` |
+| `try_sum` | The total of the non-NULL values, or NULL instead of an error when an integer total overflows.<br/>`try_sum(qty)` is `13` |
+| `var_pop`, `var_population` | The population variance, dividing by the row count rather than one less.<br/>`var_pop(qty)` is `3.6875` |
+| `var_samp`, `var`, `var_sample`, `variance` | The sample variance: the spread around the average squared, dividing by one less than the row count.<br/>`var_samp(qty)` is `4.916666666666667` |
+| `weighted_avg`, `wavg` | The average of the first column weighted by the second column.<br/>`weighted_avg(price, qty)` is `3.0` |
+{/* /functions:aggregates */}
+
+## Windows
+
+These examples read `sales` in the order of the date and the item, so each gives four answers.
+
+{/* functions:windows */}
+| Function | What it gives, and an example |
+|---|---|
+| `cume_dist` | The share of rows at or before this row's value, from above 0 up to 1.<br/>`cume_dist() OVER (ORDER BY price)` is `0.75; 0.5; 0.5; 1.0` |
+| `dense_rank` | The rank of the row: ties share a rank, and the ranks after them do not skip.<br/>`dense_rank() OVER (ORDER BY price)` is `2; 1; 1; 3` |
+| `lag` | The value of the row before this one in the window's order, or NULL in the first row.<br/>`lag(price) OVER (ORDER BY price)` is `2.5; NULL; 2.5; 4.0` |
+| `lead` | The value of the row after this one in the window's order, or NULL in the last row.<br/>`lead(price) OVER (ORDER BY price)` is `6.0; 2.5; 4.0; NULL` |
+| `ntile` | Which of `n` buckets the row falls in, the buckets as equal as possible, numbered from 1.<br/>`ntile(2) OVER (ORDER BY price)` is `2; 1; 1; 2` |
+| `percent_rank` | The rank of the row as a fraction from 0 to 1: (rank - 1) divided by (rows - 1).<br/>`percent_rank() OVER (ORDER BY price)` is `0.6666666666666666; 0.0; 0.0; 1.0` |
+| `rank` | The rank of the row: ties share a rank, and the ranks after them skip.<br/>`rank() OVER (ORDER BY price)` is `3; 1; 1; 4` |
+| `row_number` | The position of the row in its partition, counting from 1 in the window's order.<br/>`row_number() OVER (ORDER BY price)` is `3; 1; 2; 4` |
+{/* /functions:windows */}
+
+## Spark
+
+Spark's functions whose plain name already means something else here. PySpark code uses them by Spark's own names: this is for SQL.
+
+{/* functions:spark */}
+| Function | What it gives, and an example |
+|---|---|
+| `spark_abs` | The number with its minus sign removed.<br/>`spark_abs(-3.5)` is `3.5` |
+| `spark_add` | The sum of two numbers, or a date moved forward by that many days.<br/>`spark_add(DATE '2026-03-01', 3)` is `2026-03-04` |
+| `spark_aes_decrypt` | The bytes that AES-GCM data holds, read back with the same key and shown as hex digits. A wrong key is an error.<br/>`spark_aes_decrypt(spark_aes_encrypt('tea', '0123456789abcdef'), '0123456789abcdef')` is `746561` |
+| `spark_aes_encrypt` | The text encrypted with AES in GCM mode, as binary shown as hex digits. The key must be 16, 24 or 32 bytes.<br/>`spark_aes_encrypt('tea', '0123456789abcdef')` gives a new result each time |
+| `spark_array_contains` | Whether the array holds the value.<br/>`spark_array_contains(array('tea', 'cake'), 'cake')` is `true` |
+| `spark_array_insert` | The array with a value put in at a position counted from 1. A negative position counts from the end. A position past the end pads with NULL.<br/>`spark_array_insert(array(1, 2), 5, 9)` is `[1, 2, null, null, 9]` |
+| `spark_array_intersect` | The items that both arrays hold, each listed once.<br/>`spark_array_intersect(array(1, 1, 2), array(1, 2))` is `[1, 2]` |
+| `spark_array_repeat` | The value repeated as an array of n items, which is empty when n is 0.<br/>`spark_array_repeat('tea', 3)` is `["tea", "tea", "tea"]` |
+| `spark_ascii` | The code of the first letter as a whole number, and 0 for empty text.<br/>`spark_ascii('tea')` is `116` |
+| `spark_assert_true` | NULL when the condition is true, and an error with the message when it is not.<br/>`spark_assert_true(2 > 1, 'the price must rise')` is `NULL` |
+| `spark_atan2` | The angle in radians of the point with y and x as given, measured from the x axis.<br/>`spark_atan2(0, -1)` is `3.141592653589793` |
+| `spark_bit_count` | The number of 1 bits in a whole number.<br/>`spark_bit_count(255)` is `8` |
+| `spark_bitmap_construct_agg` | A 4096 byte bitmap, as binary, with bit n set for each whole number n in the rows, from 0 to 32767.<br/>`length(spark_bitmap_construct_agg(qty)) FROM sales` is `4096` |
+| `spark_bitmap_or_agg` | The bitmaps of all rows joined with OR into one 4096 byte bitmap, as binary.<br/>`length(spark_bitmap_or_agg(X'0100000000000000')) FROM sales` is `4096` |
+| `spark_bround` | The number rounded to n places, with halves going to the even digit: 2.5 gives 2, where round gives 3.<br/>`spark_bround(2.5)` is `2` |
+| `spark_cast` | A number of seconds since 1970 as a timestamp, as Spark casts one.<br/>`spark_cast(1772323200, 'timestamp')` is `2026-03-01T00:00:00Z` |
+| `spark_cast_text` | The value as text, written the way Spark writes it, such as a date as 2026-03-01.<br/>`spark_cast_text(DATE '2026-03-01')` is `2026-03-01` |
+| `spark_ceil` | The smallest whole number not below the number.<br/>`spark_ceil(-2.1)` is `-2` |
+| `spark_concat` | The texts joined end to end, or NULL when any part is NULL. Plain concat skips the NULL parts instead.<br/>`spark_concat('tea', NULL)` is `NULL` |
+| `spark_concat_ws` | The texts joined with the separator between them, skipping any NULL parts.<br/>`spark_concat_ws('-', 'tea', NULL, 'cake')` is `tea-cake` |
+| `spark_contains` | Whether the text contains the part given.<br/>`spark_contains('London', 'don')` is `true` |
+| `spark_conv` | The whole number in the first text, read in the first base and written as text in the second base.<br/>`spark_conv('ff', 16, 10)` is `255` |
+| `spark_date_part` | The part of a date or time named by the text, such as year or month, as a whole number.<br/>`spark_date_part('month', DATE '2026-03-01')` is `3` |
+| `spark_date_trunc` | The timestamp cut back to the start of the unit named, such as day or month. A plain date is refused.<br/>`spark_date_trunc('month', TIMESTAMP '2026-03-15 10:30:00')` is `2026-03-01T00:00:00` |
+| `spark_day` | The day of the month, from 1 to 31.<br/>`spark_day(DATE '2026-03-17')` is `17` |
+| `spark_dayname` | The English short name of the day of the week, such as Mon.<br/>`spark_dayname(DATE '2026-03-02')` is `Mon` |
+| `spark_dayofmonth` | The day of the month, from 1 to 31.<br/>`spark_dayofmonth(DATE '2026-03-17')` is `17` |
+| `spark_dayofweek` | The day of the week as a number, with 1 for Sunday and 7 for Saturday. Plain dayofweek counts Sunday as 0.<br/>`spark_dayofweek(DATE '2026-03-07')` is `7` |
+| `spark_dayofyear` | The day of the year, from 1 to 366.<br/>`spark_dayofyear(DATE '2026-12-31')` is `365` |
+| `spark_decode` | The text read from the bytes, in the charset named, such as UTF-8.<br/>`spark_decode(X'746561', 'UTF-8')` is `tea` |
+| `spark_divide` | The quotient of two numbers as a decimal. Dividing by zero is an error here, not NULL.<br/>`spark_divide(7, 2)` is `3.5` |
+| `spark_element_at` | The item at a position counted from 1, where -1 is the last. A position past the end is an error.<br/>`spark_element_at(array('tea', 'cake'), -1)` is `cake` |
+| `spark_encode` | The text as bytes in the charset named, such as UTF-8, shown as hex digits. Unlike encode, it takes a charset.<br/>`spark_encode('tea', 'UTF-8')` is `746561` |
+| `spark_endswith` | Whether the text ends with the ending given.<br/>`spark_endswith('cake', 'ke')` is `true` |
+| `spark_factorial` | The product of the whole numbers from 1 to n, and 1 for 0. NULL above 20, where plain factorial would overflow.<br/>`spark_factorial(21)` is `NULL` |
+| `spark_floor` | The largest whole number not above the number.<br/>`spark_floor(-2.1)` is `-3` |
+| `spark_format_number` | The number with commas between thousands, rounded to the places given and written as text, with halves going to the even digit.<br/>`spark_format_number(1234567.891, 2)` is `1,234,567.89` |
+| `spark_from_csv` | A line of CSV read into a struct, with the names and types of the fields given.<br/>`spark_from_csv('1,2', 'a INT, b INT')` is `{"a": 1, "b": 2}` |
+| `spark_from_json` | A JSON object read into a struct, with the field names and types written as Spark writes them, such as `a INT`.<br/>`spark_from_json('{"a":1}', 'a INT')` is `{"a": 1}` |
+| `spark_from_json_last_win` | A JSON object read into a struct, where a key that appears twice keeps its last value.<br/>`spark_from_json_last_win('{"a":1,"a":2}', 'a INT')` is `{"a": 2}` |
+| `spark_from_xml` | An XML element read into a struct, with the names and types of the fields given.<br/>`spark_from_xml('<r><a>1</a></r>', 'a INT')` is `{"a": 1}` |
+| `spark_hash` | A signed 32 bit Murmur3 hash of the value as a whole number, the same for the same value every time.<br/>`spark_hash('tea')` is `2068705716` |
+| `spark_initcap` | The text with the first letter of each word in capitals and the rest in small letters.<br/>`spark_initcap('hello big world')` is `Hello Big World` |
+| `spark_interval_div` | How many times the second interval goes into the first.<br/>`spark_interval_div(INTERVAL '2 days', INTERVAL '1 day')` is `2` |
+| `spark_json_text` | The JSON text rewritten compactly when it parses, and text that is not JSON comes back unchanged.<br/>`spark_json_text('{"a": 1, "b":[1, 2]}')` is `{"a":1,"b":[1,2]}` |
+| `spark_kurtosis` | How heavy the tails of the values are: 0 for a bell curve, below 0 for flatter ones. It treats the rows as the whole population.<br/>`spark_kurtosis(price) FROM sales` is `-1.206611570247934` |
+| `spark_length` | The number of characters in the text, or the number of bytes in binary data.<br/>`spark_length('tea')` is `3` |
+| `spark_lower` | The text in small letters.<br/>`spark_lower('TEA')` is `tea` |
+| `spark_lpad` | The text padded on the left with the pad text up to the length given, or cut short when it is longer.<br/>`spark_lpad('7', 3, '0')` is `007` |
+| `spark_make_timestamp` | A timestamp built from the year, month, day, hour, minute and seconds. A date that does not exist, such as February 30, is an error.<br/>`spark_make_timestamp(2026, 3, 1, 10, 30, 0)` is `2026-03-01T10:30:00` |
+| `spark_make_timestamp_ltz` | A timestamp built from the same parts, in the local time zone.<br/>`spark_make_timestamp_ltz(2026, 3, 1, 10, 30, 0)` is `2026-03-01T10:30:00` |
+| `spark_make_timestamp_ntz` | A timestamp built from the same parts, with no time zone attached.<br/>`spark_make_timestamp_ntz(2026, 3, 1, 10, 30, 0)` is `2026-03-01T10:30:00` |
+| `spark_map_from_arrays_last_win` | A map built from an array of keys and an array of values, where a repeated key keeps its last value.<br/>`spark_map_from_arrays_last_win(array('a', 'a'), array(1, 2))` is `{"a": 2}` |
+| `spark_map_from_entries_last_win` | A map built from an array of key and value pairs, where a repeated key keeps its last value.<br/>`spark_map_from_entries_last_win(array(struct('a', 1), struct('a', 2)))` is `{"a": 2}` |
+| `spark_mask` | The text with capitals shown as X, small letters as x and digits as n. Other characters stay as they are.<br/>`spark_mask('Tea 2026!')` is `Xxx nnnn!` |
+| `spark_median` | The middle value of the numbers, or the average of the two middle ones when the count is even.<br/>`spark_median(price) FROM sales` is `3.25` |
+| `spark_mode` | The value that occurs most often in the rows.<br/>`spark_mode(item) FROM sales` is `tea` |
+| `spark_month` | The month of the year, from 1 to 12.<br/>`spark_month(DATE '2026-03-01')` is `3` |
+| `spark_monthname` | The English short name of the month, such as Mar.<br/>`spark_monthname(DATE '2026-03-01')` is `Mar` |
+| `spark_months_between` | The months from the second date to the first, the days as a fraction of a 31-day month. The plain months_between refuses.<br/>`spark_months_between(DATE '2026-03-15', DATE '2026-01-01')` is `2.4516129` |
+| `spark_multiply` | The product of two numbers.<br/>`spark_multiply(2.5, 4)` is `10.0` |
+| `spark_percentile_cont` | The value the fraction given of the way through the sorted numbers, interpolated between two values when it falls between them.<br/>`spark_percentile_cont(price, 0.5) FROM sales` is `3.25` |
+| `spark_percentile_disc` | The first value at or past the fraction given through the sorted numbers, never a value in between.<br/>`spark_percentile_disc(price, 0.5) FROM sales` is `2.5` |
+| `spark_pow` | The base raised to the power of the exponent, always as a decimal number. Same as power.<br/>`spark_pow(2, 10)` is `1024.0` |
+| `spark_product` | The product of a group of numbers, ignoring NULLs, given as a double even for whole numbers.<br/>`spark_product(x) FROM (VALUES (2), (3), (NULL)) t(x)` is `6.0` |
+| `spark_quarter` | The quarter of the year a date falls in, from 1 to 4.<br/>`spark_quarter(DATE '2026-05-14')` is `2` |
+| `spark_raise_error` | Stops the query with the message as its error, so it fires only on rows that reach the call.<br/>`CASE WHEN 1 = 0 THEN spark_raise_error('Cake is sold out') ELSE 'tea' END` is `tea` |
+| `spark_regexp_extract_all` | Every match of the pattern as a list of text, taken from group `idx` (1 by default, 0 for the whole match).<br/>`spark_regexp_extract_all('tea 1 cake 22', '([a-z]+) ([0-9]+)', 2)` is `["1", "22"]` |
+| `spark_reverse` | The text with its characters in reverse order, or an array with its items reversed.<br/>`spark_reverse('coffee')` is `eeffoc` |
+| `spark_round` | A number rounded to `scale` decimal places, halves going away from zero. A negative scale rounds to tens, hundreds and so on.<br/>`spark_round(1234.5, -2)` is `1200` |
+| `spark_rpad` | The text padded on the right with spaces to the length, or cut short when it is already longer.<br/>`spark_rpad('tea', 6)` is `tea` |
+| `spark_schema_of_csv` | The Spark type of the columns in one sample CSV line, as text, with the columns named _c0, _c1 and so on.<br/>`spark_schema_of_csv('1,tea,2.5')` is `STRUCT<_c0: INT, _c1: STRING, _c2: DOUBLE>` |
+| `spark_schema_of_json` | The Spark type of a JSON sample as text, where a whole number comes out as BIGINT and a decimal as DOUBLE.<br/>`spark_schema_of_json('{"item":"tea","price":2.5}')` is `STRUCT<item: STRING, price: DOUBLE>` |
+| `spark_schema_of_xml` | The Spark type of an XML sample as text, with each child tag as a field and whole numbers as BIGINT.<br/>`spark_schema_of_xml('<a><b>1</b></a>')` is `STRUCT<b: BIGINT>` |
+| `spark_sentences` | The sentences of a text, each as a list of its words, with the punctuation left out.<br/>`spark_sentences('Tea is hot.')` is `[["Tea", "is", "hot"]]` |
+| `spark_sequence` | The numbers or dates from start to stop, stepping by step and counting down when stop is lower. Stop is left out when no step lands on it.<br/>`spark_sequence(1, 10, 4)` is `[1, 5, 9]` |
+| `spark_session_window` | The session window a time falls in, as a one-item list holding its start and end, for a gap of the given length.<br/>`spark_session_window(TIMESTAMP '2026-03-01 10:00:00', '5 minutes')` is `[{"start": "2026-03-01T10:00:00", "end": "2026-03-01T10:05:00"}]` |
+| `spark_sign` | The sign of a number as a double: -1.0, 0.0 or 1.0.<br/>`spark_sign(-3.5)` is `-1.0` |
+| `spark_skewness` | How lopsided a group of numbers is: 0 for an even spread, above 0 when the long tail is on the high side.<br/>`spark_skewness(x) FROM (VALUES (1), (2), (10)) t(x)` is `0.6745554845457655` |
+| `spark_sql_text` | The SQL text a query string turns into once planned, with each unnamed column given a name.<br/>`spark_sql_text('SELECT 1')` is `SELECT 1 AS "1"` |
+| `spark_startswith` | Whether the text starts with the given prefix, as true or false.<br/>`spark_startswith('coffee', 'cof')` is `true` |
+| `spark_stored` | A time read in the given zone and kept in UTC. A time that already has a zone keeps its UTC instant.<br/>`spark_stored(TIMESTAMP '2026-07-01 10:00:00', 'America/New_York')` is `2026-07-01T14:00:00` |
+| `spark_str_to_map_last_win` | Splits text into a map of key and value pairs, where a key that repeats keeps its last value.<br/>`spark_str_to_map_last_win('a:1,b:2,a:3', ',', ':')` is `{"a": "3", "b": "2"}` |
+| `spark_subscript` | The item at position `index` of an array, counted from 0 as in `arr[i]`, and an error when the position is past the end.<br/>`spark_subscript([10, 20, 30], 1)` is `20` |
+| `spark_substring` | The `len` letters of the text from position `pos`, counted from 1. A negative position counts back from the end.<br/>`spark_substring('coffee', 2, 3)` is `off` |
+| `spark_subtract` | The first number minus the second, or a date moved back by that many days.<br/>`spark_subtract(DATE '2026-03-10', 3)` is `2026-03-07` |
+| `spark_sum` | The total of a group of numbers, ignoring NULLs. NULL when every value is NULL.<br/>`spark_sum(x) FROM (VALUES (1), (2), (NULL)) t(x)` is `3` |
+| `spark_timestamp` | Reads text as a time in the given zone and pattern, and returns it in UTC with no zone label.<br/>`spark_timestamp('2026-03-01 10:00', 'America/New_York', 'yyyy-MM-dd HH:mm')` is `2026-03-01T15:00:00` |
+| `spark_to_binary` | The bytes of a text, read from hex by default, or with 'utf-8' or 'base64' as the second argument.<br/>`spark_to_binary('tea', 'utf-8')` is `746561` |
+| `spark_to_char` | The number as text in the given pattern, where each 9 is a digit place, so 1234.5 comes out as 1,234.50.<br/>`spark_to_char(1234.5, '9,999.99')` is `1,234.50` |
+| `spark_to_csv` | The fields of a struct as one CSV line, in order and separated by commas.<br/>`spark_to_csv(named_struct('item', 'tea', 'price', 2.5))` is `tea,2.5` |
+| `spark_to_json` | A struct as JSON text, with its field names as the keys.<br/>`spark_to_json(named_struct('item', 'tea', 'price', 2.5))` is `{"item":"tea","price":2.5}` |
+| `spark_to_number` | Reads the text as a number in the given format, and raises an error when the text does not fit it.<br/>`spark_to_number('1,234.5', '9,999.9')` is `1234.5` |
+| `spark_to_xml` | A struct as XML text under a ROW root tag, with each field as a tag.<br/>`spark_to_xml(named_struct('item', 'tea'))` is `<ROW> <item>tea</item> </ROW>` |
+| `spark_trunc` | The date moved back to the start of its year, month or week, where a week starts on Monday.<br/>`spark_trunc(DATE '2026-03-15', 'week')` is `2026-03-09` |
+| `spark_try_add` | The sum of two numbers, or NULL when it does not fit its type.<br/>`spark_try_add(2, 3)` is `5` |
+| `spark_try_aes_decrypt` | The bytes that AES data holds, as spark_aes_decrypt gives them, or NULL when the key is wrong.<br/>`spark_try_aes_decrypt(spark_aes_encrypt('tea', '0123456789abcdef'), 'another-key-1234')` is `NULL` |
+| `spark_try_avg` | The average of a group of numbers, ignoring NULLs. NULL when every value is NULL.<br/>`spark_try_avg(x) FROM (VALUES (1), (2), (NULL)) t(x)` is `1.5` |
+| `spark_try_divide` | The first number divided by the second, or NULL when the second is zero, where plain `/` gives an error.<br/>`spark_try_divide(10, 0)` is `NULL` |
+| `spark_try_element_at` | The item at position `index`, counted from 1, or NULL when the position is past the end or below 1.<br/>`spark_try_element_at([10, 20, 30], 9)` is `NULL` |
+| `spark_try_make_timestamp` | A timestamp built from year, month, day, hour, minute and second, or NULL when they are not a real date and time.<br/>`spark_try_make_timestamp(2026, 2, 30, 10, 0, 0)` is `NULL` |
+| `spark_try_make_timestamp_ltz` | A timestamp built from its parts as local time in the zone and kept in UTC, or NULL when they are not a real date and time.<br/>`spark_try_make_timestamp_ltz(2026, 2, 30, 10, 0, 0, 'Europe/London')` is `NULL` |
+| `spark_try_make_timestamp_ntz` | A timestamp with no zone built from its parts, or NULL when they are not a real date and time.<br/>`spark_try_make_timestamp_ntz(2026, 2, 30, 10, 0, 0)` is `NULL` |
+| `spark_try_multiply` | The product of two numbers, the same as `*` on this node.<br/>`spark_try_multiply(2.5, 4)` is `10.0` |
+| `spark_try_subtract` | The first number minus the second, the same as `-` on this node.<br/>`spark_try_subtract(10, 3)` is `7` |
+| `spark_try_timestamp` | Reads text as a time in the given zone and pattern, or NULL when the text does not match the pattern.<br/>`spark_try_timestamp('not a date', 'UTC', 'yyyy-MM-dd HH:mm')` is `NULL` |
+| `spark_try_to_binary` | The bytes of a text, as spark_to_binary gives them, or NULL when the text does not fit the format.<br/>`spark_try_to_binary('zz', 'hex')` is `NULL` |
+| `spark_try_to_number` | Reads the text as a number in the given format, or NULL when the text does not fit it.<br/>`spark_try_to_number('abc', '999')` is `NULL` |
+| `spark_try_validate_utf8` | The text from bytes that are valid UTF-8, or NULL when they are not.<br/>`spark_try_validate_utf8(X'FF')` is `NULL` |
+| `spark_typeof` | The type of a value as Spark names it: 2.5 is decimal(2,1), 1 is bigint, 'tea' is string.<br/>`spark_typeof(2.5)` is `decimal(2,1)` |
+| `spark_upper` | The text in capitals, the same as `upper` on this node, and NULL for NULL.<br/>`spark_upper('tea')` is `TEA` |
+| `spark_url_decode` | The text with %XX codes and + turned back into characters, as a web form sends them. A bad code is an error.<br/>`spark_url_decode('tea+cake%26')` is `tea cake&` |
+| `spark_url_encode` | The text made safe for a web address: spaces become +, and other symbols become %XX codes.<br/>`spark_url_encode('tea & cake')` is `tea+%26+cake` |
+| `spark_validate_utf8` | The text from bytes, failing with an error when the bytes are not valid UTF-8.<br/>`spark_validate_utf8(X'746561')` is `tea` |
+| `spark_wall` | The wall-clock time in the zone: a zoned time shown as the local clock there, with no zone label.<br/>`spark_wall(TIMESTAMPTZ '2026-07-01 10:00:00+00', 'Europe/London')` is `2026-07-01T11:00:00` |
+| `spark_weekday` | The day of the week of a date, counted from 0 for Monday to 6 for Sunday.<br/>`spark_weekday(DATE '2026-03-01')` is `6` |
+| `spark_weekofyear` | The ISO week number of a date, from 1 to 53, with weeks starting on Monday.<br/>`spark_weekofyear(DATE '2026-03-01')` is `9` |
+| `spark_window_time` | The last moment inside a window, its end minus one microsecond, so an end of 10:10 gives 10:09:59.999999.<br/>`spark_window_time(named_struct('start', TIMESTAMP '2026-3-1', 'end', TIMESTAMP '2026-3-2'))` is `2026-03-01T23:59:59.999999` |
+| `spark_windows` | The sliding windows a time falls in, as a list of start and end pairs, the latest window first.<br/>`spark_windows(TIMESTAMP '2026-03-01 10:07:00', '10 minutes')` is `[{"start": "2026-03-01T10:00:00", "end": "2026-03-01T10:10:00"}]` |
+| `spark_xpath` | The text of every node the XPath expression finds, as a list of text.<br/>`spark_xpath('<a><b>tea</b><b>cake</b></a>', '//b/text()')` is `["tea", "cake"]` |
+| `spark_xpath_boolean` | Whether the XPath expression is true for the XML, as true or false.<br/>`spark_xpath_boolean('<a><b>1</b></a>', '//b = 1')` is `true` |
+| `spark_xpath_double` | The number the XPath expression finds, as a double, from the first match. Wrap the path in sum() to add the matches.<br/>`spark_xpath_double('<a><b>1</b><b>2</b></a>', 'sum(//b)')` is `3.0` |
+| `spark_xpath_float` | The number the XPath expression finds, as a float, from the first match. Wrap the path in sum() to add the matches.<br/>`spark_xpath_float('<a><b>2.5</b></a>', '//b')` is `2.5` |
+| `spark_xpath_int` | The whole number the XPath expression finds, from the first match. Wrap the path in sum() to add the matches.<br/>`spark_xpath_int('<a><b>3</b><b>4</b></a>', 'sum(//b)')` is `7` |
+| `spark_xpath_long` | The whole number the XPath expression finds, as a big integer, from the first match.<br/>`spark_xpath_long('<a><b>7</b></a>', '//b')` is `7` |
+| `spark_xpath_number` | The number the XPath expression finds, as a double, the same as xpath_double.<br/>`spark_xpath_number('<a><b>2.5</b></a>', '//b')` is `2.5` |
+| `spark_xpath_short` | The whole number the XPath expression finds, as a small integer, from the first match.<br/>`spark_xpath_short('<a><b>7</b></a>', '//b')` is `7` |
+| `spark_xpath_string` | The text of the first node the XPath expression finds, or empty text when it finds none.<br/>`spark_xpath_string('<a><b>tea</b></a>', 'a/b')` is `tea` |
+| `spark_year` | The year of a date as a whole number.<br/>`spark_year(DATE '2026-03-01')` is `2026` |
+| `spark_zoned` | A plain time read as clock time in the zone and turned into UTC. A time that has its own zone is kept as it is.<br/>`spark_zoned(TIMESTAMP '2026-07-01 10:00:00', 'Europe/London')` is `2026-07-01T09:00:00` |
+{/* /functions:spark */}
