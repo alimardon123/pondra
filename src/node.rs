@@ -24615,7 +24615,7 @@ mod tests {
             let (app, marks) = lake_app().await;
             let app = &app;
             let ask = |sql: &'static str| async move { in_session(app, "a", sql).await.map(drop).map_err(|e| crate::codes::of(&e).to_string()) };
-            let made = |name: &'static str| async move { crate::objects::definition(name, app.lake.cat.meta(&table_key(name)).await.unwrap().unwrap().as_ref()) };
+            let made = |name: &'static str| async move { crate::objects::definition(name, app.lake.cat.meta(&crate::store::table_key(name)).await.unwrap().unwrap().as_ref()) };
             ask("CREATE TABLE t (id BIGINT PRIMARY KEY, u TEXT)").await.unwrap();
             ask("INSERT INTO t VALUES (1, 'Ann')").await.unwrap();
             ask("CREATE TABLE s CLONE t").await.unwrap();
