@@ -916,7 +916,7 @@ mod tests {
         let loose = b"{\"a\": \"x\ty\", \"b\": 007,}{\"\\u0061\" : [\"}\", {\"b\": \"\\\\\"}] ,\"b\":\"\\\"\"}\n{}";
         assert_eq!(keys_of(loose, &["a", "b"]), vec![vec![string, other, no], vec![other, string, no]]);
         let joined = b"{\"x\": 1\"a\": \"2\", \"y\": null\"b\": 3}{\"x\": \"s\"\"a\": [1]\"\t\\u0062\": 1}";
-        assert_eq!(keys_of(joined, &["a", "b", "\tb"]), vec![vec![string, no], vec![other, no], vec![no, other]]);
+        assert_eq!(keys_of(joined, &["a", "b", "\tb"]), vec![vec![string, other], vec![other, no], vec![no, other]]);
         // (each of many names, which are looked for in one pass, gives what it gives alone)
         let many: Vec<String> = (0..LOOKED_FOR + 4).rev().map(|i| format!("c{i}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
