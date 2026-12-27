@@ -14,9 +14,10 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
-/// The front's look (`passes.rs`), which `read` answers before the tree passes.
+/// The front's look (`passes.rs`), which `read` answers before the tree passes. (It reads the text itself, whose tokens are kept for its
+/// parse: a long one's shape was tokenized for this look alone.)
 pub(crate) fn pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "dotted_keys.quoted", order: 1, words: vec!["from", "set"], marks: vec![], literals: false, run: crate::passes::Run::Wants(wanted) }
+    crate::passes::Pass { name: "dotted_keys.quoted", order: 1, words: vec!["from", "set"], marks: vec![], literals: true, run: crate::passes::Run::Wants(wanted) }
 }
 
 /// Whether a name of two parts or more may have a key: its first part isn't seen to be a table's name or an alias.
@@ -51,7 +52,9 @@ pub fn wanted(sql: &str) -> bool {
             Some(Token::Word(_) | Token::RParen) => true,
             _ => false,
         };
-        if table && first.keyword == Keyword::NoKeyword {
+        if first.keyword == Keyword::CONFLICT && matches!(before, Some(Token::Word(b)) if b.keyword == Keyword::ON) {
+            tables.insert("excluded".to_string()); // (the row an upsert brings, as its SET names it)
+        } else if table && first.keyword == Keyword::NoKeyword {
             tables.insert(named(word(i).expect("the last part")));
         } else if i > from && !matches!(before, Some(Token::Period)) {
             heads.push((named(first), (i - from) / 2));

@@ -949,6 +949,9 @@ impl Backend {
         // client sent, `positioned`. E1)
         let as_sent = sql.starts_with(text.as_str());
         let how = crate::statement::How { read: Some(!as_sent), placed, ..crate::statement::How::NONE };
+        if crate::statement::writes_rows(&text) {
+            let _ = crate::parsed::shared(&text); // (kept in the door's context: its run reads it there, and so does its RETURNING's columns' trace, `shape_of`)
+        }
         let req = crate::routines::Request { sql: text, params: values.clone(), ..Default::default() };
         let run = crate::statement::run(&self.app, req, how, who, crate::answer::Takes::KeptRows);
         // (a prepared write's RETURNING, and a writing WITH, answers the columns its client was told, or writes nothing:
