@@ -26,6 +26,7 @@ use arrow::{
     datatypes::{DataType, TimeUnit},
 };
 use datafusion_common::internal_datafusion_err;
+use datafusion_common::nested_struct::can_cast;
 use datafusion_common::types::LogicalType;
 use datafusion_common::utils::{
     ListCoercion, base_type, coerced_fixed_size_list_to_list,
@@ -1108,7 +1109,7 @@ fn maybe_data_types_without_coercion(
 
         if current_type == valid_type {
             new_type.push(current_type.clone())
-        } else if can_cast_types(current_type, valid_type) {
+        } else if can_cast(current_type, valid_type) {
             // validate the valid type is castable from the current type
             new_type.push(valid_type.clone())
         } else {

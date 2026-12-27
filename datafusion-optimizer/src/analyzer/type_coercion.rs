@@ -18,7 +18,6 @@
 
 //! Optimizer rule for type validation and coercion
 
-use arrow::compute::can_cast_types;
 use datafusion_expr::binary::BinaryTypeCoercer;
 use itertools::{Itertools as _, izip};
 use std::sync::{Arc, LazyLock};
@@ -29,6 +28,7 @@ use crate::utils::NamePreserver;
 use arrow::datatypes::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use arrow::temporal_conversions::SECONDS_IN_DAY;
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::nested_struct::can_cast;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, TableReference,
@@ -376,8 +376,8 @@ impl<'a> TypeCoercionRewriter<'a> {
         let (left_type, right_type) =
             BinaryTypeCoercer::new(&left_data_type, &op, &right_data_type)
                 .get_input_types()?;
-        let left_cast_ok = can_cast_types(&left_data_type, &left_type);
-        let right_cast_ok = can_cast_types(&right_data_type, &right_type);
+        let left_cast_ok = can_cast(&left_data_type, &left_type);
+        let right_cast_ok = can_cast(&right_data_type, &right_type);
 
         // handle special cases for
         // * Date +/- int => Date

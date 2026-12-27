@@ -514,7 +514,7 @@ fn rewrite_plan_in_place(
         *plan = result.data;
         changed |= result.transformed;
         // Respect TreeNodeRecursion::Stop/Jump from the rule
-        if result.tnr == TreeNodeRecursion::Stop {
+        if result.tnr != TreeNodeRecursion::Continue {
             return Ok(changed);
         }
     }
@@ -818,7 +818,7 @@ fn assert_valid_optimization(
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use datafusion_common::tree_node::{Transformed, TreeNode};
+    use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
     use datafusion_common::{
         Column, DFSchema, DFSchemaRef, DataFusionError, Result, assert_contains, plan_err,
     };
@@ -842,6 +842,50 @@ mod tests {
             schema: Arc::new(DFSchema::empty()),
         });
         opt.optimize(plan, &config, &observe).unwrap();
+    }
+
+    /// A rule that has gone below a step by itself says so (`Jump`), and is not given the
+    /// step's inputs then.
+    #[test]
+    fn a_rule_that_jumps_is_not_given_the_inputs() -> Result<()> {
+        #[derive(Debug)]
+        struct Counts(TreeNodeRecursion, Mutex<usize>);
+
+        impl OptimizerRule for Counts {
+            fn name(&self) -> &str {
+                "counts"
+            }
+            fn apply_order(&self) -> Option<ApplyOrder> {
+                Some(ApplyOrder::TopDown)
+            }
+            fn supports_rewrite(&self) -> bool {
+                true
+            }
+            fn rewrite(
+                &self,
+                plan: LogicalPlan,
+                _: &dyn OptimizerConfig,
+            ) -> Result<Transformed<LogicalPlan>> {
+                *self.1.lock().unwrap() += 1;
+                Ok(Transformed::new(plan, false, self.0))
+            }
+        }
+
+        for (tnr, steps) in [
+            (TreeNodeRecursion::Continue, 3),
+            (TreeNodeRecursion::Jump, 1),
+        ] {
+            let rule = Arc::new(Counts(tnr, Mutex::new(0)));
+            let plan = LogicalPlanBuilder::from(test_table_scan()?)
+                .filter(col("a").eq(lit(1u32)))?
+                .project(vec![col("a")])?
+                .build()?;
+            let config = OptimizerContext::new().with_max_passes(1);
+            Optimizer::with_rules(vec![Arc::<Counts>::clone(&rule)])
+                .optimize(plan, &config, &observe)?;
+            assert_eq!(*rule.1.lock().unwrap(), steps, "{tnr:?}");
+        }
+        Ok(())
     }
 
     #[test]

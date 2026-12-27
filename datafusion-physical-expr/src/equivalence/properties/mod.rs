@@ -234,6 +234,15 @@ impl EquivalenceProperties {
         }
     }
 
+    /// Whether `other` says the same, in the same order.
+    pub fn same_as(&self, other: &Self) -> bool {
+        (Arc::ptr_eq(&self.schema, &other.schema) || self.schema == other.schema)
+            && self.constraints == other.constraints
+            && self.oeq_class == other.oeq_class
+            && self.oeq_cache.normal_cls == other.oeq_cache.normal_cls
+            && self.eq_group.iter().eq(other.eq_group.iter())
+    }
+
     /// Adds constraints to the properties.
     pub fn set_constraints(&mut self, constraints: Constraints) {
         self.constraints = constraints;
