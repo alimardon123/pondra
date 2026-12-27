@@ -222,8 +222,8 @@ ORDER BY loaded_at;
 - A `VARCHAR` column keeps `007` as written. An integer column reads ` 3 ` and `+1` as 3 and 1, and refuses `2.5`,
   `1.0` and `1e3`. A `DATE` column takes a day in each form an `INSERT` takes, and drops a time and its zone. A
   `DECIMAL` keeps every digit and rounds to its scale.
-- A JSON key that first shows up after the first 1,000 rows loads into a column of that name. A table with no such
-  column leaves the key out. In a column with a `DEFAULT`, every row takes the default, and the key's value is dropped.
+- A JSON key that first shows up after the first 1,000 rows loads into a column of that name, and the rows without it take
+  the column's `DEFAULT`. A table with no such column leaves the key out.
   [Files and other lakes](/pondra/guides/files-and-other-lakes/#name-a-file) shows how to name a column's type.
 - `HEADER false` matches the columns by position. `DELIMITER`, `QUOTE`, `COMMENT` and `COMPRESSION` are options of the
   same statement, in [COPY](/pondra/sql/copy/).

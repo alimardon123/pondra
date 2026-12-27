@@ -1616,6 +1616,11 @@ ORDER BY status`} />
 - Only key facts say a join is one to many: a `PRIMARY KEY` or `UNIQUE` on `orders.id`, and a `FOREIGN KEY` on
   `lines.order_id` that references it (`NOT ENFORCED` is enough). A join no fact speaks of is never told, and neither is
   `min`, `max`, `count(*)` or `count(DISTINCT …)`, which a repeated row doesn't change.
+- The sum is found however the query says it: `sum(amount)` with no alias, a join by `ON`, `USING`, `NATURAL JOIN` or a
+  `WHERE`, and orders that come through a `WITH` or a subquery. Nothing is said where the join finds one row for each order, as
+  `lines.line_no = 1` beside the key does.
+- These aren't looked at: a join inside a view the query reads, rows that were grouped or made distinct before the join, and
+  two tables that are each many to a third (`orders` and `visits`, joined by their customer).
 - A measure is offered only where its view reads that table alone, with no `WHERE` of its own, and the query doesn't
   read the view. A private measure is never offered.
 - A deprecated table or view is told where the query names it, not where a view the query reads does.

@@ -241,7 +241,7 @@ the write is refused (`403`).
 - `DROP FUNCTION` is refused while a view or a task calls the function (`2BP01`). `DROP FUNCTION … CASCADE` drops those
   too.
 - A table function takes values, not another table's rows. Call it with each row's value in the `FROM`, as in
-  `FROM readings r, readings_of(r.sensor)`. `CROSS JOIN LATERAL` doesn't work with it.
+  `FROM readings r, readings_of(r.sensor)` or `CROSS JOIN LATERAL readings_of(r.sensor)`.
 - `cache`, `packages` and `timeout` are `WITH` options. [CREATE FUNCTION](/pondra/sql/create-function/#with-options) lists
   them, and `CREATE TEMP FUNCTION` makes one that only one session sees.
 

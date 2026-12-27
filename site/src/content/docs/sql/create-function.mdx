@@ -192,7 +192,10 @@ A parameter with no type takes its argument as it comes. The body's type follows
 ### A table result
 
 `RETURNS TABLE` names the columns of the rows the function gives. The body is a query, and each `$name`
-is a parameter.
+is a parameter. `RETURN SELECT …` is the same with no `AS $$ … $$`.
+
+A query may call it with each row's own value: `FROM items i, on_item(i.name)`, or `CROSS JOIN LATERAL on_item(i.name)`.
+`LEFT JOIN LATERAL … ON true` keeps a row it gives none for, and `WITH ORDINALITY` numbers its rows.
 
 **When to use it:** a report you call with a value, such as one item's sales.
 
