@@ -226,3 +226,12 @@ SELECT * FROM read_csv('comment_cr.csv', comment => '#') ORDER BY a
 ----
 1 2
 3 4
+
+# (a time of digits alone in a file is the time that INSERT reads, 09:30: it was 93 milliseconds past midnight)
+put clock_digits.csv from tests/fixtures/scan/clock_digits.csv
+
+query IT
+SELECT id, t::TEXT FROM read_csv('clock_digits.csv', types => {'t': 'TIME'}) ORDER BY id
+----
+1 09:30:00
+2 21:30:00
