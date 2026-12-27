@@ -209,9 +209,8 @@ pub fn given(t: &Table, table: &str, columns: &[String], said: Said) -> Result<(
 /// ALWAYS identity their own values.
 pub const OVERRIDING: &str = " overriding system value ";
 
-/// The query of an INSERT with these `hints`, as its rules read it: the rows', and behind them the hint, where it has it.
-pub fn rows_said(query: &ast::Query, hints: &[ast::OptimizerHint]) -> String {
-    let mut text = crate::text::print(query);
+/// The query `text` of an INSERT with these `hints`, as its rules read it: the rows', and behind them the hint, where it has it.
+pub fn rows_said(mut text: String, hints: &[ast::OptimizerHint]) -> String {
     if hints.iter().any(|h| h.text == OVERRIDING) {
         text.push_str(&format!(" /*+{OVERRIDING}*/"));
     }
@@ -446,8 +445,8 @@ mod tests {
         // INSERT … OVERRIDING SYSTEM VALUE: the rows give the identity its values
         let rows = crate::rules::rows::query("VALUES (5, 'x')").unwrap();
         let hint = |text: &str| vec![ast::OptimizerHint { prefix: String::new(), text: text.into(), style: ast::OptimizerHintStyle::MultiLine }];
-        assert!(!overrides(&rows_said(&rows, &hint(" parallel "))) && !overrides("VALUES ('/*+ overriding system value */')"));
-        let said = rows_said(&rows, &hint(OVERRIDING));
+        assert!(!overrides(&rows_said(rows.to_string(), &hint(" parallel "))) && !overrides("VALUES ('/*+ overriding system value */')"));
+        let said = rows_said(rows.to_string(), &hint(OVERRIDING));
         assert_eq!(said, "VALUES (5, 'x') /*+ overriding system value */");
         inserted(&t, "s.t", &[], &said).unwrap();
         inserted(&t, "s.t", &named(&["id", "v"]), &said).unwrap();
