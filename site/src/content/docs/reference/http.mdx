@@ -123,9 +123,7 @@ curl -s 'localhost:8080/append/events?producer=till&seq=1' \
 | `ms`, `block` | the commit time and the row ids that a reservation took, or 0 |
 
 A name that the table has no column for is an error with the code `42703`, and nothing is written, so a misspelt name
-never loses its values. A value is read as `INSERT` reads its text: `1.256` in a `DECIMAL(9,2)` is `1.26`, and
-`"2 Jan 2024"` is a day. A `BYTEA` is its bytes in hexadecimal, `"616263"` or `"\\x616263"`, and a number in a
-`TIMESTAMP` column counts its microseconds since 1970.
+never loses its values.
 
 A value that breaks a `UNIQUE` rule is an error: `409`, with the code `23505`.
 
