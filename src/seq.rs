@@ -840,6 +840,13 @@ pub async fn next(lake: &Lake, name: &str, n: usize, scope: &crate::rights::Scop
     Ok(out)
 }
 
+/// A sequence committed as `CREATE SEQUENCE` leaves it, where no leader runs to make it.
+#[cfg(test)]
+pub(crate) async fn made(lake: &Lake, name: &str) -> Result<()> {
+    let s = Sequence { object_id: Default::default(), declared: vec![], last: 0, called: false, version: 0, owned: None };
+    lake.cat.commit(vec![(key(name), crate::store::json(&s))], &[]).await.map(drop)
+}
+
 /// Refused where there is no sequence `name`, as a statement that uses one is.
 pub(crate) async fn exists(lake: &Lake, name: &str) -> Result<()> { meant(lake, name).await.map(drop) }
 
@@ -1678,8 +1685,7 @@ mod tests {
     /// A lake with a sequence `s` committed as `CREATE SEQUENCE` leaves it (no table it goes with).
     async fn lake_with_s(dir: &std::path::Path) -> anyhow::Result<Arc<Lake>> {
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let s = Sequence { object_id: Default::default(), declared: vec![], last: 0, called: false, version: 0, owned: None };
-        lake.cat.commit(vec![(super::key("s"), crate::store::json(&s))], &[]).await?;
+        super::made(&lake, "s").await?;
         Ok(lake.arc())
     }
 

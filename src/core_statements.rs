@@ -94,7 +94,8 @@ static ENTRIES: &[Statement] = &[
     entry(&["CREATE", "ROLE"], crate::users::read, "a role: a user who can't sign in, whose grants its members have").example(&["CREATE ROLE r_{n}", "SELECT kind FROM pondra.users WHERE name = 'r_{n}'"]),
     entry(&["ALTER", "USER"], crate::users::read, "a user's password, superuser, sign-in and limits"),
     entry(&["ALTER", "ROLE"], crate::users::read, "a role's superuser, sign-in and limits").example(&["CREATE ROLE r_{n}", "ALTER ROLE r_{n} SUPERUSER", "SELECT CASE WHEN superuser THEN 'yes' ELSE 'no' END AS admin FROM pondra.users WHERE name = 'r_{n}'"]),
-    entry(&["ALTER", "DEFAULT", "PRIVILEGES"], crate::pg_roles::defaults, "Postgres's rights on tables made later, which a grant on a schema gives"),
+    entry(&["ALTER", "DEFAULT", "PRIVILEGES"], crate::pg_roles::defaults, "Postgres's rights on tables made later, which a grant on a schema gives")
+        .example(&["CREATE ROLE r_{n}", "GRANT SELECT ON ALL TABLES IN SCHEMA public TO r_{n}", "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO r_{n}"]),
     entry(&["DROP", "USER"], crate::users::read, "drops a user"),
     entry(&["DROP", "ROLE"], crate::users::read, "drops a role").example(&["CREATE ROLE r_{n}", "DROP ROLE r_{n}", "SELECT count(*) AS n FROM pondra.users WHERE name = 'r_{n}'"]),
     entry(&["CREATE", "TOKEN"], crate::users::read, "a token a user signs in with"),
@@ -614,7 +615,7 @@ mod tests {
     #[test]
     fn the_core_entries_on_stand_ins_are_counted() {
         let s = crate::registry::get().section::<Statements>();
-        assert_eq!((ENTRIES.len(), s.stand_ins()), (136, 145), "the core's 136, the sharing extension's 6 and the identity providers' 3");
+        assert_eq!((ENTRIES.len(), s.stand_ins()), (137, 146), "the core's 137, the sharing extension's 6 and the identity providers' 3");
     }
 
     /// A statement refused by its words is refused 0A000 in them at every door (`statements::matched`), whatever its

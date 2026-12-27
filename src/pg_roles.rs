@@ -366,9 +366,10 @@ mod tests {
         for t in ["t", "u"] {
             crate::write::create_table(&lake, t, r#"{"columns": [["k", "Int64"]]}"#).await?;
         }
-        for sql in ["CREATE SCHEMA s", "CREATE SEQUENCE q", "CREATE FUNCTION f(a INT) RETURNS INT RETURN a + 1", "CREATE ROLE r", "CREATE ROLE r2"] {
+        for sql in ["CREATE SCHEMA s", "CREATE FUNCTION f(a INT) RETURNS INT RETURN a + 1", "CREATE ROLE r", "CREATE ROLE r2"] {
             told(&lake, sql).await.map_err(anyhow::Error::msg)?;
         }
+        crate::seq::made(&lake, "q").await?;
         Ok(lake)
     }
 
