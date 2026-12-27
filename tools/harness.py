@@ -4007,7 +4007,9 @@ def outbox():
     last = commits(10)[-1]
     group = consumer(group_id="away")
     group.subscribe(["order_events"])
-    read(group, lambda g: any(i == last for _, i in g), 20)
+    t0 = time.time()
+    seen = read(group, lambda g: any(i == last for _, i in g), 60)  # (joining the group is part of it, and slow on a busy machine)
+    assert any(i == last for _, i in seen), f"a group read {len(seen)} events in {time.time() - t0:.0f} s, not the last: it holds {group.assignment()}"
     group.commit()
     at = group.position(tp)
     group.close()
