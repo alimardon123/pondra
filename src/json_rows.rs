@@ -464,7 +464,7 @@ mod tests {
                 DataType::Int16 => "smallint out of range".to_string(),
                 DataType::Int32 => "integer out of range".to_string(),
                 DataType::Int64 => "bigint out of range".to_string(),
-                _ => format!("value {over} is out of range for type {}", crate::type_names::of(t).unwrap().name), // (a width Postgres has no type for)
+                _ => format!("value {over} is out of range for type {}", crate::type_names::of(&t).unwrap().name), // (a width Postgres has no type for)
             };
             assert!(format!("{err:#}").contains(&words), "{t}: {err:#}");
         }
