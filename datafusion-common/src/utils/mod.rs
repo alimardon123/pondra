@@ -42,7 +42,8 @@ use arrow::compute::kernels::cmp::eq;
 use arrow::compute::kernels::length::length;
 use arrow::compute::{SortColumn, SortOptions, partition};
 use arrow::datatypes::{
-    ArrowNativeType, DataType, Field, Int32Type, Int64Type, SchemaRef,
+    ArrowNativeType, DataType, Field, Float16Type, Float32Type, Float64Type, Int32Type,
+    Int64Type, SchemaRef,
 };
 #[cfg(feature = "sql")]
 use sqlparser::{ast::Ident, dialect::GenericDialect, parser::Parser};
@@ -1344,91 +1345,73 @@ fn fsl_values_row_number(list_size: i32, array_len: usize) -> Result<Int32Array>
     Ok(PrimitiveArray::new(rows_number.into(), None))
 }
 
-/// Replace `-0.0` with `+0.0` in any `Float16`, `Float32`, or `Float64` array.
-/// For non-float arrays returns the input unchanged. NaN payloads are
-/// preserved.
+/// A float in the one bit pattern of all that SQL takes for the same value: `-0.0` is
+/// `0.0`, and a NaN is a NaN whatever its sign and payload. All that hashes floats or
+/// compares them by their bits goes by it.
+///
+/// (`inf - inf` is a NaN with its sign set on x86 and without on ARM: by its bits it
+/// equals `'NaN'::float8` on one machine and not on another.)
+pub trait FloatAsOne: Copy {
+    fn as_one(self) -> Self;
+    /// Whether `as_one` gives other bits.
+    fn is_other(self) -> bool;
+}
+
+macro_rules! float_as_one {
+    ($($t:ty),+) => {
+        $(impl FloatAsOne for $t {
+            #[inline]
+            fn as_one(self) -> Self {
+                if self.is_nan() {
+                    Self::NAN
+                } else if self.to_bits() << 1 == 0 {
+                    Self::from_bits(0)
+                } else {
+                    self
+                }
+            }
+
+            #[inline]
+            fn is_other(self) -> bool {
+                self.as_one().to_bits() != self.to_bits()
+            }
+        })+
+    };
+}
+float_as_one!(half::f16, f32, f64);
+
+/// The values of a float array as [`FloatAsOne`] has them; any other array as it is.
 ///
 /// Arrow's comparison kernels (`arrow::compute::kernels::cmp::eq` etc.) and
-/// row-encoding (`arrow::row::RowConverter`) use IEEE 754 totalOrder
-/// semantics, which treats `-0.0` and `+0.0` as distinct. SQL semantics
-/// (PostgreSQL / IEEE 754 equality) require them to compare equal, so
-/// callers normalize before invoking those kernels.
+/// row-encoding (`arrow::row::RowConverter`) go by IEEE 754's totalOrder, which tells
+/// `-0.0` from `+0.0` and one NaN from another. SQL (as PostgreSQL has it) requires them
+/// to compare equal, so callers normalize before invoking those kernels.
 ///
-/// The common case - no `-0.0` present - is allocation-free: a single
-/// read-only scan of the underlying buffer (auto-vectorizable to an
-/// OR-reduction) decides whether to fall through to the rewriting path.
-/// Only arrays that actually contain `-0.0` pay for a new buffer.
+/// The common case, where all are as they should be, only reads the values, a run at a
+/// time (which the compiler makes vector code of).
 pub fn normalize_float_zero(array: &ArrayRef) -> ArrayRef {
-    use arrow::array::{Float16Array, Float32Array, Float64Array};
-    use arrow::datatypes::{Float16Type, Float32Type, Float64Type};
-    // -0.0 has only the sign bit set; no other finite or NaN value shares
-    // this bit pattern, so a strict-equality scan reliably gates the rewrite.
-    const NEG_ZERO_F16_BITS: u16 = half::f16::NEG_ZERO.to_bits();
-    const NEG_ZERO_F32_BITS: u32 = (-0.0_f32).to_bits();
-    const NEG_ZERO_F64_BITS: u64 = (-0.0_f64).to_bits();
+    fn of<T: ArrowPrimitiveType<Native: FloatAsOne>>(array: &ArrayRef) -> ArrayRef {
+        let floats = array.as_primitive::<T>();
+        let run = |run: &[T::Native]| run.iter().fold(false, |o, v| o | v.is_other());
+        match floats.values().chunks(256).any(run) {
+            true => Arc::new(floats.unary::<_, T>(|v| v.as_one())),
+            false => Arc::clone(array),
+        }
+    }
     match array.data_type() {
-        DataType::Float32 => {
-            let arr: &Float32Array = array.as_primitive::<Float32Type>();
-            if !arr
-                .values()
-                .iter()
-                .any(|v| v.to_bits() == NEG_ZERO_F32_BITS)
-            {
-                return Arc::clone(array);
-            }
-            let normalized: Float32Array =
-                arr.unary(|v| if v.to_bits() << 1 == 0 { 0.0_f32 } else { v });
-            Arc::new(normalized)
-        }
-        DataType::Float64 => {
-            let arr: &Float64Array = array.as_primitive::<Float64Type>();
-            if !arr
-                .values()
-                .iter()
-                .any(|v| v.to_bits() == NEG_ZERO_F64_BITS)
-            {
-                return Arc::clone(array);
-            }
-            let normalized: Float64Array =
-                arr.unary(|v| if v.to_bits() << 1 == 0 { 0.0_f64 } else { v });
-            Arc::new(normalized)
-        }
-        DataType::Float16 => {
-            let arr: &Float16Array = array.as_primitive::<Float16Type>();
-            if !arr
-                .values()
-                .iter()
-                .any(|v| v.to_bits() == NEG_ZERO_F16_BITS)
-            {
-                return Arc::clone(array);
-            }
-            let normalized: Float16Array = arr.unary(|v| {
-                if v.to_bits() << 1 == 0 {
-                    half::f16::from_bits(0)
-                } else {
-                    v
-                }
-            });
-            Arc::new(normalized)
-        }
+        DataType::Float16 => of::<Float16Type>(array),
+        DataType::Float32 => of::<Float32Type>(array),
+        DataType::Float64 => of::<Float64Type>(array),
         _ => Arc::clone(array),
     }
 }
 
-/// Replace `-0.0` with `+0.0` in `Float16`, `Float32`, or `Float64` scalar
-/// values. Other variants are returned unchanged. See [`normalize_float_zero`]
-/// for context.
+/// [`normalize_float_zero`] of one value.
 pub fn normalize_float_zero_scalar(scalar: ScalarValue) -> ScalarValue {
     match scalar {
-        ScalarValue::Float32(Some(v)) if v.to_bits() << 1 == 0 => {
-            ScalarValue::Float32(Some(0.0))
-        }
-        ScalarValue::Float64(Some(v)) if v.to_bits() << 1 == 0 => {
-            ScalarValue::Float64(Some(0.0))
-        }
-        ScalarValue::Float16(Some(v)) if v.to_bits() << 1 == 0 => {
-            ScalarValue::Float16(Some(half::f16::from_bits(0)))
-        }
+        ScalarValue::Float16(Some(v)) => ScalarValue::Float16(Some(v.as_one())),
+        ScalarValue::Float32(Some(v)) => ScalarValue::Float32(Some(v.as_one())),
+        ScalarValue::Float64(Some(v)) => ScalarValue::Float64(Some(v.as_one())),
         other => other,
     }
 }
@@ -1446,6 +1429,37 @@ mod tests {
     };
     #[cfg(feature = "sql")]
     use sqlparser::ast::Ident;
+
+    /// Both zeros and every NaN come out in one bit pattern each, NULLs stay, and an array with nothing to change is
+    /// handed on as it is.
+    #[test]
+    fn floats_of_one_value_have_one_pattern() {
+        let nans = [f64::NAN, -f64::NAN, f64::from_bits(0x7ff8_0000_0000_0007)];
+        let bits = |a: &ArrayRef| {
+            let floats = a.as_primitive::<Float64Type>().iter();
+            floats.map(|v| v.map(f64::to_bits)).collect::<Vec<_>>()
+        };
+        for odd in [-0.0, nans[1], nans[2]] {
+            // (the odd one stands past the first run of values looked at)
+            let mut values = vec![Some(1.5); 300];
+            values.extend([Some(odd), None, Some(f64::NAN), Some(0.0)]);
+            let array: ArrayRef = Arc::new(Float64Array::from(values));
+            let one = normalize_float_zero(&array);
+            let as_one = if odd.is_nan() { f64::NAN } else { 0.0 };
+            let want = [Some(as_one), None, Some(f64::NAN), Some(0.0)];
+            assert_eq!(bits(&one)[300..], want.map(|v| v.map(f64::to_bits)));
+            assert!(Arc::ptr_eq(&one, &normalize_float_zero(&one)));
+            let scalar = normalize_float_zero_scalar(ScalarValue::Float64(Some(odd)));
+            assert_eq!(scalar, ScalarValue::Float64(Some(as_one)));
+        }
+        let small = normalize_float_zero_scalar(ScalarValue::Float32(Some(-f32::NAN)));
+        assert_eq!(small, ScalarValue::Float32(Some(f32::NAN)));
+        assert_eq!(
+            (-half::f16::NAN).as_one().to_bits(),
+            half::f16::NAN.to_bits()
+        );
+        assert_eq!((-1.5_f64).as_one(), -1.5);
+    }
 
     #[test]
     fn test_bisect_linear_left_and_right() -> Result<()> {

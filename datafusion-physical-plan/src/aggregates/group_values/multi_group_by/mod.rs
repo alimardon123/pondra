@@ -1807,7 +1807,7 @@ mod tests {
             Some(f16::from_f32(0.0)),
             Some(f16::from_f32(0.0)),
             Some(f16::NAN),
-            Some(f16::NAN),
+            Some(-f16::NAN),
             None,
             None,
         ]));

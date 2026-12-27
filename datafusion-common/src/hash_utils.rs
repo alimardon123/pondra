@@ -94,6 +94,7 @@ use crate::cast::{
 };
 use crate::error::Result;
 use crate::error::{_internal_datafusion_err, _internal_err};
+use crate::utils::FloatAsOne;
 use std::cell::RefCell;
 
 mod build_hasher;
@@ -261,24 +262,19 @@ hash_value!(i8, i16, i32, i64, i128, i256, u8, u16, u32, u64, u128);
 hash_value!(bool, str, [u8], IntervalDayTime, IntervalMonthDayNano);
 
 macro_rules! hash_float_value {
-    ($(($t:ty, $i:ty)),+) => {
+    ($($t:ty),+) => {
         $(impl HashValue for $t {
             fn hash_one<S: BuildHasher>(&self, state: &S) -> u64 {
-                // +0.0 and -0.0 differ only in the sign bit but compare equal
-                // under IEEE 754; normalize -0.0 → +0.0 so Hash agrees with Eq.
-                let bits = <$i>::from_ne_bytes(self.to_ne_bytes());
-                let bits = if bits << 1 == 0 { 0 } else { bits };
-                state.hash_one(bits)
+                // (what compares equal hashes alike)
+                state.hash_one(self.as_one().to_bits())
             }
             fn hash_write(&self, hasher: &mut impl Hasher) {
-                let bits = <$i>::from_ne_bytes(self.to_ne_bytes());
-                let bits: $i = if bits << 1 == 0 { 0 } else { bits };
-                hasher.write(&bits.to_ne_bytes())
+                hasher.write(&self.as_one().to_ne_bytes())
             }
         })+
     };
 }
-hash_float_value!((half::f16, u16), (f32, u32), (f64, u64));
+hash_float_value!(half::f16, f32, f64);
 
 #[cfg(not(feature = "force_hash_collisions"))]
 trait ChildHashing {
@@ -1572,13 +1568,18 @@ mod tests {
     #[test]
     #[cfg(not(feature = "force_hash_collisions"))]
     fn test_create_hashes_with_custom_hasher_normalizes_negative_zero() {
-        let array: ArrayRef = Arc::new(Float64Array::from(vec![0.0, -0.0]));
+        let array: ArrayRef =
+            Arc::new(Float64Array::from(vec![0.0, -0.0, f64::NAN, -f64::NAN]));
         let hash_builder = BuildHasherDefault::<TestHasher>::default();
         let mut hashes = vec![0; array.len()];
 
         create_hashes_with_hasher([&array], &hash_builder, &mut hashes).unwrap();
 
         assert_eq!(hashes[0], hashes[1]);
+        assert_eq!(hashes[2], hashes[3]);
+
+        create_hashes([&array], &RandomState::default(), &mut hashes).unwrap();
+        assert_eq!((hashes[0], hashes[2]), (hashes[1], hashes[3]));
     }
 
     #[test]

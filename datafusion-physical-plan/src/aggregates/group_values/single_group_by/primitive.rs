@@ -24,7 +24,7 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, i256};
 use datafusion_common::hash_utils::RandomState;
-use datafusion_common::utils::split_vec_min_alloc;
+use datafusion_common::utils::{FloatAsOne, split_vec_min_alloc};
 use datafusion_common::{Result, resources_datafusion_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::EmitTo;
@@ -41,9 +41,8 @@ pub trait HashValue {
 
     /// Return a canonical representative whose bit pattern is identical for
     /// all values that should be grouped together. Default is the identity;
-    /// floats override this to fold `-0.0` into `+0.0` so the bit-equal
-    /// `is_eq` check used during insertion treats them as the same group.
-    /// NaN payload bits are preserved.
+    /// floats override this ([`FloatAsOne`]) so the bit-equal `is_eq` check
+    /// used during insertion treats them as the same group.
     #[inline]
     fn canonicalize(self) -> Self
     where
@@ -87,9 +86,7 @@ macro_rules! hash_float {
 
             #[inline]
             fn canonicalize(self) -> Self {
-                let bits = self.to_bits();
-                let bits = if bits << 1 == 0 { 0 } else { bits };
-                Self::from_bits(bits)
+                self.as_one()
             }
         })+
     };
