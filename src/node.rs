@@ -24127,6 +24127,19 @@ mod tests {
                 assert_eq!(run("a", "SELECT * FROM t").await, rows, "{end}");
                 run("a", "DROP TABLE t").await;
             }
+            // (one of several rows goes while it waits for another: it looks at them again from where it read them, not from its locks)
+            for (session, sql) in [("a", "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)"), ("a", "INSERT INTO t VALUES (1, 0)"), ("a", "BEGIN"), ("a", "DELETE FROM t WHERE id = 1"),
+                ("c", "BEGIN"), ("c", "INSERT INTO t VALUES (2, 5)"), ("b", "BEGIN")] {
+                run(session, sql).await;
+            }
+            let ends = async {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                run("a", "COMMIT").await;
+                run("c", "ROLLBACK").await
+            };
+            tokio::join!(run("b", "INSERT INTO t VALUES (1, 9), (2, 9) ON CONFLICT DO NOTHING"), ends);
+            run("b", "COMMIT").await;
+            assert_eq!(run("a", "SELECT * FROM t ORDER BY id").await, "1 9\n2 9");
             marks.abort();
         }
         .await

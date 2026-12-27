@@ -459,3 +459,84 @@ DROP TABLE k2
 
 statement ok
 DROP TABLE k1
+
+# Many rows at once (ADR-190): those that are there and those that aren't, a WHERE that leaves some, a key given twice, and a table that names itself, where a row that is changed may name one that comes with it.
+statement ok
+CREATE TABLE pm (k BIGINT PRIMARY KEY, v TEXT NOT NULL CHECK (v <> 'bad'), n INT DEFAULT 7)
+
+statement ok
+INSERT INTO pm VALUES (1, 'a', 1), (2, 'b', 2)
+
+query TTT
+INSERT INTO pm VALUES (3, 'c', 3), (2, 'y', 20), (4, 'd', DEFAULT), (1, 'x', 10) ON CONFLICT (k) DO UPDATE SET v = excluded.v || pm.v, n = pm.n + excluded.n RETURNING k, v, n
+----
+3 c 3
+2 yb 22
+4 d 7
+1 xa 11
+
+query TTT
+INSERT INTO pm VALUES (1, 'q', 0), (2, 'q', 0), (5, 'q', 0) ON CONFLICT (k) DO UPDATE SET v = excluded.v, n = NULL WHERE pm.n > 11 RETURNING *
+----
+2 q NULL
+5 q 0
+
+query TTT
+INSERT INTO pm VALUES (6, 'f', 1), (6, 'g', 2), (1, 'h', 3) ON CONFLICT (k) DO NOTHING RETURNING *
+----
+6 f 1
+
+statement error 21000
+INSERT INTO pm VALUES (7, 'f', 1), (7, 'g', 2) ON CONFLICT (k) DO UPDATE SET n = 0
+
+statement error 23514
+INSERT INTO pm VALUES (7, 'f', 1), (1, 'bad', 2) ON CONFLICT (k) DO UPDATE SET n = 0
+
+statement error 23514
+INSERT INTO pm VALUES (7, 'f', 1), (1, 'g', 2) ON CONFLICT (k) DO UPDATE SET v = 'bad'
+
+statement error 23502
+INSERT INTO pm VALUES (7, 'f', 1), (1, NULL, 2) ON CONFLICT (k) DO NOTHING
+
+statement ok
+INSERT INTO pm VALUES (7, 'f', 1), (1, 'g', 2) ON CONFLICT (k) DO UPDATE SET n = (SELECT count(*) FROM pm)
+
+statement error 42702
+INSERT INTO pm VALUES (8, 'f', 1), (1, 'g', 2) ON CONFLICT (k) DO UPDATE SET n = v
+
+statement error 42703
+INSERT INTO pm VALUES (8, 'f', 1), (1, 'g', 2) ON CONFLICT (k) DO UPDATE SET n = excluded.nope
+
+query TTT
+SELECT * FROM pm ORDER BY k
+----
+1 xa 6
+2 q NULL
+3 c 3
+4 d 7
+5 q 0
+6 f 1
+7 f 1
+
+statement ok
+CREATE TABLE staff (id INT PRIMARY KEY, boss INT REFERENCES staff (id))
+
+statement ok
+INSERT INTO staff VALUES (1, NULL)
+
+query TT
+INSERT INTO staff VALUES (1, 2), (2, NULL), (3, 1) ON CONFLICT (id) DO UPDATE SET boss = excluded.boss RETURNING id, boss
+----
+1 2
+2 NULL
+3 1
+
+statement error 23503
+INSERT INTO staff VALUES (1, 9), (4, NULL) ON CONFLICT (id) DO UPDATE SET boss = excluded.boss
+
+query TT
+SELECT * FROM staff ORDER BY id
+----
+1 2
+2 NULL
+3 1
