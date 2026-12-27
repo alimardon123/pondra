@@ -4518,7 +4518,7 @@ mod tests {
     /// column's scale in a ROLLUP's children (`rewrite_typed`) keeps the set's own name and answers.
     #[tokio::test]
     async fn a_decimal_product_is_the_same_answer_in_native_integers() {
-        use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int32Array, RecordBatch};
+        use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int16Array, Int32Array, Int64Array, RecordBatch};
         use datafusion::arrow::datatypes::{Field, Schema};
         let dec = |v: Vec<Option<i128>>, p: u8, s: i8| -> ArrayRef { Arc::new(Decimal128Array::from(v).with_precision_and_scale(p, s).unwrap()) };
         let table = |fields: Vec<Field>, columns: Vec<ArrayRef>| RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
@@ -4531,6 +4531,8 @@ mod tests {
                 Field::new("c", DataType::Decimal128(15, 4), false),
                 Field::new("n", DataType::Decimal128(10, 2), false),
                 Field::new("m", DataType::Decimal128(10, 2), false),
+                Field::new("h", DataType::Int16, false),
+                Field::new("q", DataType::Int64, true),
             ],
             vec![
                 Arc::new(Int32Array::from(vec![1, 1, 2, 2, 3])),
@@ -4539,6 +4541,8 @@ mod tests {
                 dec(vec![Some(5_000), Some(12_500), Some(-30_000), Some(1), Some(0)], 15, 4),
                 dec(vec![Some(1_234_567_890), Some(-150), Some(0), Some(5), Some(99)], 10, 2),
                 dec(vec![Some(-150), Some(200), Some(7), Some(5), Some(-99)], 10, 2),
+                Arc::new(Int16Array::from(vec![3, -4, i16::MAX, 0, i16::MIN])),
+                Arc::new(Int64Array::from(vec![Some(3), None, Some(i64::MAX), Some(-7), Some(i64::MIN)])),
             ],
         );
         let u = table(vec![Field::new("x", DataType::Decimal128(31, 4), true)], vec![dec(vec![Some(30_000), Some(-62_500), Some(3_086_419_725_308_500), Some(7)], 31, 4)]);
@@ -4552,6 +4556,11 @@ mod tests {
         }
         assert!(plan_of(&ctx, "SELECT a * b FROM t").await.contains("pondra_multiply"));
         assert!(!plan_of(&plain, "SELECT a * b FROM t").await.contains("pondra_multiply"));
+        // (a whole number is read as it is, with no cast; one cast to another DECIMAL than its type's keeps it)
+        for (sql, call) in [("SELECT q * n FROM t", "pondra_multiply(t.q, t.n)"), ("SELECT n * k FROM t", "pondra_multiply(t.n, t.k)"), ("SELECT CAST(k AS DECIMAL(12, 0)) * n FROM t", "pondra_multiply(CAST(t.k AS Decimal128(12, 0)), t.n)")] {
+            let plan = plan_of(&ctx, sql).await;
+            assert!(plan.contains(call), "{sql}: {call} in {plan}");
+        }
         let same = [
             "SELECT a * b FROM t ORDER BY k, a",
             "SELECT a * 1.5 FROM t ORDER BY k, a",
@@ -4568,6 +4577,9 @@ mod tests {
             "SELECT t.k, u.x FROM t JOIN u ON t.a * t.b = u.x ORDER BY t.k, u.x",
             "SELECT sum(a * b), avg(a * b) FROM t",
             "SELECT n * m FROM t ORDER BY k, a",
+            "SELECT q * b, b * q, k * n, h * a, q * 1.5, 2.25 * h, q * 0.5 * n FROM t ORDER BY k, a",
+            "SELECT sum(q * n), avg(k * a), sum(q * q * n) FROM t WHERE q BETWEEN -1000 AND 1000 AND h * a < 5000",
+            "SELECT CAST(q AS DECIMAL(20, 1)) * n, CAST(k AS DECIMAL(12, 0)) * n, CAST(q AS DECIMAL(20, 0)) * CAST(k AS DECIMAL(10, 0)) FROM t WHERE k < 3 AND q < 9 ORDER BY k, a",
         ];
         for sql in same {
             assert_eq!(answer(&ctx, sql).await, answer(&plain, sql).await, "{sql}: the types, names and answers without the rule");
