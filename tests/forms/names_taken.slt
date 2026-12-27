@@ -1,0 +1,209 @@
+# A name one relation of a schema has is no other's: an index, a UNIQUE's or a key's own index among them; and a view that would
+# read itself is refused, since nothing could read it. Each answer is Postgres 16's (its 42P17 comes once such a view is read).
+statement ok
+CREATE TABLE tk (id INT PRIMARY KEY, k INT, z INT)
+
+statement ok
+CREATE TABLE tk2 (id INT PRIMARY KEY, k INT)
+
+statement ok
+CREATE UNIQUE INDEX tk_one ON tk (k)
+
+statement ok
+CREATE INDEX tk_two ON tk (z)
+
+statement error 42P07 relation "tk_one" already exists
+CREATE INDEX tk_one ON tk (z)
+
+statement error 42P07 relation "tk_one" already exists
+CREATE INDEX tk_one ON tk2 (k)
+
+statement error 42P07 relation "tk_two" already exists
+CREATE UNIQUE INDEX tk_two ON tk (z)
+
+statement error 42P07 relation "tk_two" already exists
+ALTER TABLE tk2 ADD CONSTRAINT tk_two UNIQUE (k)
+
+statement error 42P07 relation "tk_pkey" already exists
+CREATE INDEX tk_pkey ON tk2 (k)
+
+statement error 42P07 relation "tk_one" already exists
+ALTER INDEX tk_two RENAME TO tk_one
+
+statement ok
+CREATE INDEX IF NOT EXISTS tk_one ON tk (z)
+
+# (a name of its own is found where the usual one is a UNIQUE's)
+statement ok
+CREATE UNIQUE INDEX ON tk (z)
+
+statement ok
+CREATE INDEX ON tk (z)
+
+query T
+SELECT indexname FROM pg_indexes WHERE tablename = 'tk' ORDER BY 1
+----
+tk_one
+tk_pkey
+tk_two
+tk_z_idx
+tk_z_idx1
+
+statement ok
+DROP TABLE tk
+
+statement ok
+CREATE INDEX tk_one ON tk2 (k)
+
+statement ok
+CREATE VIEW tv AS SELECT id, k FROM tk2
+
+statement ok
+CREATE VIEW tv2 AS SELECT id FROM tv
+
+statement error 42P17
+CREATE OR REPLACE VIEW tv AS SELECT id, k FROM tv
+
+statement error 42P17
+CREATE OR REPLACE VIEW tv AS SELECT id, 1 AS k FROM tv2
+
+# (a WITH query of the view's name is another's)
+statement ok
+CREATE OR REPLACE VIEW tv AS WITH tv AS (SELECT id, k + 1 AS k FROM tk2) SELECT id, k FROM tv
+
+statement ok
+DROP VIEW tv2
+
+statement ok
+DROP VIEW tv
+
+statement error 42P07
+CREATE VIEW tk2 AS SELECT 1 AS x
+
+statement error 42809
+CREATE OR REPLACE VIEW tk2 AS SELECT 1 AS x
+
+statement ok
+DROP TABLE tk2
+
+# (a name given to none is numbered past any relation's; one said IF NOT EXISTS is there whatever has it)
+statement ok
+CREATE TABLE tn (k INT, z INT)
+
+statement ok
+CREATE TABLE tn2 (id INT PRIMARY KEY, k INT)
+
+statement ok
+CREATE INDEX ON tn (z)
+
+statement ok
+CREATE UNIQUE INDEX ON tn (z)
+
+statement ok
+CREATE UNIQUE INDEX ON tn (z)
+
+statement ok
+CREATE INDEX tn_k_key ON tn (k)
+
+statement ok
+ALTER TABLE tn ADD UNIQUE (k)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS tn_k_key ON tn (k)
+
+statement ok
+CREATE INDEX IF NOT EXISTS tn_z_idx1 ON tn2 (k)
+
+query T
+SELECT indexname FROM pg_indexes WHERE tablename = 'tn' ORDER BY 1
+----
+tn_k_key
+tn_k_key1
+tn_z_idx
+tn_z_idx1
+tn_z_idx2
+
+statement error 42P07
+ALTER TABLE tn2 ADD CONSTRAINT tn_k_key1 UNIQUE (k)
+
+statement ok
+ALTER TABLE tn2 ADD CONSTRAINT tu UNIQUE (k)
+
+statement error 42P07
+ALTER TABLE tn2 RENAME CONSTRAINT tu TO tn_k_key
+
+statement ok
+ALTER TABLE tn2 RENAME CONSTRAINT tu TO tv
+
+# (a transaction holds the names it gives, and has those its drops let go)
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE tn2 DROP CONSTRAINT tv
+
+statement ok
+CREATE INDEX tv ON tn (k)
+
+statement ok
+COMMIT
+
+query TT
+SELECT tablename, indexname FROM pg_indexes WHERE indexname IN ('tv', 'tn2_pkey') ORDER BY 1
+----
+tn tv
+tn2 tn2_pkey
+
+statement ok
+BEGIN
+
+statement error 42P07
+ALTER TABLE tn2 ADD CONSTRAINT tn_z_idx UNIQUE (k)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE tn2 ADD UNIQUE (k)
+
+statement error 42P07
+CREATE INDEX tn2_k_key ON tn (k)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE tn3 (id INT PRIMARY KEY)
+
+statement error 42P07
+CREATE INDEX tn3_pkey ON tn2 (k)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE tn2
+
+statement ok
+CREATE INDEX tn2_pkey ON tn (k)
+
+statement ok
+COMMIT
+
+query TT
+SELECT tablename, indexname FROM pg_indexes WHERE indexname IN ('tv', 'tn2_pkey') ORDER BY 2
+----
+tn tn2_pkey
+tn tv
+
+statement ok
+DROP TABLE tn
