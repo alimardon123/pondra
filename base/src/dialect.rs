@@ -6,10 +6,12 @@
 //!
 //! Every other method is GenericDialect's (`generic!`), and so is its `TypeId`, which sqlparser's `dialect_of!` asks.
 //! The corpus test holds the two to one reading of every text generic reads. Both read a column named `index` or `key`
-//! as a column, where generic reads MySQL's index, and `RENAME CONSTRAINT`, which it refuses (`columns_named`).
+//! as a column, where generic reads MySQL's index, and `RENAME CONSTRAINT` and `CREATE TABLE t (a, b) AS`, which it refuses
+//! (`columns_named`).
+//! Both read the clause behind a select list with no FROM (`is_select_item_alias`) and DuckDB's `s.trim()` (`dot_call`).
 use crate::sorts::Sorts;
 use crate::passes::{Hook, Parse};
-use datafusion::sql::sqlparser::ast::{Expr, Statement};
+use datafusion::sql::sqlparser::ast::{Expr, ObjectName, Statement};
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect};
 use datafusion::sql::sqlparser::keywords::{Keyword, RESERVED_FOR_COLUMN_ALIAS};
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
@@ -319,6 +321,13 @@ macro_rules! generic_methods {
             ;
             is_delimited_identifier_start, is_identifier_start, is_identifier_part
         );
+
+        // (FOR with another word behind it begins the clause after a select list, `SELECT 1 FOR UPDATE`, and names no item without
+        // AS, as in Postgres; ON never names one: `names_an_item`)
+        fn is_select_item_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser) -> bool {
+            let clause = *kw == Keyword::FOR && matches!(&parser.peek_token_ref().token, Token::Word(w) if w.keyword != Keyword::FROM);
+            explicit || (!clause && self.is_column_alias(kw, parser))
+        }
     };
 }
 
@@ -344,7 +353,7 @@ impl Dialect for Fallback {
                 return Some(read);
             }
         }
-        literal(parser)
+        literal(parser).or_else(|| dot_call(parser))
     }
 
     fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
@@ -385,7 +394,7 @@ impl Dialect for Fallback {
 /// GenericDialect, with sqlparser's literal arm of `parse_prefix` taken before the type it tries first (`literal`): the front's
 /// own parse of a text (`parsed::made`). Written against sqlparser 0.62.0, every method GenericDialect answers itself copied
 /// (`generic_methods!`, `the_generic_list_is_sqlparsers_own`); its trees are GenericDialect's, held so over the corpus
-/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`, `(s).*`, and an
+/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`, `is_select_item_alias`, `(s).*`, and an
 /// ALTER COLUMN … TYPE's USING, which GenericDialect refuses: its expression is Pondra's to plan, as the copy of the rows reads it.
 #[derive(Debug, Default)]
 pub struct Generic;
@@ -400,11 +409,30 @@ impl Dialect for Generic {
 
     fn is_column_alias(&self, kw: &Keyword, _: &mut Parser) -> bool { names_an_item(kw) }
 
-    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> { literal(parser) }
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> { literal(parser).or_else(|| dot_call(parser)) }
 
     fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> { columns_named(self, parser) }
 
     generic_methods!();
+}
+
+/// A call behind a dot of a function that sqlparser reads in a grammar of its own (`trim(BOTH …)`): DuckDB's `s.trim()` and
+/// `s.substr(1, 2)`, whose first argument is what stands before the dot, read as any function's call is. GenericDialect
+/// refused the first, and took the second's arguments for a text and a place in it.
+fn dot_call(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    use Keyword::{CEIL, FLOOR, OVERLAY, SUBSTR, SUBSTRING, TRIM};
+    let [name, open] = p.peek_tokens_ref::<2>();
+    let Token::Word(w) = &name.token else { return None };
+    if !matches!(w.keyword, CEIL | FLOOR | OVERLAY | SUBSTR | SUBSTRING | TRIM) || open.token != Token::LParen {
+        return None;
+    }
+    let name = w.to_ident(name.span);
+    let before = (0..p.index()).rev().map(|i| &p.token_at(i).token).find(|t| !matches!(t, Token::Whitespace(_)));
+    if before != Some(&Token::Period) {
+        return None;
+    }
+    p.next_token();
+    Some(p.parse_function(ObjectName::from(vec![name])))
 }
 
 /// A CREATE TABLE or ALTER TABLE at `p`'s place whose column is named `index`, `key`, `fulltext` or `spatial`, read with the
@@ -418,6 +446,11 @@ fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Pa
         return None;
     }
     let r = Rest::of(p);
+    let create = r.is(0, Keyword::CREATE);
+    let data = if create { with_data(&r) } else { vec![] };
+    if !data.is_empty() {
+        return spliced(d, p, data);
+    }
     let mut at = 1 + (1..=4).find(|&i| r.is(i, Keyword::TABLE))?; // (CREATE OR REPLACE TEMP TABLE)
     while [Keyword::IF, Keyword::NOT, Keyword::EXISTS, Keyword::ONLY].iter().any(|&k| r.is(at, k)) {
         at += 1;
@@ -426,7 +459,6 @@ fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Pa
         at += 2;
     }
     at += 1; // (past the table's name)
-    let create = r.is(0, Keyword::CREATE);
     if !create && r.is(at, Keyword::RENAME) && r.is(at + 1, Keyword::CONSTRAINT) && !r.is(at + 2, Keyword::TO) {
         let as_it_is = r.splice(at, at, vec![]);
         return spliced(&PostgreSqlDialect {}, p, vec![as_it_is]);
@@ -435,12 +467,20 @@ fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Pa
         if *r.token(at) != Token::LParen {
             return None;
         }
+        let named = names_alone(&r, at);
+        if !named.is_empty() {
+            return spliced(d, p, named);
+        }
         at += 1;
     }
     let mut edits = Vec::new();
     let mut begins = true; // (a column of the list, or an action of the ALTER)
     for i in r.level(at) {
         if std::mem::replace(&mut begins, *r.token(i) == Token::Comma) {
+            if create && r.is(i, Keyword::LIKE) {
+                edits.extend(like_table(&r, i));
+                continue;
+            }
             // (`DROP index` ends there, or in CASCADE or RESTRICT: MySQL's DROP INDEX names one)
             let ends = |i| matches!(r.token(i), Token::EOF | Token::Comma) || r.is(i, Keyword::CASCADE) || r.is(i, Keyword::RESTRICT);
             let named = match create {
@@ -455,6 +495,82 @@ fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Pa
         }
     }
     spliced(d, p, edits)
+}
+
+/// The list at `open` of a `CREATE TABLE t (a, b) AS query`, where it is of names alone: they are those of the query's columns, as
+/// a WITH's list says them, `CREATE TABLE t AS WITH __named (a, b) AS (query) SELECT * FROM __named`. (One that ends before the
+/// query's does leaves the others their names.)
+fn names_alone(r: &Rest, open: usize) -> Vec<Splice> {
+    let Some(close) = r.close_of(open) else { return vec![] };
+    let Some(query) = r.level(close + 1).find(|&i| r.is(i, Keyword::AS)) else { return vec![] };
+    let mut names = Vec::new();
+    for i in open + 1..close {
+        match r.token(i) {
+            Token::Word(w) if (i - open) % 2 == 1 => names.push(if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() }),
+            Token::Comma if (i - open) % 2 == 0 => {}
+            _ => return vec![],
+        }
+    }
+    if names.iter().enumerate().any(|(i, n)| names[..i].contains(n)) {
+        // (a name twice is refused as any CREATE TABLE's is, by its list: a hook's own refusal would be said only where a look of the
+        // front's found something in the text)
+        let typed = (open + 1..close).step_by(2).map(|i| r.splice(i + 1, i + 1, vec![Piece::Text(" INT".into())]));
+        return typed.chain([r.splice(query, r.len(), vec![])]).collect();
+    }
+    let list = vec![Piece::Text("WITH __named".into()), Piece::Same(open, close + 1), Piece::Text("AS (".into())];
+    let end = vec![Piece::Text(") SELECT * FROM __named".into())];
+    vec![r.splice(open, close + 1, vec![]), r.splice(query + 1, query + 1, list), r.splice(r.len(), r.len(), end)]
+}
+
+/// Postgres's `LIKE t [INCLUDING … | EXCLUDING …]` at `i` of a CREATE TABLE's list, as a column that GenericDialect reads: one
+/// named `like` of the type `t(including, …, excluding, …)`, which `rules::create::like` takes apart. (Nothing else is: `like`
+/// is a word Postgres and DuckDB keep, and one a user names a column by stands in quotes.) A table named as a type is
+/// (`LIKE date`) goes in quotes. None where other words follow: sqlparser refuses them.
+fn like_table(r: &Rest, i: usize) -> Vec<Splice> {
+    let mut end = i + 2;
+    while *r.token(end) == Token::Period {
+        end += 2;
+    }
+    let mut words = Vec::new();
+    let mut at = end;
+    while (r.named(at, "including") || r.named(at, "excluding")) && matches!(r.token(at + 1), Token::Word(_)) {
+        words.extend([r.token(at).to_string(), r.token(at + 1).to_string()]);
+        at += 2;
+    }
+    if !matches!(r.token(at), Token::Comma | Token::RParen) {
+        return vec![];
+    }
+    let mut edits = Vec::new();
+    if let Token::Word(w) = r.token(i + 1) {
+        if w.quote_style.is_none() && w.keyword != Keyword::NoKeyword {
+            edits.push(r.splice(i + 1, i + 2, vec![Piece::Text(crate::text::quoted(&w.value.to_lowercase()))]));
+        }
+    }
+    if !words.is_empty() {
+        edits.push(r.splice(end, at, vec![Piece::Text(format!("({})", words.join(", ").to_lowercase()))]));
+    }
+    edits
+}
+
+/// Postgres's and DuckDB's `WITH DATA` and `WITH NO DATA` behind the query of a CREATE TABLE … AS or a CREATE MATERIALIZED VIEW:
+/// the statement without them, a table's query with no row of it (`(q) LIMIT 0`). A materialized view is kept as its tables
+/// change, so it holds its rows either way.
+fn with_data(r: &Rest) -> Vec<Splice> {
+    let n = r.len();
+    let none = r.is(n.wrapping_sub(2), Keyword::NO);
+    let with = n.wrapping_sub(if none { 3 } else { 2 });
+    if !r.named(n.wrapping_sub(1), "data") || !r.is(with, Keyword::WITH) {
+        return vec![];
+    }
+    let table = (1..=4).any(|i| r.is(i, Keyword::TABLE));
+    if !table && !(1..=4).any(|i| r.is(i, Keyword::MATERIALIZED)) {
+        return vec![];
+    }
+    let Some(query) = r.level(0).find(|&i| r.is(i, Keyword::AS)) else { return vec![] };
+    match none && table {
+        true => vec![r.splice(query + 1, query + 1, vec![Piece::Text("(".into())]), r.splice(with, n, vec![Piece::Text(") LIMIT 0".into())])],
+        false => vec![r.splice(with, n, vec![])],
+    }
 }
 
 /// Whether the word at `i` (`columns_named`'s) starts MySQL's index: `INDEX (a)`, `KEY k (a)`, `INDEX k USING BTREE (a)`,
@@ -731,6 +847,65 @@ mod tests {
             let want = Parser::parse_sql(&GenericDialect {}, sql);
             assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
             assert_eq!(Parser::parse_sql(&fallback, sql), want, "the fallback reads otherwise: {sql}");
+        }
+    }
+
+    /// `WITH [NO] DATA` behind a query that makes a table is taken off, and gives it no row; another statement's stays.
+    #[test]
+    fn a_table_made_with_no_data_is_made_of_no_rows() {
+        use super::*;
+        let read = |sql: &str| Parser::parse_sql(&Generic, sql).map(|all| all[0].to_string()).map_err(|e| e.to_string());
+        for (sql, want) in [
+            ("CREATE TABLE a AS SELECT x FROM t ORDER BY x LIMIT 5 WITH NO DATA", "CREATE TABLE a AS (SELECT x FROM t ORDER BY x LIMIT 5) LIMIT 0"),
+            ("CREATE TEMP TABLE a (y) AS WITH q AS (SELECT 1) SELECT * FROM q UNION SELECT 2 WITH NO DATA", "CREATE TEMPORARY TABLE a AS WITH __named (y) AS ((WITH q AS (SELECT 1) SELECT * FROM q UNION SELECT 2) LIMIT 0) SELECT * FROM __named"),
+            ("CREATE TABLE IF NOT EXISTS s.a (y, \"Z\") AS FROM t SELECT x, z", "CREATE TABLE IF NOT EXISTS s.a AS WITH __named (y, \"Z\") AS (FROM t SELECT x, z) SELECT * FROM __named"),
+            ("CREATE TABLE a AS SELECT g, count(*) FROM t GROUP BY g WITH DATA;", "CREATE TABLE a AS SELECT g, count(*) FROM t GROUP BY g"),
+            ("CREATE MATERIALIZED VIEW a AS SELECT g FROM t GROUP BY g WITH NO DATA", "CREATE MATERIALIZED VIEW a AS SELECT g FROM t GROUP BY g"),
+        ] {
+            assert_eq!(read(sql).as_deref(), Ok(want), "{sql}");
+        }
+        assert!(read("CREATE VIEW a AS SELECT g FROM t GROUP BY g WITH NO DATA").is_err());
+    }
+
+    /// A call behind a dot of a function sqlparser reads in a grammar of its own is a call, as any other name's is
+    /// (`s.upper()`), and what follows it is read on.
+    #[test]
+    fn a_special_functions_dot_call_is_a_call() {
+        use super::*;
+        let fallback = Fallback { hooks: vec![], used: RefCell::new(vec![]) };
+        // (each beside the same text with a name of no grammar in the function's place)
+        for (sql, name) in [
+            ("SELECT s.trim(), t.s.trim('h').upper(), 'x'.trim() || s FROM t WHERE -(s).trim()::INT > 1", "trim"),
+            ("SELECT s.substr(1, 2), s.lower().substr(2)[1:1], (a || 'x').substr(1, 2).upper() FROM t", "substr"),
+            ("SELECT s.substring(2) AS a FROM t ORDER BY t.s.substring(1)", "substring"),
+            ("SELECT x.ceil(), (x + 1).ceil(2) FROM t", "ceil"),
+        ] {
+            for d in [&Generic as &dyn Dialect, &fallback] {
+                let read = |sql: &str| Parser::parse_sql(d, sql).map(|all| all.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map_err(|e| e.to_string());
+                let other = Parser::parse_sql(&GenericDialect {}, &sql.replace(name, "upper")).unwrap_or_else(|e| panic!("{sql}: {e}"));
+                assert_eq!(read(sql), Ok(vec![sql.to_string()]), "{sql}");
+                assert_eq!(Parser::parse_sql(d, &sql.replace(name, "upper")), Ok(other), "{sql}");
+            }
+        }
+        assert!(Parser::parse_sql(&Generic, "SELECT s.trim (1").is_err());
+    }
+
+    /// The clause after a select list with no FROM is one, in the front's parse and the fallback alike; a last item named with
+    /// the clause's word alone keeps its name.
+    #[test]
+    fn a_clause_after_a_select_list_is_no_items_name() {
+        use super::*;
+        let fallback = Fallback { hooks: vec![], used: RefCell::new(vec![]) };
+        for (sql, reads) in [
+            ("INSERT INTO k SELECT 1, 'x' ON CONFLICT (id) DO NOTHING", "INSERT INTO k SELECT 1, 'x' ON CONFLICT(id) DO NOTHING"),
+            ("INSERT INTO k SELECT 1 UNION ALL SELECT 2 ON CONFLICT DO NOTHING", "INSERT INTO k SELECT 1 UNION ALL SELECT 2 ON CONFLICT DO NOTHING"),
+            ("SELECT f(1) FOR UPDATE", "SELECT f(1) FOR UPDATE"),
+            ("SELECT 1 window, 2 AS on, 3 for FROM t", "SELECT 1 AS window, 2 AS on, 3 AS for FROM t"),
+        ] {
+            for d in [&Generic as &dyn Dialect, &fallback] {
+                let read: Vec<String> = Parser::parse_sql(d, sql).unwrap_or_else(|e| panic!("{sql}: {e}")).iter().map(|s| s.to_string()).collect();
+                assert_eq!(read, [reads], "{sql}");
+            }
         }
     }
 
