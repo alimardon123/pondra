@@ -5102,9 +5102,16 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
                     ("starts_with" | "prefix" | "startswith", 2) => Held::Bool(t(0)?.starts_with(&t(1)?)),
                     ("ends_with" | "suffix" | "endswith", 2) => Held::Bool(t(0)?.ends_with(&t(1)?)),
                     ("contains", 2) => Held::Bool(t(0)?.contains(&t(1)?)),
-                    // (as written, or both as a regexp_like by the time they are read: `lambda_matches`, `dialect_fns::call`)
-                    ("regexp_matches" | "regexp_like", 2) => matched(a[0], t(1)?, false)?,
-                    ("regexp_full_match", 2) => matched(a[0], full_match(&t(1)?), false)?,
+                    // (as written, or both as a regexp_like by the time they are read, with options in Postgres's letters: `lambda_matches`,
+                    // `dialect_fns::call`)
+                    ("regexp_matches" | "regexp_like" | "regexp_full_match", 2 | 3) => {
+                        let options = if vals.len() == 3 { t(2)? } else { String::new() };
+                        let re = match n.as_str() {
+                            "regexp_full_match" => crate::pg_matches::regex(&full_match(&t(1)?), &crate::pg_matches::duck_flags(&options)?)?,
+                            _ => crate::pg_matches::regex(&t(1)?, &options)?,
+                        };
+                        Held::Bool(re.is_match(&t(0)?))
+                    }
                     _ => bail!(refused_body(e)),
                 }
             }
@@ -6333,6 +6340,8 @@ mod tests {
         assert_eq!(held("c -> c LIKE 'id\\_'"), Vec::<&str>::new());
         assert_eq!(held("c -> c LIKE 'i!d%' ESCAPE '!'"), ["id", "idx"]);
         assert_eq!(held("c -> regexp_full_match(c, 'i.*')"), ["id", "idx"]);
+        assert_eq!(held("c -> regexp_full_match(c, 'n.*', 'i')"), ["Name"]);
+        assert_eq!(held(r"c -> regexp_like(c, '\A(?:N.*)\z', 'pi')"), ["Name"]); // (the same, as `dialect_fns::call` writes it)
         assert_eq!(held("c -> starts_with(c, 'i') AND NOT ends_with(c, 'x')"), ["id"]);
         let (p, b) = body("c -> md5(c) = 'x'");
         assert!(name_holds(&b, &p, "id").unwrap_err().to_string().contains("reads md5"));

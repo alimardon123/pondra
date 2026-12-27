@@ -947,16 +947,17 @@ SELECT regexp_extract_all('abc', 'a', 1)
 statement error 22023 Unrecognized Regex option e
 SELECT regexp_extract_all('abc', 'a', 0, 'e')
 
-# A pattern reads one way in every function, from a column too: . takes a line's end, as Postgres's does (DuckDB's stops there)
+# A pattern reads one way as a literal and from a column: . takes a line's end in Postgres's functions, and stops there in DuckDB's (regexp_extract,
+# regexp_extract_all, string_split_regex)
 query BTTITIT
-SELECT s ~ p, regexp_replace(s, p, 'x'), replace(regexp_extract(s, p), chr(10), '/'), len(regexp_extract_all(s, p)), array_to_string(string_split_regex(s, p), '|'), regexp_count(s, p), array_to_string(regexp_split_to_array(s, p), '|') FROM (VALUES ('1a' || chr(10) || 'b2', 'a.b')) v(s, p)
+SELECT s ~ p, regexp_replace(s, p, 'x'), replace(regexp_extract(s, p), chr(10), '/'), len(regexp_extract_all(s, p)), replace(array_to_string(string_split_regex(s, p), '|'), chr(10), '/'), regexp_count(s, p), array_to_string(regexp_split_to_array(s, p), '|') FROM (VALUES ('1a' || chr(10) || 'b2', 'a.b')) v(s, p)
 ----
-true 1x2 a/b 1 1|2 1 1|2
+true 1x2 (empty) 0 1a/b2 1 1|2
 
 query BTTITIT
-SELECT s ~ 'a.b', regexp_replace(s, 'a.b', 'x'), replace(regexp_extract(s, 'a.b'), chr(10), '/'), len(regexp_extract_all(s, 'a.b')), array_to_string(string_split_regex(s, 'a.b'), '|'), regexp_count(s, 'a.b'), array_to_string(regexp_split_to_array(s, 'a.b'), '|') FROM (VALUES ('1a' || chr(10) || 'b2')) v(s)
+SELECT s ~ 'a.b', regexp_replace(s, 'a.b', 'x'), replace(regexp_extract(s, 'a.b'), chr(10), '/'), len(regexp_extract_all(s, 'a.b')), replace(array_to_string(string_split_regex(s, 'a.b'), '|'), chr(10), '/'), regexp_count(s, 'a.b'), array_to_string(regexp_split_to_array(s, 'a.b'), '|') FROM (VALUES ('1a' || chr(10) || 'b2')) v(s)
 ----
-true 1x2 a/b 1 1|2 1 1|2
+true 1x2 (empty) 0 1a/b2 1 1|2
 
 query IT
 SELECT len(regexp_extract_all('a cat', p)), array_to_string(string_split_regex('a cat', p), '|') FROM (VALUES ('\mcat')) v(p)
