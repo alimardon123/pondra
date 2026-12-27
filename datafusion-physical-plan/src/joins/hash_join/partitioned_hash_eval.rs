@@ -14,27 +14,30 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Hash computation and hash table lookup expressions for dynamic filtering
 
 use std::{fmt::Display, hash::Hash, sync::Arc};
 
 use arrow::{
-    array::{ArrayRef, UInt64Array},
+    array::{ArrayRef, BooleanArray, UInt64Array},
     datatypes::{DataType, Schema},
     record_batch::RecordBatch,
 };
-use datafusion_common::Result;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::{create_hashes, with_hashes};
 #[cfg(feature = "proto")]
 use datafusion_common::internal_err;
+use datafusion_common::{NullEquality, Result};
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr_common::physical_expr::{
     DynHash, PhysicalExpr, PhysicalExprRef,
 };
 
+use super::key_bits::KeyBits;
 use crate::joins::Map;
+use crate::joins::utils::matchable_join_keys;
 
 /// RandomState wrapper that preserves the seed used to create it.
 ///
@@ -261,8 +264,8 @@ pub struct HashTableLookupExpr {
     on_columns: Vec<PhysicalExprRef>,
     /// Random state for hashing (with seeds preserved for serialization)
     random_state: SeededRandomState,
-    /// Map to check against (hash table or array map)
-    map: Arc<Map>,
+    /// What to look them up in
+    keys: Keys,
     /// Description for display
     description: String,
 }
@@ -286,8 +289,44 @@ impl HashTableLookupExpr {
         Self {
             on_columns,
             random_state,
-            map,
+            keys: Keys::Map(map),
             description,
+        }
+    }
+
+    /// The same of every part of a partitioned join, by the bits of their keys' hashes.
+    pub(super) fn of_all(
+        on_columns: Vec<PhysicalExprRef>,
+        random_state: SeededRandomState,
+        bits: Arc<KeyBits>,
+        nulls: NullEquality,
+        description: String,
+    ) -> Self {
+        Self {
+            on_columns,
+            random_state,
+            keys: Keys::Bits(bits, nulls),
+            description,
+        }
+    }
+}
+
+/// The keys that a [`HashTableLookupExpr`] looks rows up in.
+#[derive(Clone)]
+enum Keys {
+    /// One build side's (hash table or array map)
+    Map(Arc<Map>),
+    /// Those of all the build sides of a partitioned join. A key that is NULL is in where it equals another: the bits, unlike
+    /// the tables, hold what each build side's NULLs hash to
+    Bits(Arc<KeyBits>, NullEquality),
+}
+
+impl Keys {
+    /// Where they lie, which tells one join's from another's.
+    fn at(&self) -> *const () {
+        match self {
+            Keys::Map(map) => Arc::as_ptr(map).cast(),
+            Keys::Bits(bits, _) => Arc::as_ptr(bits).cast(),
         }
     }
 }
@@ -316,7 +355,7 @@ impl Hash for HashTableLookupExpr {
         // hash maps to have the same content in practice.
         // Theoretically this is a public API and users could create identical hash maps,
         // but that seems unlikely and not worth paying the cost of deep comparison all the time.
-        Arc::as_ptr(&self.map).hash(state);
+        self.keys.at().hash(state);
     }
 }
 
@@ -332,7 +371,7 @@ impl PartialEq for HashTableLookupExpr {
         self.on_columns == other.on_columns
             && self.description == other.description
             && self.random_state.seed() == other.random_state.seed()
-            && Arc::ptr_eq(&self.map, &other.map)
+            && self.keys.at() == other.keys.at()
     }
 }
 
@@ -353,12 +392,12 @@ impl PhysicalExpr for HashTableLookupExpr {
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        Ok(Arc::new(HashTableLookupExpr::new(
-            children,
-            self.random_state.clone(),
-            Arc::clone(&self.map),
-            self.description.clone(),
-        )))
+        Ok(Arc::new(HashTableLookupExpr {
+            on_columns: children,
+            random_state: self.random_state.clone(),
+            keys: self.keys.clone(),
+            description: self.description.clone(),
+        }))
     }
 
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
@@ -373,18 +412,25 @@ impl PhysicalExpr for HashTableLookupExpr {
         // Evaluate columns
         let join_keys = evaluate_columns(&self.on_columns, batch)?;
 
-        match self.map.as_ref() {
-            Map::HashMap(map) => {
-                with_hashes(&join_keys, self.random_state.random_state(), |hashes| {
-                    let array = map.contain_hashes(hashes);
-                    Ok(ColumnarValue::Array(Arc::new(array)))
-                })
+        let by_hash = |found: &dyn Fn(&[u64]) -> BooleanArray| {
+            with_hashes(&join_keys, self.random_state.random_state(), |hashes| {
+                Ok(found(hashes))
+            })
+        };
+        let found = match &self.keys {
+            Keys::Map(map) => match map.as_ref() {
+                Map::HashMap(map) => by_hash(&|hashes| map.contain_hashes(hashes))?,
+                Map::ArrayMap(map) => map.contain_keys(&join_keys)?,
+            },
+            Keys::Bits(bits, nulls) => {
+                let found = by_hash(&|hashes| bits.has(hashes))?;
+                match matchable_join_keys(&join_keys, *nulls) {
+                    Some(keys) => BooleanArray::from(found.values() & keys.inner()),
+                    None => found,
+                }
             }
-            Map::ArrayMap(map) => {
-                let array = map.contain_keys(&join_keys)?;
-                Ok(ColumnarValue::Array(Arc::new(array)))
-            }
-        }
+        };
+        Ok(ColumnarValue::Array(Arc::new(found)))
     }
     #[cfg(feature = "proto")]
     fn try_to_proto(

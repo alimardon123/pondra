@@ -94,7 +94,7 @@ use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, l
 use datafusion_physical_expr::projection::{ProjectionRef, combine_projections};
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef};
 
-use datafusion_common::hash_utils::RandomState;
+use datafusion_common::hash_utils::{RandomState, with_hashes};
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 use futures::TryStreamExt;
@@ -1525,6 +1525,7 @@ impl ExecutionPlan for HashJoinExec {
                     need_produce_result_in_final(self.join_type),
                     self.right().output_partitioning().partition_count(),
                     enable_dynamic_filter_pushdown,
+                    None,
                     Arc::clone(context.session_config().options()),
                     self.null_equality,
                     array_map_created_count,
@@ -1545,6 +1546,7 @@ impl ExecutionPlan for HashJoinExec {
                     need_produce_result_in_final(self.join_type),
                     1,
                     enable_dynamic_filter_pushdown,
+                    build_accumulator.clone(),
                     Arc::clone(context.session_config().options()),
                     self.null_equality,
                     array_map_created_count,
@@ -2259,6 +2261,7 @@ async fn collect_left_input(
     with_visited_indices_bitmap: bool,
     probe_threads_count: usize,
     should_compute_dynamic_filters: bool,
+    part_of: Option<Arc<SharedBuildAccumulator>>,
     config: Arc<ConfigOptions>,
     null_equality: NullEquality,
     array_map_created_count: Count,
@@ -2323,6 +2326,9 @@ async fn collect_left_input(
         _ => None,
     };
 
+    // (what the join's other parts put their keys in too: asked for once this part's table has the memory it needs)
+    let bits = |reservation: &mut _| part_of.and_then(|join| join.bits(num_rows, reservation));
+
     let (join_hash_map, batch, left_values) =
         if let Some((array_map, batch, left_value)) = try_create_array_map(
             &bounds,
@@ -2336,6 +2342,16 @@ async fn collect_left_input(
         )? {
             array_map_created_count.add(1);
             metrics.build_mem_used.add(array_map.size());
+            if let Some(bits) = bits(&mut reservation) {
+                let (keys, most) = (&left_value[0], config.execution.batch_size.get());
+                for from in (0..num_rows).step_by(most) {
+                    let some = keys.slice(from, most.min(num_rows - from));
+                    with_hashes([some], &random_state, |hashes| {
+                        bits.put(hashes);
+                        Ok(())
+                    })?;
+                }
+            }
 
             (Map::ArrayMap(array_map), batch, left_value)
         } else {
@@ -2361,6 +2377,7 @@ async fn collect_left_input(
                 Box::new(JoinHashMapU32::with_capacity(num_rows))
             };
 
+            let bits = bits(&mut reservation);
             let mut hashes_buffer = Vec::new();
             let mut offset = 0;
 
@@ -2381,6 +2398,9 @@ async fn collect_left_input(
                     true,
                     null_equality,
                 )?;
+                if let Some(bits) = &bits {
+                    bits.put(&hashes_buffer);
+                }
                 offset += batch.num_rows();
             }
 
@@ -6287,6 +6307,100 @@ mod tests {
         // wait_complete() should return immediately
         dynamic_filter.wait_complete().await;
 
+        Ok(())
+    }
+
+    /// The filter that a join building in parts gives its probe side asks one table of bits, not each part's: it keeps every
+    /// row that meets one, whatever its part, few others, and says between which numbers they lie.
+    #[tokio::test]
+    async fn a_filter_of_all_parts_keeps_what_meets_one() -> Result<()> {
+        // (one row a number of `keys`, NULL for a hundredth of them: by a text and a day, by the text alone, or by the number)
+        let rows = |keys: Vec<i64>, by: &str| -> Result<RecordBatch> {
+            let some = |n: &i64| n % 100 != 99;
+            let texts: arrow::array::StringViewArray = keys
+                .iter()
+                .map(|n| some(n).then(|| format!("the name of {n}, long")))
+                .collect();
+            let numbers: Int64Array = keys.iter().map(|n| some(n).then_some(*n)).collect();
+            let days: Date32Array = keys.iter().map(|n| Some((n % 7) as i32)).collect();
+            let column = |name| match name {
+                't' => ("t", Arc::new(texts.clone()) as ArrayRef, true),
+                'd' => ("d", Arc::new(days.clone()) as ArrayRef, true),
+                _ => ("n", Arc::new(numbers.clone()) as ArrayRef, true),
+            };
+            Ok(RecordBatch::try_from_iter_with_nullable(by.chars().map(column))?)
+        };
+        let equalities = [NullEquality::NullEqualsNothing, NullEquality::NullEqualsNull];
+        for ((step, by), nulls) in [(3, "td"), (3, "t"), (3, "n"), (1_000_003, "n")]
+            .into_iter()
+            .flat_map(|of| equalities.map(|nulls| (of, nulls)))
+        {
+            let (build, probe) = (
+                rows((0..2_000).map(|n| n * step).collect(), by)?,
+                rows((0..8_000).map(|n| n * step / 3).collect(), by)?,
+            );
+            let meets = |row: usize| {
+                let n = row as i64 * step / 3;
+                match n % 100 == 99 {
+                    true => {
+                        nulls == NullEquality::NullEqualsNull
+                            && (0..2_000).any(|b| {
+                                b * step % 100 == 99 && (by != "td" || b * step % 7 == n % 7)
+                            })
+                    }
+                    false => n % step == 0 && n / step < 2_000,
+                }
+            };
+            let schema = build.schema();
+            let keys = (0..schema.fields().len())
+                .map(|i| Arc::new(Column::new(schema.field(i).name(), i)) as PhysicalExprRef)
+                .collect::<Vec<_>>();
+            let parts = |batch: &RecordBatch| -> Result<Arc<dyn ExecutionPlan>> {
+                let rows = TestMemoryExec::try_new_exec(
+                    &[vec![batch.clone()]],
+                    Arc::clone(&schema),
+                    None,
+                )?;
+                let by = Partitioning::Hash(keys.clone(), 4);
+                Ok(Arc::new(RepartitionExec::try_new(rows, by)?))
+            };
+            let on = keys.iter().map(|k| (Arc::clone(k), Arc::clone(k))).collect();
+            let (mut join, filter) = hash_join_with_dynamic_filter_and_mode(
+                parts(&build)?,
+                parts(&probe)?,
+                on,
+                JoinType::RightSemi,
+                PartitionMode::Partitioned,
+            )?;
+            join.null_equality = nulls;
+            let task_ctx = Arc::new(TaskContext::default());
+            let all = (0..4).map(|part| {
+                let rows = join.execute(part, Arc::clone(&task_ctx));
+                async move { common::collect(rows?).await }
+            });
+            let joined = futures::future::try_join_all(all).await?;
+            let met = (0..8_000).filter(|row| meets(*row)).count();
+            let given: usize = joined.iter().flatten().map(|b| b.num_rows()).sum();
+            assert_eq!(given, met, "{step} {by} {nulls:?}");
+
+            let filter = filter.current()?;
+            let kept = filter.evaluate(&probe)?.into_array(8_000)?;
+            let kept = arrow::array::AsArray::as_boolean(&kept);
+            assert!((0..8_000).all(|row| kept.value(row) || !meets(row)));
+            assert!(kept.true_count() < met + 500, "{} for {met}", kept.true_count());
+            // (a NULL that equals nothing is no key of the join's, whatever its hash meets)
+            let null = |row: usize| row as i64 * step / 3 % 100 == 99;
+            let alone = nulls == NullEquality::NullEqualsNothing;
+            assert!((0..8_000).all(|row| !(alone && null(row) && kept.value(row))));
+            let said = filter.to_string();
+            assert!(said.contains("hash_lookup") && !said.contains("CASE"), "{said}");
+            let range = match by {
+                "td" => "d@1 <= 1970-01-07",
+                "t" => "",
+                _ => "n@0 >= 0",
+            };
+            assert!(said.contains(range), "{said}");
+        }
         Ok(())
     }
 
