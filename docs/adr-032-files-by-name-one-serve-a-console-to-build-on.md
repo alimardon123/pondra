@@ -51,6 +51,8 @@ what a view already stores.
 
 ### 2. `to_timestamp` answers a `TIMESTAMP`, as DataFusion does
 
+(Replaced by ADR-086 §5: it answers a `TIMESTAMPTZ`, as Postgres's and DuckDB's does. The other names below stay.)
+
 It answers a wall-clock time with no zone, as DataFusion, Spark and DuckDB's `strptime` do; text that
 names a zone is converted to UTC. Pondra re-makes DataFusion's function with a configuration without
 a zone (`optimize::register_zoned`, `naive()`), so `to_timestamp(column)` works whatever the session's
