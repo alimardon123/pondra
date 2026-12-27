@@ -407,3 +407,18 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    becomes of it (`best_pages::way`: no aggregate, no limit, no join whose other side is big). The sort lets go of a row that ties with its bound, and
    the first run's last row is that tie: its rows go past the second's sort, into the one that takes both.
    `a_top_n_reads_the_best_pages_of_a_file_first`.
+644. **A lookup in steps is the one SELECT it is** (`serve::steps`, ADR-165): a WITH's steps and a query in FROM go into the statement that reads
+   them only where each is columns of rows that meet a condition, read once, and nothing else is in its text. The names outside are the
+   step's, not its table's: `WITH a AS (SELECT id AS v, v AS id FROM kv) SELECT v FROM a` is the id. The answer's columns are headed as before,
+   and what isn't sure is planned, for a reader of only some of the table's columns or rows too (`Asked::steps`).
+   `steps_are_written_into_one_select`, `a_lookup_in_steps_answers_as_its_plan_does`,
+   `tests/forms/lookups_in_steps.slt`.
+639. **A statement reads every table as of the one moment it was planned** (`query::stands`): the entry of its `$deleted`, where its log starts and
+   where it ends are found as it is planned and go with the plan (`Pruned`, a slice's `Stood`), and a scan looks up nothing by the table's name. By then the
+   name may be another table's (CREATE OR REPLACE, or DROP and CREATE), whose `$deleted` holds none of the old rows and whose log starts later. The end of the
+   log is fixed first and the entry under the name asked after: still the table's (`Itself`), so each row under the name up to that end is its own. Where it
+   isn't, the read is refused (40001) and the statement planned again (`session_reading`), or, a member's part, run where it was asked. A keyed table's log
+   is read as it is planned, and asks once it is (`tail_bounded`).
+   `a_view_replaced_between_a_querys_plan_and_its_scan_is_read_whole`, `a_view_of_rows_replaced_between_a_querys_plan_and_its_scan_is_read_whole`,
+   `a_table_in_the_hot_log_made_again_between_a_querys_plan_and_its_scan_is_the_old_one`, `a_keyed_table_made_again_as_it_is_read_is_the_old_one_or_refused`,
+   `a_view_replaced_as_several_nodes_read_it_is_read_whole_or_refused`.

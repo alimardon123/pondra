@@ -156,7 +156,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.insert(at, Arc::new(NullsDropped)); // (first: the joins it makes inner are the order's too)
     let grouped = rules.iter().position(|r| r.name() == "group_only_joined").map_or(rules.len(), |i| i + 1);
     rules.insert(grouped, Arc::new(crate::pivoted::Pivoted::default())); // (after `Eager`: what it groups first may be a pivot)
-    rules.insert(grouped, Arc::new(crate::eager::Eager)); // (after the join order: it groups the big table first)
+    rules.insert(grouped, Arc::new(crate::eager::Eager::default())); // (after the join order: it groups the big table first)
     rules.insert(grouped, Arc::new(crate::another_value::AnotherValue::default())); // (after it too: by how big each side is)
     let marked = rules.iter().position(|r| r.name() == "decorrelate_predicate_subquery").unwrap_or(0);
     rules.insert(marked, Arc::new(SubqueriesMarked)); // (before DataFusion's own marks for a WHERE, and before its scalar subqueries become joins: it makes one)
@@ -385,6 +385,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::zones::InZone), // (after type coercion, and before what folds its casts: they read in the session's zone; nothing in UTC)
         Arc::new(crate::casts::Rounds), // (after type coercion: the casts it adds round too)
         Arc::new(crate::sql_order::SqlOrder), // (after type coercion: what is compared is of one type, and is compared, sorted and grouped as SQL does)
+        Arc::new(crate::days::Apart), // (after type coercion, whose dates a text beside one is by then)
         Arc::new(Runnable), // (after type coercion: a function's simplifier reads its arguments' types)
         Arc::new(FoldedCasts), // (after type coercion, whose casts it folds)
         Arc::new(crate::struct_nulls::StructNulls), // (after type coercion and the casts it folds: a struct's NULLs pushed into its fields before one is read)
@@ -2185,7 +2186,7 @@ fn cost(e: &Expr, schema: &DFSchema) -> usize {
             Expr::Literal(..) | Expr::Alias(_) => 0,
             Expr::InList(l) => l.list.len(),
             Expr::ScalarFunction(f) if f.func.name() == crate::multiply::NAME => 1, // (a product, as the `*` it replaces)
-            Expr::ScalarFunction(f) if f.func.name() == crate::divide::NAME => 1, // (a quotient, as the `/` it replaces)
+            Expr::ScalarFunction(f) if matches!(f.func.name(), crate::divide::NAME | crate::days::NAME) => 1, // (a quotient, as the `/` it replaces; days, as the `-`)
             Expr::Like(_) | Expr::SimilarTo(_) | Expr::ScalarFunction(_) => 20,
             Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) => 1000,
             _ => 1,
@@ -2266,6 +2267,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
             "ProjectionPushdown" => *r = Arc::new(GuardedPushdown(r.clone())),
             "FilterPushdown" | "FilterPushdown(Post)" => *r = Arc::new(crate::same_names::Unmixed(r.clone())),
             "HashJoinBuffering" => *r = Arc::new(EarlyProbes),
+            "aggregate_statistics" => *r = Arc::new(OwnTotals(r.clone())),
             "EnsureRequirements" => *r = Arc::new(crate::true_orders::Placed(r.clone())),
             "SanityCheckPlan" => *r = Arc::new(crate::true_orders::Met(r.clone())),
             _ => {}
@@ -2279,7 +2281,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(sides + 1, looked(Arc::new(crate::keys_once::KeysOnce { sent: false }))); // (after: it says what a side asked for its keys alone comes to)
     let at = sides + 3;
     rules.insert(at, Arc::new(crate::frugal::SpillingJoins)); // (a frugal retry's joins of one partition: right after JoinSelection, before the rules that read its hash joins)
-    let at = at + 1;
+    rules.insert(at + 1, Arc::new(crate::merge_joins::Conditions)); // (right after: its merge joins too, whose sides may have turned)
+    let at = at + 2;
     rules.insert(at, Arc::new(HavingBuilds));
     rules.insert(at + 1, Arc::new(crate::asof::Rule)); // (before the rules that add exchanges: it asks for its own)
     rules.insert(at + 2, Arc::new(SharedBuilds)); // (after both: a HAVING's few groups and an as-of join are theirs)
@@ -2340,7 +2343,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
 /// filter's input were its output, so its columns point at others: `SELECT a.c || b.c, a.d FROM a
 /// LEFT JOIN b ON a.k = b.k WHERE b.e IS DISTINCT FROM 3` failed when it ran a second time (found
 /// by `tools/random_sql.py`), and columns of one name and type would have been taken for each
-/// other unnoticed. A projection left where it was costs next to nothing.
+/// other unnoticed. A projection left where it was costs next to nothing. And not through a merge join that asks a
+/// condition, for the same reason (`merge_joins::around`).
 #[derive(Debug)]
 struct GuardedPushdown(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
 
@@ -2349,6 +2353,31 @@ impl PhysicalOptimizerRule for GuardedPushdown {
         let over = |p: &Arc<dyn ExecutionPlan>| p.downcast_ref::<ProjectionExec>().and_then(|p| p.input().downcast_ref::<FilterExec>()).is_some_and(|f| f.projection().is_some());
         match any_exec(&plan, &mut |p| over(p)) {
             true => Ok(plan),
+            false => crate::merge_joins::around(self.0.as_ref(), plan, config),
+        }
+    }
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn schema_check(&self) -> bool {
+        self.0.schema_check()
+    }
+}
+
+/// DataFusion's `AggregateStatistics`, which answers a `count(*)`, a `min` or a `max` over a whole table from what its files
+/// say, only where no total above it has a FILTER. It looks for such a total's own first step under it, passes over one with
+/// a FILTER, and took the first step of another total further down for it: `SELECT count(*) FILTER (WHERE n > 5) FROM (SELECT
+/// count(*) AS n FROM t)` was refused (XX000), the inner count in the place of the outer one.
+#[derive(Debug)]
+struct OwnTotals(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
+
+impl PhysicalOptimizerRule for OwnTotals {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        let filtered = |p: &Arc<dyn ExecutionPlan>| p.downcast_ref::<AggregateExec>().is_some_and(|a| a.group_expr().is_empty() && a.filter_expr().iter().any(Option::is_some));
+        match any_exec(&plan, &mut |p| filtered(p)) {
+            true => plan.map_children(|input| self.optimize(input, config).map(Transformed::yes)).data(),
             false => self.0.optimize(plan, config),
         }
     }
@@ -3542,6 +3571,14 @@ impl Size {
     /// What is known of the column of this name.
     fn known(&self, name: &str) -> Known { self.columns.get(name).copied().unwrap_or_default() }
 
+    /// The least and the greatest value of the column of this name, as numbers, by its table's counts.
+    pub(crate) fn bound(&self, name: &str) -> Option<(f64, f64)> { self.known(name).bound }
+
+    /// How many groups `keys` may make of it, at most; None where nothing is known of one.
+    pub(crate) fn groups(&self, keys: &[Expr]) -> Option<u64> {
+        keys.iter().try_fold(1u64, |all, k| Some(all.saturating_mul(self.of(k)?.max(1))))
+    }
+
     /// How many values `e` may hold.
     pub(crate) fn of(&self, e: &Expr) -> Option<u64> {
         match e {
@@ -3882,7 +3919,7 @@ fn cond(e: &Expr) -> Cond<String> {
 }
 
 /// A value as a number on its column's own scale (dates in days, times in seconds), for spans.
-fn number(v: &datafusion::common::ScalarValue) -> Option<f64> {
+pub(crate) fn number(v: &datafusion::common::ScalarValue) -> Option<f64> {
     use datafusion::common::ScalarValue as V;
     Some(match v {
         V::Int8(Some(x)) => *x as f64,
@@ -3964,6 +4001,7 @@ fn sized(plan: &LogicalPlan, weighed: bool) -> Option<Size> {
             input.cut((input.rows as f64 * kept(&input, &split_conjunction(&f.predicate))).ceil() as u64)
         }
         LogicalPlan::Projection(p) => size(&p.input)?,
+        LogicalPlan::Window(w) if weighed => size(&w.input)?,
         LogicalPlan::SubqueryAlias(a) => size(&a.input)?,
         LogicalPlan::Sort(s) => match (size(&s.input)?, s.fetch) {
             (input, Some(most)) => input.cut(input.rows.min(most as u64)),

@@ -63,10 +63,10 @@ top.show()
 ```
 
 ```text
-WITH _1 AS (SELECT * FROM orders WHERE ("amount" > 3)),
-     _2 AS (SELECT *, ("amount" * CAST('0.9' AS DOUBLE)) AS "net" FROM _1),
-     _3 AS (SELECT "item", sum("net") AS "total", count(*) AS "n" FROM _2 GROUP BY 1)
-SELECT * FROM _3 ORDER BY "total" DESC NULLS FIRST LIMIT 2
+WITH _2 AS (SELECT * FROM orders WHERE ("amount" > 3)),
+     _3 AS (SELECT *, ("amount" * CAST('0.9' AS DOUBLE)) AS "net" FROM _2),
+     _4 AS (SELECT "item", sum("net") AS "total", count(*) AS "n" FROM _3 GROUP BY 1)
+SELECT * FROM _4 ORDER BY "total" DESC NULLS FIRST LIMIT 2
 +------+--------------------+---+
 | item | total              | n |
 +------+--------------------+---+
@@ -340,7 +340,7 @@ Nothing runs until you ask for rows.
 | `collect()` | a pyarrow Table. Also `to_arrow()` |
 | `to_pandas()` | a pandas DataFrame |
 | `to_polars()` | a Polars DataFrame |
-| `rows()` | a list of dicts of Python's own values: `date`, `datetime`, `Decimal`, `timedelta`, a dict for a struct or a map. Works without pyarrow, and doesn't load it |
+| `rows()` | a list of dicts. Works without pyarrow |
 | `item()` | the one value of a one-row, one-column answer |
 | `show(n=20)` | print the first `n` rows as a text table |
 | `explain()` | Pondra's plan, and whether it would spread over the nodes. It works on a frame of any number of steps |
