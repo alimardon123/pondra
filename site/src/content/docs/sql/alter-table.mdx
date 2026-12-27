@@ -674,8 +674,9 @@ counting.
 columns stay `NOT NULL`. With `ADD PRIMARY KEY` beside it, the table gets another key. Either way the rows are written
 again, once, as for a key that is added, and the same tables are refused.
 
-A key that a foreign key of another table points to is refused (`2BP01`). Put a `UNIQUE` on the same columns first, or write
-`DROP CONSTRAINT … CASCADE`, which drops the foreign key too. So is a table with `SEQUENCE BY` or `MERGE` (`0A000`), whose rows mean something only by their key.
+A key that a foreign key points to is refused (`2BP01`): put a `UNIQUE` on the same columns first, or write `DROP
+CONSTRAINT … CASCADE`, which drops the foreign key too. A table with `SEQUENCE BY` or `MERGE` keeps its key (`0A000`),
+because its rows mean something only by it.
 
 **When to use it:** rows that need a second column to tell them apart.
 
