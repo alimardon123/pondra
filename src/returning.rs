@@ -520,8 +520,9 @@ impl Names<'_> {
     /// A bare name in a subquery or a lambda, which may be its own: it stays, and the rows have the column it means where it isn't.
     fn maybe(&mut self, i: &ast::Ident) {
         let c = crate::text::ident(i);
-        if let [table @ 1..] = self.having(&c)[..] {
-            self.takes(table, &c, true);
+        match self.having(&c)[..] {
+            [table] if table > 0 => self.takes(table, &c, true),
+            _ => {}
         }
     }
 
