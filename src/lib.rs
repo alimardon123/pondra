@@ -44,6 +44,7 @@ pub mod in_task;
 #[cfg(feature = "lake")] pub mod page; // (a page is a member on the core's lake, one per module)
 pub mod request_body;
 pub use pondra_base::text;
+#[cfg(feature = "lake")] pub(crate) use pondra_base::alike;
 pub use pondra_base::hashes;
 use pondra_base::hll_registers;
 use pondra_base::words;
@@ -464,6 +465,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod literals;
 #[cfg(feature = "doors")] mod ci;
 #[cfg(feature = "doors")] mod project;
+#[cfg(feature = "doors")] mod stages;
 #[cfg(feature = "lake")] mod protect;
 #[cfg(feature = "lake")] mod query;
 #[cfg(feature = "lake")] mod readings;

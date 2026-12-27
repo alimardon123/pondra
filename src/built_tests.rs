@@ -331,6 +331,8 @@ mod dialect {
             ("INSERT INTO s.t AS x (id, x) SELECT y.id, 1 FROM y ON CONFLICT (id) DO UPDATE SET x = x.x + excluded.x WHERE X.x > 1 RETURNING x.*, id", "INSERT INTO s.t (id, x) SELECT y.id, 1 FROM y ON CONFLICT (id) DO UPDATE SET x = t.x + excluded.x WHERE t.x > 1 RETURNING t.*, id"),
             ("INSERT INTO \"T t\" AS x VALUES (1) RETURNING x.id", "INSERT INTO \"T t\" VALUES (1) RETURNING \"T t\".id"),
             ("INSERT INTO t AS x VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(u.n) FROM u WHERE u.id = x.id)", "INSERT INTO t VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(u.n) FROM u WHERE u.id = t.id)"),
+            ("INSERT INTO t AS x VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = 5 WHERE x.id IN (SELECT id FROM t)", "INSERT INTO t VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = 5 WHERE t.id IN (SELECT id FROM t)"),
+            ("INSERT INTO t AS x VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = 5 WHERE EXISTS (SELECT 1 FROM t z WHERE z.n > x.n)", "INSERT INTO t VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = 5 WHERE EXISTS (SELECT 1 FROM t z WHERE z.n > t.n)"),
             // (two forms in one, and SQL Server's TOP beside a name)
             ("SELECT count(*) FILTER (x > 1) AS n FROM t TABLESAMPLE 10% LIMIT 50%", "SELECT count(*) FILTER (WHERE x > 1) AS n FROM t TABLESAMPLE 10 PERCENT LIMIT pondra_limit_percent(50)"),
             ("SELECT DISTINCT TOP (2) top.x FROM t AS top TABLESAMPLE 10%", "SELECT DISTINCT TOP (2) \"top\".x FROM t AS \"top\" TABLESAMPLE 10 PERCENT"),
