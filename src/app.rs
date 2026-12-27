@@ -1012,11 +1012,7 @@ impl App {
         }
         match one_off {
             true => self.lake.cat.tidy(8, Duration::from_secs(60), true).await?, // (and its old WAL and manifests cleared)
-            false => {
-                // (a node's catalog folds too: a log writer that leads on the log opens its store whole here, `tidy` waits for no compaction)
-                self.lake.cat.tidy(usize::MAX, Duration::from_secs(60), false).await?;
-                self.lake.cat.checkpoint().await?
-            }
+            false => self.lake.cat.fold().await?, // (a node's catalog folds too, and waits for no compaction)
         }
         let mut out = j!({"checkpoint": true, "rows_tiered": rows, "rewritten": purged});
         if !skipped.is_empty() {

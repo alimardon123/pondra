@@ -5918,6 +5918,18 @@ impl Catalog {
         Ok(())
     }
 
+    /// A node's CHECKPOINT: the memtable written out (`checkpoint`; a writer still on its log alone opens its store whole
+    /// first, as `Kv::compact` does), but where level 0 is half full. A flush would wait there until the compactor took its
+    /// turn and the store looked again, 10 s: a script that asked for a CHECKPOINT after each small write waited so at
+    /// every 32nd. The log holds each commit all the same, and `checkpoint_due` writes them out seconds later.
+    pub async fn fold(&self) -> Result<()> {
+        self.kv.compact(usize::MAX, Duration::ZERO).await?;
+        match self.crowded() {
+            true => Ok(()),
+            false => self.checkpoint().await,
+        }
+    }
+
     /// Leader: how long, in seconds, the catalog has held commits that no flush has persisted (0 when it has none).
     /// `/metrics` reads it. It reads `committed` and not `order`, which a commit holds while it writes: a stalled
     /// bucket must not stall the scrape that says so. `order` is `committed` + 1 once no commit is in flight, so
@@ -7114,6 +7126,26 @@ pub(crate) mod tests {
         assert_eq!(reads().await?, (Some(15), 15));
         reader.cat.close().await?;
         writer.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A node's CHECKPOINT waits for no compaction, however many came before it: past half of level 0 it leaves the commits to
+    /// the log, and they are read from there. (No compactor runs here: a flush past the 32nd file would wait for good.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn many_checkpoints_in_a_row_wait_for_no_compaction() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-many-folds-{}", uuid::Uuid::new_v4()));
+        let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        for i in 1..=40_u64 {
+            writer.cat.commit(vec![("t/x".to_string(), json(&i))], &[]).await?;
+            let folded = tokio::time::timeout(Duration::from_secs(20), writer.cat.fold()).await;
+            folded.map_err(|_| anyhow::anyhow!("the CHECKPOINT after write {i} waits"))??;
+            assert_eq!(writer.cat.get::<u64>("t/x").await?, Some(i));
+        }
+        assert!(writer.cat.crowded());
+        let reader = Lake::open(dir.to_str().unwrap(), false, false, crate::node_state::NodeState::unhosted()).await?;
+        assert_eq!(reader.cat.get::<u64>("t/x").await?, Some(40), "the commits left in the log are read from it");
+        reader.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
