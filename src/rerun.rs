@@ -818,8 +818,7 @@ pub(crate) async fn overlapping(lake: &Lake, t: &str, held: &Held, near: &[Near]
     let facts = crate::query::facts(lake, &meta, false).await?;
     let filters: Vec<Expr> = near.iter().filter_map(|n| {
         let stored = meta.stored(&n.column)?;
-        let ty = facts.schema.field_with_name(stored).ok()?.data_type().clone();
-        Some(ident(stored).between(lit(n.lo.cast_to(&ty).ok()?), lit(n.hi.cast_to(&ty).ok()?)))
+        kept_within(ident(stored), facts.schema.field_with_name(stored).ok()?, &n.lo, &n.hi)
     }).collect();
     if filters.is_empty() {
         return Ok(all);
@@ -2935,7 +2934,8 @@ pub(crate) async fn as_scan(work: &Work) -> Result<(Option<Touched>, bool)> {
         // (no key is there twice: 2 million of them were made distinct at every step beside a load, 0.2 to 2 s)
         Work::Top(t, added) if t.one_a_key() => added.iter().map(|b| {
             let b = b.project(&t.by.iter().map(|k| b.schema().index_of(k)).collect::<Result<Vec<_>, _>>()?)?;
-            let named = |(i, f): (usize, &Arc<Field>)| Field::new(format!("__k{i}"), f.data_type().clone(), true);
+            // (with its mark: a JSONB's keys `1.0` and `1` are one)
+            let named = |(i, f): (usize, &Arc<Field>)| f.as_ref().clone().with_name(format!("__k{i}")).with_nullable(true);
             Ok(RecordBatch::try_new(Arc::new(Schema::new(b.schema().fields().iter().enumerate().map(named).collect::<Vec<_>>())), b.columns().to_vec())?)
         }).collect::<Result<Vec<_>>>()?,
         Work::Top(t, added) => {
@@ -3894,6 +3894,16 @@ pub(crate) struct Near {
     pub(crate) hi: ScalarValue,
 }
 
+/// `column`, a column of field `f`, within `lo` and `hi`: the filter by which a scan under it skips files. None where `lo` or `hi`
+/// won't cast to its type, and for one that SQL orders otherwise than its files' bounds and `min_max` do: '10' is before '9' there and
+/// a jsonb's 10 after its 9, so a filter from '10' to '9' kept no row, and a view lost each group two of which one write touched.
+fn kept_within(column: Expr, f: &Field, lo: &ScalarValue, hi: &ScalarValue) -> Option<Expr> {
+    if crate::sql_order::keyed(f) {
+        return None;
+    }
+    Some(column.between(lit(lo.cast_to(f.data_type()).ok()?), lit(hi.cast_to(f.data_type()).ok()?)))
+}
+
 /// The least and greatest of `column`'s values in `rows`, as `Touched::ranges` takes a key's (`prunes`): None where
 /// `rows` lack the column or a row, or it holds a NULL or a float.
 fn spanned(rows: &[RecordBatch], column: &str) -> Option<(ScalarValue, ScalarValue)> {
@@ -4120,9 +4130,14 @@ fn semi(input: &LogicalPlan, by: &[Expr], touched: &Touched) -> Result<LogicalPl
 /// range, then `input`'s rows streamed past the touched keys.
 fn semi_at(input: &LogicalPlan, at: &[(usize, Expr)], touched: &Touched) -> Result<LogicalPlan> {
     let on: Vec<Expr> = at.iter().map(|(i, g)| same(g.clone().unalias(), key(*i))).collect();
-    let ranged = at.iter().filter_map(|(i, g)| Some(g.clone().unalias().try_as_col()?.clone()).zip(touched.ranges.get(*i).cloned().flatten()));
+    let ranged = at.iter().filter_map(|(i, g)| {
+        let (c, (lo, hi)) = (g.clone().unalias().try_as_col()?.clone(), touched.ranges.get(*i)?.as_ref()?);
+        let (_, field) = input.schema().qualified_field_from_column(&c).ok()?;
+        kept_within(Expr::Column(c), field, lo, hi)
+    });
+    let ranged = ranged.reduce(Expr::and);
     let mut input = LogicalPlanBuilder::from(input.clone());
-    if let Some(f) = ranged.map(|(c, (lo, hi))| Expr::Column(c).between(lit(lo), lit(hi))).reduce(Expr::and) {
+    if let Some(f) = ranged {
         input = input.filter(f)?;
     }
     Ok(LogicalPlanBuilder::from(touched.plan.clone()).join_on(input.build()?, JoinType::RightSemi, on)?.build()?)
@@ -4388,10 +4403,7 @@ async fn as_read(ctx: &SessionContext, t: &str, schema: &Schema) -> Result<Arc<d
 /// nothing; `p` itself where nothing is said.
 fn bounded(p: &Arc<dyn datafusion::catalog::TableProvider>, near: &[Near]) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
     let schema = p.schema();
-    let kept = near.iter().filter_map(|n| {
-        let ty = schema.field_with_name(&n.column).ok()?.data_type().clone();
-        Some(ident(&n.column).between(lit(n.lo.cast_to(&ty).ok()?), lit(n.hi.cast_to(&ty).ok()?)))
-    }).reduce(Expr::and);
+    let kept = near.iter().filter_map(|n| kept_within(ident(&n.column), schema.field_with_name(&n.column).ok()?, &n.lo, &n.hi)).reduce(Expr::and);
     let Some(f) = kept else { return Ok(p.clone()) };
     let rows = p.get_logical_plan().context("a table as a step reads it is a view of its plan (`as_read`)")?.into_owned();
     Ok(Arc::new(datafusion::datasource::ViewTable::new(LogicalPlanBuilder::from(rows).filter(f)?.build()?, None)))

@@ -1348,9 +1348,14 @@ impl Who {
 
     /// The token the Python code it runs calls back with (`auth::lend`): its sign-in's, with this call's role and scope, as
     /// `asker` says it. So what a migration's procedure writes is by whoever applies, who holds APPLY and not Admin, as the
-    /// apply's own statements are (`apply::raised`), never by the node. The node's own work's (no sign-in): its role's.
+    /// apply's own statements are (`apply::raised`), never by the node. The node's own work's (no sign-in): its role's, with the fence of the task it runs (`runs::Task::fence`).
     pub fn lend(&self, home: &Lake) -> crate::auth::Lease {
-        crate::auth::lend(home, self.by.as_ref().map(|_| self.asker()), self.role, self.files)
+        let fenced = |f: &crate::protect::Fence| {
+            let p = crate::auth::Principal::of(self.role);
+            crate::auth::Principal { scope: p.scope.clone().fenced(f.clone()), ..p }
+        };
+        let by = self.by.as_ref().map(|_| self.asker()).or_else(|| self.scope.fence().map(fenced));
+        crate::auth::lend(home, by, self.role, self.files)
     }
 }
 
@@ -1638,9 +1643,13 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
     }
     if let Some(r) = crate::returning::of(sql) {
         let kind = r.kind();
-        let rows = Box::pin(crate::returning::run(app, &r, who.files, &who.asker(), job)).await?; // (INSERT … RETURNING: the rows it wrote)
+        let cap = who.scope.max_rows();
+        let rows = match r.joined(app, &who.scope).await? {
+            Some(joined) => Box::pin(joined.run(app, who, job)).await?, // (UPDATE … FROM … RETURNING, with a column of the other table)
+            None => Box::pin(crate::returning::run(app, &r, who.files, &who.asker(), job)).await?, // (INSERT … RETURNING: the rows it wrote)
+        };
         let wrote = rows.num_rows() as u64; // (its tag's count, whatever `MAX_ROWS` sends: `pg::counted`)
-        let (rows, _) = crate::app::cut(vec![rows], who.scope.max_rows().filter(|_| door))?; // (`MAX_ROWS`: as a query's answer; the write ran whole)
+        let (rows, _) = crate::app::cut(vec![rows], cap.filter(|_| door))?; // (`MAX_ROWS`: as a query's answer; the write ran whole)
         return Ok(Answer::rows(rows).kinded(kind, Some(wrote)));
     }
     if let Some(stmt) = crate::write::parse(sql) {
@@ -1686,6 +1695,9 @@ async fn steps(app: &App, sql: &str, who: Who, job: Option<&str>) -> Result<Opti
     for (part, _) in &parts {
         let stmt = one_part(part)?;
         crate::rights::may_write(&who.asker(), &stmt)?;
+        if let Some(f) = who.scope.fence() {
+            crate::protect::outside(&app.lake, &stmt, f).await?;
+        }
         if let Stmt::Ddl(ds) = &stmt {
             for d in ds {
                 crate::protect::check_ddl(&app.lake, d).await?;
@@ -2998,6 +3010,9 @@ mod tests {
         assert_eq!(named_apart("SELECT s.y, s['y'] FROM t").unwrap(), "SELECT s.y, s['y'] AS \"s['y']\" FROM t");
         assert_eq!(named_apart("SELECT s['y'], t.s.y FROM t").unwrap(), "SELECT s['y'] AS \"s['y']\", t.s.y FROM t");
         assert_eq!(named_apart("SELECT s['y'], s['x'], l[1], l[2] FROM t"), None);
+        // (a JSON operator's name says its column's table and its path as they are written)
+        assert_eq!(named_apart("SELECT p.j ->> 'k', max(p.j - 'k'), p.j ->> 'k', max(p.j - 'k'), p.n - 1, p.n - 1 FROM p").unwrap(),
+            "SELECT p.j ->> 'k', max(p.j - 'k'), p.j ->> 'k' AS \"p.j ->> 'k'_1\", max(p.j - 'k') AS \"max(p.j - 'k')_1\", p.n - 1, p.n - 1 AS \"p.n - 1\" FROM p");
     }
 
     /// A column beside a `*` that has it is named apart (`id_1`); one the `*`'s EXCLUDE takes out isn't there twice, and keeps

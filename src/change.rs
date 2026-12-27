@@ -1054,7 +1054,17 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     };
     // (one that sets a key column moves rows to other keys, which must be new as a plain INSERT's are, its old rows' keys free:
     // `constraints::key_check`, as `txn::moved_keys` checks them on a node)
-    let plain = plain || (stored.key_checked() && crate::txn::sets_key(&meta, &stmt));
+    let moves = stored.key_checked() && crate::txn::sets_key(&meta, &stmt);
+    if moves {
+        if let Err(e) = moved_in_order(lake, &table, &stored, &old, &new, upto).await {
+            // (a key that another row holds is said first, as `txn::moved_keys` says it)
+            if let Some(rows) = crate::rules::concat_conformed(&new)? {
+                crate::constraints::key_check(lake, &table, &stored, crate::rules::concat_conformed(&old)?.as_ref(), &rows, false).await?;
+            }
+            return Err(e);
+        }
+    }
+    let plain = plain || moves;
     if let crate::write::Stmt::Merge(m) = &stmt {
         if !plain && m.upsert.is_none() && stored.key_checked() {
             crate::constraints::distinct_keys(&stored, &table, &new)?;
@@ -2028,6 +2038,29 @@ pub(crate) fn carry(pending: &mut Vec<Append>, table: &str, meta: &TableMeta, pr
     Ok(())
 }
 
+/// A change of `table`, which has a SEQUENCE BY, that moves a row (`old` and `new` are its rows, known by `_row_id`) to a key
+/// whose last row is the newer one by that order, one the change moves too (`UPDATE t SET id = id + 1`) or one deleted by now,
+/// whose record the table has as of `upto`: the table would go on showing the row that had the key, there and at its own new
+/// key, or none, and the moved one nowhere. (An event that comes late moves no row: it is passed over.)
+pub(crate) async fn moved_in_order(lake: &Lake, table: &str, stored: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], upto: u64) -> Result<()> {
+    let one = |b: &[RecordBatch]| crate::rules::concat_conformed(&b.iter().filter(|b| b.num_rows() > 0).cloned().collect::<Vec<_>>());
+    let (Some(order), Some(there), Some(given)) = (&stored.order, one(old)?, one(new)?) else { return Ok(()) };
+    use datafusion::arrow::array::AsArray;
+    let keyed = |b: &RecordBatch| -> Result<Vec<(Option<i64>, String)>> {
+        let ids = datafusion::arrow::compute::cast(b.column_by_name(ROW_ID).context("a changed row's id")?, &DataType::Int64)?;
+        let ids = ids.as_primitive::<datafusion::arrow::datatypes::Int64Type>().iter().collect::<Vec<_>>();
+        Ok(ids.into_iter().zip(crate::txn::key_texts(b, &stored.sql_key())?).collect())
+    };
+    let had: std::collections::HashMap<_, _> = keyed(&there)?.into_iter().collect();
+    let moved: BooleanArray = keyed(&given)?.iter().map(|(id, key)| Some(id.is_some() && had.get(id).is_some_and(|k| k != key))).collect();
+    let moved = datafusion::arrow::compute::filter_record_batch(&given, &moved)?;
+    if moved.num_rows() == 0 || !newest(stored, &moved, Some(&there))?.0.contains(&false) && !crate::constraints::newer_there(lake, table, stored, &moved, upto).await? {
+        return Ok(());
+    }
+    let order = stored.name_of(order);
+    Err(crate::codes::coded("0A000", format!("{table} keeps each key's row with the greatest {order} (SEQUENCE BY), and a row moved to another key has a smaller one than the last row of that key: set {order} in the same UPDATE, to more than that row's")))
+}
+
 /// A keyed table's change as one batch for the log: its new versions, and the old rows whose key no new version has, marked
 /// deleted (`_deleted`, without `_version`). Under SQL's names, with `_row_id` and `_created_at`. None when no row
 /// is in either. Used by `appends`, whose rows are checked as they are (`upserts_shaped` is an autocommitted change's).
@@ -2097,7 +2130,20 @@ fn mark_deleted(b: &RecordBatch) -> Result<RecordBatch> {
 /// (its last, or by `order`, its greatest order_by, the last among ties), its delete markers none; and the found rows those
 /// replace. A key whose found row is newer by `order` (an event that came late) is in neither: the table keeps that row.
 pub(crate) fn kept_and_replaced(meta: &TableMeta, batch: &RecordBatch, old: Option<&RecordBatch>) -> Result<(RecordBatch, Option<RecordBatch>)> {
-    use datafusion::arrow::array::{make_comparator, Array, AsArray};
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::compute::filter_record_batch;
+    let old = old.filter(|o| o.num_rows() > 0);
+    let (mut keep, back) = newest(meta, batch, old)?;
+    if let Some(marks) = batch.column_by_name("_deleted").and_then(|c| c.as_boolean_opt()) {
+        keep.iter_mut().enumerate().for_each(|(i, k)| *k &= !(marks.is_valid(i) && marks.value(i)));
+    }
+    Ok((filter_record_batch(batch, &BooleanArray::from(keep))?, old.map(|o| filter_record_batch(o, &BooleanArray::from(back))).transpose()?))
+}
+
+/// Which rows of `batch` a keyed table keeps, one of each key, its delete markers too, and which of `old` (one of each key) they
+/// replace: `kept_and_replaced`'s, and what a transaction keeps of its own (`txn::keep`).
+pub(crate) fn newest(meta: &TableMeta, batch: &RecordBatch, old: Option<&RecordBatch>) -> Result<(Vec<bool>, Vec<bool>)> {
+    use datafusion::arrow::array::make_comparator;
     use datafusion::arrow::compute::SortOptions;
     use std::cmp::Ordering;
     let key = meta.sql_key();
@@ -2117,25 +2163,17 @@ pub(crate) fn kept_and_replaced(meta: &TableMeta, batch: &RecordBatch, old: Opti
     }
     let mut keep = vec![false; batch.num_rows()];
     last.values().for_each(|&i| keep[i] = true);
-    let back = match old.filter(|o| o.num_rows() > 0) {
-        Some(o) => {
-            let mut back = vec![true; o.num_rows()];
-            if let Some(ord) = &order {
-                let cmp = make_comparator(column(o, ord)?.as_ref(), column(batch, ord)?.as_ref(), SortOptions::default())?;
-                for (r, t) in crate::txn::key_texts(o, &key)?.iter().enumerate() {
-                    if let Some(&i) = last.get(t.as_str()).filter(|&&i| cmp(r, i) == Ordering::Greater) {
-                        (back[r], keep[i]) = (false, false); // (the found row is newer: the table keeps it, and the views theirs)
-                    }
-                }
+    let mut back = vec![true; old.map_or(0, RecordBatch::num_rows)];
+    if let (Some(o), Some(ord)) = (old, &order) {
+        let given = column(batch, ord)?;
+        let cmp = make_comparator(&datafusion::arrow::compute::cast(&column(o, ord)?, given.data_type())?, &given, SortOptions::default())?;
+        for (r, t) in crate::txn::key_texts(o, &key)?.iter().enumerate() {
+            if let Some(&i) = last.get(t.as_str()).filter(|&&i| cmp(r, i) == Ordering::Greater) {
+                (back[r], keep[i]) = (false, false); // (the found row is newer: the table keeps it, and the views theirs)
             }
-            Some(datafusion::arrow::compute::filter_record_batch(o, &BooleanArray::from(back))?)
         }
-        None => None,
-    };
-    if let Some(marks) = batch.column_by_name("_deleted").and_then(|c| c.as_boolean_opt()) {
-        keep.iter_mut().enumerate().for_each(|(i, k)| *k &= !(marks.is_valid(i) && marks.value(i)));
     }
-    Ok((datafusion::arrow::compute::filter_record_batch(batch, &BooleanArray::from(keep))?, back))
+    Ok((keep, back))
 }
 
 fn without(b: &RecordBatch, name: &str) -> Result<RecordBatch> {
@@ -2335,6 +2373,9 @@ pub struct Asked {
     /// (`log::placed_for`): the node may not have seen a column move yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed: Option<(String, u64)>,
+    /// The project's fence it was asked under (ADR-163), for the sequences it moves here by a view or a DEFAULT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<crate::protect::Fence>,
     /// Refuse it where another holds the lock of one of its rows: its node waits for that (`WAITS`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waits: bool,
@@ -2345,7 +2386,11 @@ pub struct Asked {
 /// lead for a moment within one).
 pub async fn run_sent(lake: &Lake, seq: &Sequencer, b: crate::write::ChangeBody, scope: &crate::rights::Scope) -> Result<Value> {
     let (sent, asked) = (Arc::new(unpack(&b.sent)?), b.asked.unwrap_or_default());
-    let run = crate::query::SENT.scope(sent, WAITS.scope(asked.waits, run(lake, seq, &b.sql, None, &b.job, scope, asked.by.as_ref())));
+    let scope = match asked.fence {
+        Some(f) => scope.clone().fenced(f),
+        None => scope.clone(),
+    };
+    let run = crate::query::SENT.scope(sent, WAITS.scope(asked.waits, run(lake, seq, &b.sql, None, &b.job, &scope, asked.by.as_ref())));
     crate::seq::telling(asked.settings, crate::log::placed_as(asked.placed, run)).await
 }
 

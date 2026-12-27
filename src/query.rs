@@ -3416,8 +3416,12 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     // names there read as `shop.t AT (…)` reads it, `attach_at.rs`. Looked for only when it names something by a database's
     // or a schema's name, or lists)
     if listing || mentioned.as_ref().is_none_or(|m| m.tables.iter().any(|t| t.schema().is_some())) {
-        for (ns, m) in crate::attach_at::all(lake).await? {
+        for (ns, a) in crate::ddl::ATTACHMENTS.all(&lake.cat).await? {
             let there = mentioned.as_ref().map(|m| names_in(&ns, &m.tables));
+            if a.waiting && there.as_ref().is_some_and(|n| !n.is_empty()) {
+                return Err(crate::branch::attachment_waits(&ns)); // (its base's, not bound in this branch: nothing is attached to miss a table of)
+            }
+            let Some(m) = a.at else { continue };
             if !listing && !there.as_ref().map_or_else(|| mentions(&text, &ns), |n| !n.is_empty()) {
                 continue;
             }
