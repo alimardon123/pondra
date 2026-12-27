@@ -7,6 +7,7 @@
 //! with it. Here every partition runs in the task that asks, and all of them run at once, interleaved: a hash join's
 //! probe partitions wait for each other at a barrier, so a partition run alone would never end. `InTask` is the
 //! optimizer rule a page adds last (`planned`). A node keeps DataFusion's own, which has a runtime.
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{internal_err, Result};
@@ -19,10 +20,11 @@ use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSe
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::limit::LimitStream;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::stream::{RecordBatchReceiverStream, RecordBatchStreamAdapter};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties};
 use datafusion::prelude::SessionContext;
-use futures::stream::select_all;
+use futures::stream::{select_all, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use std::fmt;
 use std::sync::Arc;
 
@@ -31,6 +33,25 @@ use std::sync::Arc;
 pub fn stream(input: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
     let partitions = (0..input.output_partitioning().partition_count()).map(|p| input.execute(p, task.clone())).collect::<Result<Vec<_>>>()?;
     Ok(Box::pin(RecordBatchStreamAdapter::new(input.schema(), select_all(partitions))))
+}
+
+/// The batches of each partition of `plan` as they come, each with its partition's number: a task each, and in this one where a page
+/// has merged them here (`InTask`'s root).
+pub(crate) fn numbered(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Result<BoxStream<'static, Result<(usize, RecordBatch)>>> {
+    if let Some(root) = plan.downcast_ref::<InTaskExec>().filter(|root| root.fetch.is_none()) {
+        let parts = (0..root.input.output_partitioning().partition_count()).map(|p| Ok(root.input.execute(p, task.clone())?.map_ok(move |b| (p, b))));
+        return Ok(select_all(parts.collect::<Result<Vec<_>>>()?).boxed());
+    }
+    let parts = plan.output_partitioning().partition_count();
+    if parts < 2 {
+        return Ok(datafusion::physical_plan::execute_stream(plan, task)?.map_ok(|b| (0, b)).boxed());
+    }
+    let run = |p: usize| {
+        let mut one = RecordBatchReceiverStream::builder(plan.schema(), 1);
+        one.run_input(plan.clone(), p, task.clone());
+        one.build().map_ok(move |b| (p, b))
+    };
+    Ok(select_all((0..parts).map(run)).boxed())
 }
 
 /// The rows of all partitions of `plan`, for what a scan reads beside the query's own plan: a task each, but where there is no runtime.
