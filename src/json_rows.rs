@@ -176,11 +176,6 @@ fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize, strict: bool) -> Resu
             decoder = json_decoder(schema, &text, spelled, rows, strict)?;
             continue;
         }
-        if spelled != Spelled::All && batch.columns().iter().any(|c| pondra_base::nested::holds(c.data_type(), &|t| matches!(t, DataType::Time64(_))) && past_a_day(&c.to_data())) {
-            spelled = Spelled::All; // (their texts refuse them)
-            decoder = json_decoder(schema, &text, spelled, rows, strict)?;
-            continue;
-        }
         match whole_batch(&batch, schema, &mut text, spelled, &body[at..at + used])? {
             Some(batch) => {
                 batches.push(batch);
@@ -254,9 +249,9 @@ fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool], spell
 /// The type arrow reads a column's JSON values as, for `inserted` to make `t`'s of them: text, or a list of texts; None
 /// where arrow's own reading of a `t` is INSERT's. A TIMESTAMP with no zone is its text, the wall-clock time it writes
 /// (12-09 audit M5: arrow kept an offset's instant). So is an INTERVAL, as Postgres reads one, an INET, a DECIMAL, which
-/// arrow cuts where INSERT rounds, and a BYTEA, whose odd last digit arrow made a byte of: those inside a list, a struct or
-/// a map too. As `spelled` asks, so is a DOUBLE, or every type whose texts arrow knows fewer of than INSERT does: a date, a time, a
-/// TIMESTAMPTZ, a boolean, a DOUBLE.
+/// arrow cuts where INSERT rounds, a TIME, whose digits in a string it counts (`"093000"` was 93 milliseconds past midnight), and a
+/// BYTEA, whose odd last digit it made a byte of: those inside a list, a struct or a map too. As `spelled` asks, so is a DOUBLE, or
+/// every type whose texts arrow knows fewer of than INSERT does: a date, a TIMESTAMPTZ, a boolean, a DOUBLE.
 fn given_as(t: &DataType, spelled: Spelled) -> Option<DataType> {
     use pondra_base::nested::{holds, retyped};
     match t {
@@ -267,7 +262,7 @@ fn given_as(t: &DataType, spelled: Spelled) -> Option<DataType> {
 
 /// Whether `given_as` has a value of type `t`, at any depth, as its text.
 fn by_text(t: &DataType, spelled: Spelled) -> bool {
-    let own = matches!(t, DataType::Interval(_)) || t.is_decimal() || is_bytes(t) || crate::column_types::own(t).is_some();
+    let own = matches!(t, DataType::Interval(_) | DataType::Time64(_)) || t.is_decimal() || is_bytes(t) || crate::column_types::own(t).is_some();
     own || match spelled {
         Spelled::Own => false,
         Spelled::Numbers => t.is_floating(),
@@ -299,24 +294,10 @@ fn count(number: &str, t: &DataType) -> Option<i64> {
     let n = number.parse().ok().or_else(|| number.parse().ok().and_then(whole))?;
     let takes = match t {
         DataType::Date32 => i32::try_from(n).is_ok(),
-        DataType::Time64(u) => in_a_day(n, *u),
+        DataType::Time64(u) => (0..=if *u == datafusion::arrow::datatypes::TimeUnit::Nanosecond { 86_400_000_000_000 } else { 86_400_000_000 }).contains(&n),
         _ => true,
     };
     takes.then_some(n)
-}
-
-/// Whether `n` of `u` since midnight is a time of the day, midnight at its end too.
-fn in_a_day(n: i64, u: datafusion::arrow::datatypes::TimeUnit) -> bool {
-    use datafusion::arrow::datatypes::TimeUnit::Nanosecond;
-    (0..=86_400_000_000 * if u == Nanosecond { 1_000 } else { 1 }).contains(&n)
-}
-
-/// Is there a count that is no time of a day among the TIMEs of `of`, at any depth? (arrow takes any)
-fn past_a_day(of: &datafusion::arrow::array::ArrayData) -> bool {
-    match of.data_type() {
-        DataType::Time64(u) => of.buffer::<i64>(0)[..of.len()].iter().any(|&n| !in_a_day(n, *u)),
-        _ => of.child_data().iter().any(past_a_day),
-    }
 }
 
 /// `f`'s values in the `rows` rows of `rows_json`, read as `spelled` says, for a list, a STRUCT or a MAP that holds moments: a number
@@ -769,7 +750,7 @@ mod tests {
             (&money, vec!["1.255", "1.256", "-0.005", "1.2549", "1e2", "7"]),
             (&DataType::Decimal128(38, 2), vec!["1.255", "123456789012345678901234567890123456.789"]),
             (&DataType::Date32, vec!["2024-01-02", "2 Jan 2024", "20240102", "January 2, 2024"]),
-            (&DataType::Time64(TimeUnit::Microsecond), vec!["10:00", "10:00:00.5", "3:04 PM"]),
+            (&DataType::Time64(TimeUnit::Microsecond), vec!["10:00", "10:00:00.5", "3:04 PM", "093000"]),
             (&DataType::Boolean, vec!["true", "t", "no", "off", "1"]),
             (&instant, vec!["2024-01-02 10:00", "2024-01-02 10:00+02", "2024-01-02T10:00:00Z"]),
             (&DataType::Float64, vec!["1.5", " 2.5 ", "NaN", "-Infinity"]),
