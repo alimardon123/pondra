@@ -1216,7 +1216,7 @@ mod tests {
         .map(|(k, v)| (k.to_string(), v))
         .collect();
         let rules = [("orders", vec!["Orders_pkey".to_string(), "low".to_string()])].map(|(t, r)| (t.to_string(), r)).into();
-        Known { relations, rules, schemas: vec!["public".into(), "sales".into(), "Crm".into()] }
+        Known { relations, rules, schemas: vec!["public".into(), "sales".into(), "Crm".into()], told: HashMap::new() }
     }
 
     /// `sql` with its names written, as it prints; whether any changed.
