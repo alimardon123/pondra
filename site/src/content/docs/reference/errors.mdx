@@ -228,6 +228,7 @@ A value in the statement, a file or a row can't be read or doesn't fit.
 | `22P02` | 400 | The text isn't a value of the type: `'abc'` for a number. | Correct it, or use `TRY_CAST`, which gives NULL. |
 | `22003` | 400 | A number is out of its type's range. | Use a wider type, such as `BIGINT` or `DOUBLE`. |
 | `22012` | 400 | A division by zero. | Divide by `nullif(x, 0)`. |
+| `22014` | 400 | `ntile` is given less than 1. | Give it how many groups to make, 1 or more. |
 | `22001` | 400 | The text is longer than its `VARCHAR(n)`. | Shorten it, or widen the column. |
 | `22004` | 400 | A NULL where a value is needed. | Give a value, or use `coalesce`. |
 | `22007` | 400 | A date, a time or an interval that can't be read. | Write it as `2026-01-31` or `1 hour`, or name its format. |
