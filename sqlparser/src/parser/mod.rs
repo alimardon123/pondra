@@ -12733,7 +12733,8 @@ impl<'a> Parser<'a> {
             _ => self.expected_at("a data type name", next_token_index),
         }?;
 
-        if self.dialect.supports_array_typedef_with_brackets() {
+        // (after a `>>` read for this type and the one around it, brackets are the outer one's: `STRUCT<a STRUCT<b INT>>[]`)
+        if self.dialect.supports_array_typedef_with_brackets() && !trailing_bracket.0 {
             while self.consume_token(&Token::LBracket) {
                 // Parse optional array data type size
                 let size = self.maybe_parse(|p| p.parse_literal_uint())?;
