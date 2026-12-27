@@ -915,12 +915,12 @@ mod tests {
     /// `packed_sort::PackedSorts` stands in a sort's place, `nans::NanBounds` marks a scan's filter, `kept_keys::KeysInScan` and
     /// `keys_first::KeysFirst` wrap a join's build side and give a scan its keys, `left_out::LeavesOut` runs a join another way over scans that do its work,
     /// `best_pages::BestPages` and `from_last::FromLast` have a top-N's scan read its rows another way, `word_lists::WordLists` has a scan ask its files,
-    /// and `reuse::Onces` puts a held WITH's copy where its leaf stands.
+    /// `any_groups::AnyGroups` puts a step between a grouping and its input, and `reuse::Onces` puts a held WITH's copy where its leaf stands.
     #[test]
     fn the_window_rule_is_the_last_physical_rule() {
         let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
         let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
-        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "range_joins", "nested_rows", "packed_sorts", "keys_once_sent", "keys_in_scan", "keys_first", "leaves_out", "best_pages", "word_lists", "from_last", "Onces"], "{names:?}");
+        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "range_joins", "nested_rows", "packed_sorts", "keys_once_sent", "keys_in_scan", "keys_first", "leaves_out", "best_pages", "word_lists", "from_last", "any_groups", "Onces"], "{names:?}");
         assert!(["lean_sorts", "lean_builds"].iter().all(|r| names.iter().any(|n| n == r)), "{names:?}");
     }
 
