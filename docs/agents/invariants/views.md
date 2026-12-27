@@ -251,7 +251,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    each group a write came too late for counts one late row (`late_groups`). Only the first table's time says when a group is over; another
    table's is refused by name. A window is cut in a commit of its own, then read as of it: a write sequenced before it is in the window, one
    packed before it and sequenced after goes back (`log::Owes::marked`) and is late. `windows_kept_once_take_the_writes_to_the_tables_they_join`,
-   `a_write_beside_a_windows_cut_is_in_it_or_late`.
+   `a_write_beside_a_windows_cut_is_in_it_or_late`, `a_cut_window_has_its_rows_of_the_log`.
 652. **A view's DISTINCT ON is kept as a window only where the planner reads both alike** (`views::first_said`, `top::same_first`, ADR-175): one input,
    the same columns, keys and order, by the two plans and not by their words. Under a LIMIT, a GROUP BY or a join it stays a DISTINCT ON.
    `a_distinct_on_is_each_keys_first_row`, `first_rows_through_joins_are_kept_from_what_came`.
