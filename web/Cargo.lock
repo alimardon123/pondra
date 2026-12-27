@@ -163,7 +163,7 @@ dependencies = [
 [[package]]
 name = "arrow-csv"
 version = "59.3.0"
-source = "git+https://github.com/alimardon123/pondra?rev=1c55f6de29289635cd0e79268e41dce2f7e49449#1c55f6de29289635cd0e79268e41dce2f7e49449"
+source = "git+https://github.com/alimardon123/pondra?rev=6ec0f16943333d8f28066cdd0e9ca1923fb0f791#6ec0f16943333d8f28066cdd0e9ca1923fb0f791"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -233,7 +233,7 @@ dependencies = [
 [[package]]
 name = "arrow-json"
 version = "59.3.0"
-source = "git+https://github.com/alimardon123/pondra?rev=1c55f6de29289635cd0e79268e41dce2f7e49449#1c55f6de29289635cd0e79268e41dce2f7e49449"
+source = "git+https://github.com/alimardon123/pondra?rev=6ec0f16943333d8f28066cdd0e9ca1923fb0f791#6ec0f16943333d8f28066cdd0e9ca1923fb0f791"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1023,7 +1023,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "55.1.0"
-source = "git+https://github.com/alimardon123/pondra?rev=1c55f6de29289635cd0e79268e41dce2f7e49449#1c55f6de29289635cd0e79268e41dce2f7e49449"
+source = "git+https://github.com/alimardon123/pondra?rev=6ec0f16943333d8f28066cdd0e9ca1923fb0f791#6ec0f16943333d8f28066cdd0e9ca1923fb0f791"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2852,7 +2852,7 @@ dependencies = [
 [[package]]
 name = "parquet"
 version = "59.3.0"
-source = "git+https://github.com/alimardon123/pondra?rev=1c55f6de29289635cd0e79268e41dce2f7e49449#1c55f6de29289635cd0e79268e41dce2f7e49449"
+source = "git+https://github.com/alimardon123/pondra?rev=6ec0f16943333d8f28066cdd0e9ca1923fb0f791#6ec0f16943333d8f28066cdd0e9ca1923fb0f791"
 dependencies = [
  "ahash",
  "arrow-array",
