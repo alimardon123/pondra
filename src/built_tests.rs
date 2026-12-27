@@ -1457,10 +1457,12 @@ mod log {
     #[tokio::test]
     async fn rows_whose_locks_ran_out_on_their_way_are_not_written() -> Result<()> {
         let (dir, lake) = fresh().await?;
-        lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        let meta = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+        lake.cat.commit(vec![(table_key("t"), json(&meta))], &[]).await?;
+        let against = || Some(crate::log::Against { locked: Some("A".into()), ..meta.against() });
         let rows = || RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from(vec![7])) as ArrayRef)]).unwrap();
-        let append = || Append { table: "t".into(), src: Src { producer: "sql:a".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch: rows(), ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
-        let packed = || async { crate::log::locked_by(Some("A".into()), pack(&lake, &[append()])).await };
+        let append = || Append { table: "t".into(), src: Src { producer: "sql:a".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch: rows(), ack: oneshot::channel().0, placed: None, rules: against(), also: vec![], followed: None };
+        let packed = || async { pack(&lake, &[append()]).await };
         let said = |o: &Outcome| match o {
             Outcome::Acks(a) => (a[0].met, a[0].duplicate),
             _ => panic!("acks, not a retry or a refusal"),
