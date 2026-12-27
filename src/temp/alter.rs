@@ -35,8 +35,10 @@ pub(crate) fn indexes() -> Vec<(String, Index, Arc<TableMeta>)> {
 }
 
 /// Carries `stmt` out (`own` says it is one). One of several columns (`DROP COLUMN a, b`) changes them all or none.
-pub(super) async fn run(app: &App, s: &str, stmt: &Stmt, scope: &crate::rights::Scope) -> Result<Value> {
-    let Stmt::Ddl(d) = stmt else { return altered(app, s, &stmt.table(), stmt, scope).await };
+pub(super) async fn run(app: &App, s: &str, stmt: &Stmt, by: &crate::auth::Principal) -> Result<Value> {
+    let scope = &by.scope;
+    let stmt = Box::pin(crate::write::constants_told(&app.lake, stmt.clone(), by)).await?; // (its times are the session's clock's, as a lake table's ALTER's)
+    let Stmt::Ddl(d) = &stmt else { return altered(app, s, &stmt.table(), &stmt, scope).await };
     let was = d.first().and_then(|d| match d { Ddl::AlterColumn { table, .. } => peek(s, |x| x.tables.get(table).cloned()).map(|t| (table.clone(), t)), _ => None });
     let mut out = Value::Null;
     for d in d {
@@ -76,7 +78,12 @@ async fn one(app: &App, s: &str, d: &Ddl, scope: &crate::rights::Scope) -> Resul
                 let table = of_index(s, name).with_context(|| format!("index \"{name}\" does not exist"))?;
                 changed_in(s, &table, |t| {
                     t.indexes.retain(|(n, _)| n != bare(name));
-                    Arc::make_mut(&mut t.meta).constraints.retain(|c| c.name != bare(name)); // (CREATE UNIQUE INDEX's: a row more isn't held to it, `once`)
+                    // (CREATE UNIQUE INDEX's: a row more isn't held to it, and what its rows hold of the others keeps their places, `once`)
+                    let at = once(&table, &t.meta).iter().position(|(rule, _)| rule == bare(name));
+                    if let Some(at) = at {
+                        t.rows.iter_mut().for_each(|p| *p = p.without_rule(at));
+                        Arc::make_mut(&mut t.meta).constraints.retain(|c| c.name != bare(name));
+                    }
                 })?;
             }
             Ok(j!({"index": names.first(), "dropped": names, "temporary": true}))

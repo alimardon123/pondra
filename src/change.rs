@@ -796,9 +796,10 @@ async fn unheld(lake: &Lake, table: &str, rows: RecordBatch, sets: &[Vec<String>
     };
     let mut rows = rows;
     for on in sets {
-        let held = match &stored {
-            Some(meta) => crate::constraints::held_now(lake, table, meta, &rows, on, true).await?,
-            None => crate::constraints::held_of(lake, table, &rows, on, upto, true).await?,
+        let held = match (crate::temp::held(table, &rows, on)?, &stored) {
+            (Some(held), _) => held, // (one of the session's own tables)
+            (None, Some(meta)) => crate::constraints::held_now(lake, table, meta, &rows, on, true).await?,
+            (None, None) => crate::constraints::held_of(lake, table, &rows, on, upto, true).await?,
         };
         rows = datafusion::arrow::compute::filter_record_batch(&rows, &datafusion::arrow::compute::not(&held)?)?;
     }

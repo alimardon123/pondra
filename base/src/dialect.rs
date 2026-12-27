@@ -13,7 +13,7 @@ use datafusion::sql::sqlparser::ast::{Expr, Statement};
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
-use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
+use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Whitespace};
 use std::cell::RefCell;
 
 /// The fallback dialect: this build's hooks, and the ones that read something in the text parsed with it.
@@ -234,8 +234,8 @@ pub fn spliced(d: &dyn Dialect, p: &mut Parser, mut edits: Vec<Splice>) -> Optio
         for part in &e.with {
             match part {
                 Part::Text(t) => match Tokenizer::new(&GenericDialect {}, t).tokenize_with_location() {
-                    // (no whitespace: the parse skips it, and one after the statement's last token would stand where it ends)
-                    Ok(made) => toks.extend(made.into_iter().filter(|m| !matches!(m.token, Token::Whitespace(_))).map(|m| TokenWithSpan::new(m.token, span))),
+                    // (no whitespace: the parse skips it, and one after the statement's last token would stand where it ends; a hint is read)
+                    Ok(made) => toks.extend(made.into_iter().filter(|m| !matches!(m.token, Token::Whitespace(Whitespace::Space | Whitespace::Tab | Whitespace::Newline))).map(|m| TokenWithSpan::new(m.token, span))),
                     Err(e) => return Some(Err(ParserError::TokenizerError(e.to_string()))),
                 },
                 Part::Same(r) => toks.extend(r.clone().map(|i| p.token_at(i).clone())),

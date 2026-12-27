@@ -641,19 +641,43 @@ fn sequence_in(e: &mut ast::Expr) -> Option<(&'static str, &mut ast::Expr)> {
     }
 }
 
-/// The sequence `arg` names where it is written out (`'s'`, `'s'::regclass`), as the catalog has it. None: it is worked out as
-/// the call runs (`lower('S')`).
-fn written_out(arg: &ast::Expr) -> Option<String> {
+/// The text `arg` names a sequence by, where it is written out (`'s'`, `'s'::regclass`). None: it is worked out as the call runs
+/// (`lower('S')`).
+pub(crate) fn text_in(arg: &ast::Expr) -> Option<String> {
     match arg {
-        ast::Expr::Nested(e) => written_out(e),
-        ast::Expr::Cast { expr, data_type, .. } if ["regclass", "text"].iter().any(|t| data_type.to_string().eq_ignore_ascii_case(t)) => written_out(expr),
-        ast::Expr::Value(v) => v.value.clone().into_string().map(|s| catalogued(&s)),
+        ast::Expr::Nested(e) => text_in(e),
+        ast::Expr::Cast { expr, data_type, .. } if ["regclass", "text"].iter().any(|t| data_type.to_string().eq_ignore_ascii_case(t)) => text_in(expr),
+        ast::Expr::Value(v) => v.value.clone().into_string(),
         _ => None,
     }
 }
 
+/// The sequence `arg` names where it is written out (`text_in`), as the catalog has it.
+fn written_out(arg: &ast::Expr) -> Option<String> { text_in(arg).map(|s| catalogued(&s)) }
+
 /// The sequence `name`, as the catalog has it, as a call's argument.
-fn argument(name: &str) -> ast::Expr { ast::Expr::value(ast::Value::SingleQuotedString(crate::text::name_text(name))) }
+pub(crate) fn argument(name: &str) -> ast::Expr { ast::Expr::value(ast::Value::SingleQuotedString(crate::text::name_text(name))) }
+
+/// `text`, which names something as a statement runs, behind `schema`.
+fn behind(schema: &str, text: &ast::Expr) -> ast::Expr {
+    let at = ast::Expr::value(ast::Value::SingleQuotedString(format!("{schema}.")));
+    ast::Expr::BinaryOp { left: Box::new(at), op: ast::BinaryOperator::StringConcat, right: Box::new(ast::Expr::Nested(Box::new(text.clone()))) }
+}
+
+/// `arg`, a sequence's name that is worked out as its call runs, as a session with sequences of its own asks for it: one of them
+/// first (`asked`). None: it says so already.
+pub(crate) fn own_first(arg: &ast::Expr) -> Option<ast::Expr> {
+    let first = behind(crate::text::TEMP_FIRST, arg);
+    let said = matches!((arg, &first), (ast::Expr::BinaryOp { left, .. }, ast::Expr::BinaryOp { left: first, .. }) if left == first);
+    (!said).then_some(first)
+}
+
+/// The sequence a call's text names: the session's own of that name, where it is to be looked for (`own_first`) and has no schema.
+fn asked(text: &str) -> String {
+    let Some(name) = text.strip_prefix(crate::text::TEMP_FIRST).and_then(|n| n.strip_prefix('.')) else { return object_of(text) };
+    let (name, own) = (object_of(name), crate::text::join(crate::text::TEMP, &object_of(name)));
+    if !name.contains('.') && crate::temp::sequence(&own).is_some() { own } else { name }
+}
 
 /// `expr`, a DEFAULT of a table of the database attached here as `db`, as a statement of this lake says it: each sequence it
 /// takes from by the name it has here (`nextval('b.public.t_id_seq')`, `in_full`), so `next` asks that database for its number.
@@ -663,10 +687,7 @@ pub(crate) fn in_database(db: &str, expr: &str) -> Result<String> {
         if let Some((_, arg)) = sequence_in(e) {
             *arg = match written_out(arg) {
                 Some(name) => argument(&in_full(db, &name)),
-                None => {
-                    let at = ast::Expr::value(ast::Value::SingleQuotedString(format!("{}.", crate::text::name_text(db))));
-                    ast::Expr::BinaryOp { left: Box::new(at), op: ast::BinaryOperator::StringConcat, right: Box::new(ast::Expr::Nested(Box::new(arg.clone()))) }
-                }
+                None => behind(&crate::text::name_text(db), arg),
             };
         }
         ControlFlow::<()>::Continue(())
@@ -1292,7 +1313,7 @@ async fn current(lake: &Lake, session: &crate::temp::Named, name: Option<&str>) 
     let moved = session.at.peek(&session.name, |x| Some(x.moved.clone())).unwrap_or_default();
     match name {
         Some(name) => {
-            let at = meant(lake, &object_of(name)).await?;
+            let at = meant(lake, &asked(name)).await?;
             let last = moved.iter().rfind(|m| m.of(at.db(), &at.name, &at.s.object_id));
             last.map(|m| m.value).ok_or_else(|| undefined(&format!("currval of sequence \"{}\"", crate::text::split(&at.name).1)))
         }
@@ -1609,7 +1630,7 @@ impl AsyncScalarUDFImpl for Counter {
                 by_name.entry(names.value(i)).or_default().push(i);
             }
             for (name, at) in by_name {
-                let values = crate::temp::SESSION.scope(session.clone(), next(&self.lake, &object_of(name), at.len(), &scope)).await.map_err(err)?;
+                let values = crate::temp::SESSION.scope(session.clone(), async { next(&self.lake, &asked(name), at.len(), &scope).await }).await.map_err(err)?;
                 at.iter().zip(values).for_each(|(i, v)| out[*i] = Some(v));
             }
             return Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))));
@@ -1622,7 +1643,7 @@ impl AsyncScalarUDFImpl for Counter {
         let mut out = vec![None; rows]; // (a NULL among its values sets nothing and gives NULL, as Postgres's: it is STRICT)
         for i in (0..rows).filter(|i| names.is_valid(*i) && values.is_valid(*i) && called.as_ref().is_none_or(|c| c.is_valid(*i))) {
             let called = called.as_ref().is_none_or(|c| c.as_boolean().value(i));
-            out[i] = Some(crate::temp::SESSION.scope(session.clone(), set(&self.lake, &object_of(names.value(i)), values.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(i), called, &scope)).await.map_err(err)?);
+            out[i] = Some(crate::temp::SESSION.scope(session.clone(), async { set(&self.lake, &asked(names.value(i)), values.as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(i), called, &scope).await }).await.map_err(err)?);
         }
         Ok(ColumnarValue::Array(Arc::new(Int64Array::from(out))))
     }

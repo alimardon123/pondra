@@ -2468,7 +2468,7 @@ pub(crate) fn zone_of(ctx: &SessionContext) -> Option<String> { crate::zones::el
 /// A query's rows (`all`; None: it gave none) shaped once for `t`, the table `name` (`rules::shape`): by position, the
 /// columns left out at the end given their DEFAULT, held forms, the checks, and for `How::Insert` no key twice. `home` is the
 /// table's own lake: the one a DEFAULT's `nextval` takes its values from.
-async fn shaped(home: &Lake, t: &Arc<crate::rules::Table>, name: &str, all: Option<RecordBatch>, how: crate::rules::How, scope: &crate::rights::Scope) -> Result<crate::rules::Shaped> {
+pub(crate) async fn shaped(home: &Lake, t: &Arc<crate::rules::Table>, name: &str, all: Option<RecordBatch>, how: crate::rules::How, scope: &crate::rights::Scope) -> Result<crate::rules::Shaped> {
     crate::rules::shape(t, name, positional(t, all), how, &crate::defaults::Node::new(home, scope)).await
 }
 
@@ -4207,9 +4207,11 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, how: Emptied,
         Ok(j!({"rows": rows}))
     };
     if crate::txn::open() && !crate::txn::sent_together() {
+        let (own, counters): (Vec<_>, Vec<_>) = counters.into_iter().partition(|c| crate::text::split(c).0 == crate::text::TEMP);
         crate::txn::restarts(app, &counters).await?;
         let out = crate::txn::emptied(all()).await?;
         crate::txn::restart(&app.lake, counters).await?;
+        started_again(app, &out, own, files, by).await?; // (the session's own tables': a ROLLBACK puts them back as it does their rows)
         return Ok(out);
     }
     if tables.len() > 1 || !counters.is_empty() {
@@ -4351,7 +4353,7 @@ async fn started_again(app: &crate::app::App, out: &Value, counters: Vec<String>
 /// an ALTER … SET DEFAULT writes for a TIMESTAMPTZ column (as a CREATE TABLE's, `create_spec`), and those in a view's query, a
 /// CHECK, a grant's filter and a partial index's condition (`zones::Constants`). What keeps them, the leader or this transaction, isn't told the session's
 /// zone, and who reads them is in another. (A routine's and a task's text is a program, read in the zone of whoever runs it.)
-async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal) -> Result<Stmt> {
+pub(crate) async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal) -> Result<Stmt> {
     use crate::constraints::Change as Rule;
     use crate::ddl::{Change, Ddl};
     use crate::users::{Change as Right, On};
@@ -4373,8 +4375,7 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
         let Some(zone) = crate::set::clock() else { break };
         match innermost(d) {
             Ddl::AlterColumn { table, column, change: Change::Default(Some(text)) } => {
-                let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue }; // (the ALTER says why)
-                let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { continue };
+                let Some(meta) = altered_entry(lake, table).await? else { continue };
                 let told = meta.stored(column).and_then(|c| meta.col(c)).and_then(|c| crate::zones::default_in(text, &c.dtype, &zone));
                 if let Some(told) = told {
                     *text = told;
@@ -4383,8 +4384,7 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
             Ddl::Constraint { table, change: Rule::AddCheck(_, check) | Rule::AddUnproven(_, check) | Rule::AddRule(crate::rules::Expect { check, .. }) }
             | Ddl::Index(crate::index::Change::Create { table, predicate: Some(check), .. })
             | Ddl::Users(Right::Grant { on: On::Table(table), rows: Some(check), .. } | Right::Revoke { on: On::Table(table), rows: Some(check), .. }) => {
-                let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue };
-                let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { continue };
+                let Some(meta) = altered_entry(lake, table).await? else { continue };
                 let columns = crate::answer::schema_of(meta.star().iter().map(|(c, t)| (c.as_str(), t.as_str())))?;
                 let columns = datafusion::common::DFSchema::try_from(columns.as_ref().clone())?;
                 if let Some(told) = Box::pin(condition_told(lake, &columns, check, &zone)).await {
@@ -4397,6 +4397,16 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
         }
     }
     Ok(stmt)
+}
+
+/// The entry of the table that a DDL names: one of the session's own, or the lake's (or an attached one's) as the statement reads it.
+/// None: there is none, and the DDL says why.
+async fn altered_entry(lake: &Lake, table: &str) -> Result<Option<Arc<TableMeta>>> {
+    if let Some(own) = crate::temp::tabled(table).then(|| crate::temp::entry(table, |m| Arc::new(m.clone()))).flatten() {
+        return Ok(Some(own));
+    }
+    let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { return Ok(None) };
+    entry_as_read(lake, other.as_deref(), &name).await
 }
 
 /// `condition` (a CHECK's, a grant's filter) over a table's `columns`, its times as the instants a session in `zone` reads

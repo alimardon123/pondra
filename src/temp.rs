@@ -409,10 +409,20 @@ impl Sessions {
     }
 
     /// Puts back what a transaction of the session changed of its own tables, views, functions and secrets (`Own`), the last first.
+    /// A sequence goes on from the last value it gave, as in Postgres, unless an ALTER SEQUENCE is what is undone.
     pub(crate) fn undo(&self, session: &str, own: Vec<Own>) {
         if let Some(x) = self.all.lock().unwrap().get_mut(session) {
-            for was in own.into_iter().rev() {
-                x.swap(was);
+            let mut counted: Vec<Sequence> = vec![]; // (those taken away so far, as they count)
+            for mut was in own.into_iter().rev() {
+                if let Own::Sequence(name, Some(s)) = &mut was {
+                    let now = x.sequences.get(name).into_iter().chain(counted.iter().rev()).find(|now| now.object_id.0 == s.object_id.0 && now.version == s.version);
+                    if let Some(now) = now {
+                        (s.last, s.called) = (now.last, now.called);
+                    }
+                }
+                if let Own::Sequence(_, Some(now)) = x.swap(was) {
+                    counted.push(now);
+                }
             }
             x.version += 1;
         }
@@ -748,15 +758,26 @@ fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::Sta
 }
 
 /// Writes `nextval('s')`, `currval('s')` and `setval('s', …)` of one of the session's own sequences as `pg_temp.s`: `s` alone is the
-/// lake's from here on, as the DEFAULT of a lake's table says it. Whether it wrote one.
+/// lake's from here on, as the DEFAULT of a lake's table says it. A name that is worked out as the statement runs (`nextval($1)`) is
+/// looked for among the session's own then (`seq::asked`). Whether it wrote one.
 fn counted(stmt: &mut ast::Statement) -> bool {
+    use ast::Statement as S;
+    let runs = match stmt {
+        S::Query(_) | S::Insert(_) | S::Update(_) | S::Delete(_) | S::Merge(_) | S::Explain { .. } | S::Prepare { .. } | S::Declare { .. } => true,
+        S::CreateTable(c) => c.query.is_some(),
+        _ => false, // (a text the lake keeps, for every session)
+    };
     let mut any = false;
     let _ = crate::walk::visit_expressions_mut(stmt, |e| {
         if let ast::Expr::Function(f) = e {
             if let (true, ast::FunctionArguments::List(l)) = (crate::path::of_a_sequence(&f.name), &mut f.args) {
                 if let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))) = l.args.first_mut() {
-                    if let Some(name) = crate::path::name_text(e).filter(|n| matches!(crate::text::parts(n).as_slice(), [own] if counts(own))) {
-                        *name = format!("{TEMP}.{name}");
+                    let own = match crate::seq::text_in(e).as_deref().map(crate::text::parts) {
+                        Some(name) => matches!(name.as_slice(), [own] if counts(own)).then(|| crate::seq::argument(&crate::text::join(TEMP, &name[0]))),
+                        None => runs.then(|| crate::seq::own_first(e)).flatten(),
+                    };
+                    if let Some(own) = own {
+                        *e = own;
                         any = true;
                     }
                 }
@@ -907,6 +928,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
                 return Ok(Some(j!({"view": name, "temporary": true, "exists": true}))); // (IF NOT EXISTS)
             }
             ensure!(*replace || !has(&s, name, false), crate::codes::coded("42P07", format!("temporary view {name} exists (CREATE OR REPLACE TEMP VIEW replaces it)")));
+            ensure!(has(&s, name, false) || !peek(&s, |x| Some(x.names().any(|n| n == name))).unwrap_or(false), crate::codes::coded("42P07", format!("relation \"{name}\" already exists")));
             let mut sql = sql.clone();
             if let Some(zone) = crate::set::clock() {
                 Box::pin(crate::write::view_told(&app.lake, &mut sql, &mut None, None, &zone, &by.scope)).await; // (a later SET TIME ZONE doesn't move its times)
@@ -953,11 +975,17 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
             return Ok(Some(if kept { j!({"secret": name, "temporary": true}) } else { j!({"secret": name, "temporary": true, "exists": true}) }));
         }
         Stmt::Ddl(d) => {
+            if d.iter().any(|d| matches!(d, Ddl::Sequence(Change::Create { name, .. }) if crate::text::split(name).0 == TEMP)) {
+                session.as_ref().context(NO_SESSION)?;
+            }
             for d in d {
                 if let Ddl::CreateView { name, sql, .. } | Ddl::CreateMaterialized { name, sql, .. } = d {
                     ensure!(!reads(sql), crate::codes::coded("42P16", format!("view {name} reads a temporary table or view, which ends with the session: CREATE TEMP VIEW {name} …")));
                     if let Some(f) = called(sql) {
                         bail!(crate::codes::coded("42P16", format!("view {name} calls {f}, a temporary function, which ends with the session: CREATE TEMP VIEW {name} …")));
+                    }
+                    if let Some(s) = crate::seq::named(sql).iter().find(|n| crate::text::split(n).0 == TEMP) {
+                        bail!(crate::codes::coded("42P16", format!("view {name} counts by {s}, a temporary sequence, which ends with the session: CREATE TEMP VIEW {name} …")));
                     }
                 }
                 if let Some((name, f)) = match d { Ddl::CreateRoutine { name, routine, .. } => called(&routine.body).map(|f| (name, f)), _ => None } {
@@ -969,7 +997,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
             }
             let s = session.context(NO_SESSION)?;
             if alter::own(&s, stmt) {
-                return Ok(Some(Box::pin(alter::run(app, &s, stmt, &by.scope)).await?));
+                return Ok(Some(Box::pin(alter::run(app, &s, stmt, by)).await?));
             }
             if let [Ddl::Sequence(change)] = d.as_slice() {
                 return Ok(Some(with(&s, true, |x| sequence_changed(x, change))?));
@@ -990,9 +1018,11 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
     }
     let s = session.context(NO_SESSION)?;
     if alter::own(&s, stmt) {
-        return Ok(Some(Box::pin(alter::run(app, &s, stmt, &by.scope)).await?));
+        return Ok(Some(Box::pin(alter::run(app, &s, stmt, by)).await?));
     }
-    entry(&stmt.table(), |m| crate::write::always_numbered(m, || m.to_rules().map(Arc::new), stmt)).transpose()?;
+    if let Some((m, rules)) = peek(&s, |x| x.tables.get(&stmt.table()).map(|t| (t.meta.clone(), t.rules.clone()))) {
+        crate::write::always_numbered(&m, || Ok(rules), stmt)?; // (it reads the statement's text: not with the sessions' lock)
+    }
     Ok(Some(match stmt {
         Stmt::Insert(t, q) => insert(app, &s, t, None, q, files, &by.scope).await?,
         Stmt::InsertInto(t, names, q) => insert(app, &s, t, Some(names), q, files, &by.scope).await?,
@@ -1059,7 +1089,8 @@ fn sequence_changed(x: &mut Session, change: &Change) -> Result<Value> {
                 x.put(Own::Sequence(to.to_string(), Some(s)));
                 return Ok(j!({"sequence": name, "renamed": to}));
             }
-            x.put(Own::Sequence(name.to_string(), Some(s.altered(declared, *restart, 0)?)));
+            let version = s.version + 1; // (`Sessions::undo` tells it from the one before)
+            x.put(Own::Sequence(name.to_string(), Some(s.altered(declared, *restart, version)?)));
             Ok(j!({"sequence": name, "altered": true}))
         }
         Change::Drop { names, .. } => {
@@ -1229,9 +1260,47 @@ async fn given(app: &App, name: &str, (meta, rules): (&TableMeta, &Arc<crate::ru
         Some(names) => crate::write::whole_rows_of(&app.lake, name, meta, names, query, None, scope).await?, // (a column left out takes its DEFAULT)
         None => query.to_string(),
     };
-    let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
-    let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
-    crate::write::rows(&app.lake, &ctx, rules, name, &query, crate::rules::How::Load, scope).await // (Load: its key is checked over all its rows, `checked`: R6)
+    let all = match crate::literals::literal_rows(&query, &rules.schema) {
+        Some(all) => Some(all), // (rows of literals, as an ORM and a seed send them: no session is made)
+        None => {
+            let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
+            let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
+            crate::write::planned(&ctx, &rules.schema, &query).await?
+        }
+    };
+    crate::write::shaped(&app.lake, rules, name, all, crate::rules::How::Load, scope).await // (Load: its key is checked over all its rows, `checked`: R6)
+}
+
+/// Which of `rows` give the current session's table `name` a value of the columns `on`, one of what it gives once (`once`), that a row
+/// of it holds already. None: that isn't one of its tables, or it doesn't give those once.
+pub(crate) fn held(name: &str, rows: &RecordBatch, on: &[String]) -> Result<Option<BooleanArray>> {
+    let (schema, own) = crate::text::split(name);
+    let Some((meta, parts)) = (schema == TEMP).then(|| peek(&current()?, |x| x.tables.get(own).map(|t| (t.meta.clone(), t.rows.clone())))).flatten() else { return Ok(None) };
+    let Some(at) = once(own, &meta).iter().position(|(_, columns)| *columns == on) else { return Ok(None) };
+    let table = schema_of(&meta)?;
+    let columns = on.iter().zip(crate::rules::keys::columns_of(rows, on)?).map(|(name, c)| {
+        let field = table.field_with_name(name)?;
+        Ok((field.clone(), datafusion::arrow::compute::cast(&c, field.data_type())?)) // (as the table's rows have it)
+    }).collect::<Result<Vec<_>>>()?;
+    let (fields, columns): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+    let rows = RecordBatch::try_new(Arc::new(datafusion::arrow::datatypes::Schema::new(fields)), columns)?;
+    let values = crate::rules::keys::spelled(&rows, on)?;
+    let hashes = crate::rules::keys::hashes(&values)?;
+    let held = |i: usize| -> Result<bool> {
+        if values.iter().any(|v| v.is_null(i)) {
+            return Ok(false);
+        }
+        for p in &parts {
+            let held = &p.held[at];
+            for (_, id) in held[held.partition_point(|h| h.0 < hashes[i])..].iter().take_while(|h| h.0 == hashes[i]) {
+                if crate::rules::keys::same(&rows, i, &p.rows, p.row(*id), on)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    Ok(Some((0..rows.num_rows()).map(|i| held(i).map(Some)).collect::<Result<_>>()?))
 }
 
 /// `rows` a COPY sent for the current session's temporary table `name`, put in it as an INSERT's are: how many.
@@ -1383,6 +1452,14 @@ impl Part {
         Part { rows, held: held.into(), bytes }
     }
 
+    /// The place of its row `id`.
+    fn row(&self, id: i64) -> usize { ids(&self.rows).values().iter().position(|i| *i == id).expect("a held row's id") }
+
+    /// It once what the table gives once at `at` (`once`) isn't any more.
+    fn without_rule(&self, at: usize) -> Part {
+        Part::of(self.rows.clone(), self.held.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, h)| h.clone()).collect())
+    }
+
     /// Its rows but those that `gone` names.
     fn without(&self, gone: &Ids) -> Result<Part> {
         let stays: BooleanArray = ids(&self.rows).values().iter().map(|id| Some(!gone.contains(id))).collect();
@@ -1440,8 +1517,7 @@ fn checked(name: &str, meta: &TableMeta, once: &[(String, &[String])], rows: &[P
         }
         pairs.sort_by_key(|p| p.0);
         for (id, p, other) in &pairs {
-            let row = |b: &RecordBatch, id: i64| ids(b).values().iter().position(|i| *i == id).expect("a held row's id");
-            let (i, j) = (row(&new.rows, *id), row(&p.rows, *other));
+            let (i, j) = (new.row(*id), p.row(*other));
             if crate::rules::keys::same(&new.rows, i, &p.rows, j, names)? {
                 return violated(crate::rules::keys::shown(&columns(names)?, i));
             }

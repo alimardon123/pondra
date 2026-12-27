@@ -496,3 +496,116 @@ query ITI
 SELECT * FROM r
 ----
 1 a 5
+
+# A dropped index's rule goes, and the others hold as before
+statement ok
+create temp table q1 (a int, b int)
+
+statement ok
+create unique index q1a on q1 (a)
+
+statement ok
+create unique index q1b on q1 (b)
+
+statement ok
+insert into q1 values (1, 100), (2, 200)
+
+statement ok
+drop index q1a
+
+statement error 23505
+insert into q1 values (3, 100)
+
+statement ok
+insert into q1 values (1, 300)
+
+statement ok
+alter table q1 add column c text default 'x'
+
+statement error 23505
+insert into q1 values (4, 200)
+
+statement ok
+insert into q1 (a, b) values (4, 400) on conflict do nothing
+
+statement ok
+insert into q1 (a, b) values (5, 400), (5, 500) on conflict (b) do nothing
+
+query IIT
+select a, b, c from q1 order by b
+----
+1 100 x
+2 200 x
+1 300 x
+4 400 x
+5 500 x
+
+# An ON CONFLICT DO NOTHING that names no columns asks each of the table's rules
+statement ok
+create temp table k2 (id int primary key, u int unique, v text)
+
+statement ok
+insert into k2 values (1, 10, 'a'), (2, 20, 'b')
+
+statement ok
+insert into k2 values (1, 99, 'x'), (9, 10, 'y'), (3, 30, 'z'), (3, 40, 'w'), (4, null, 'n') on conflict do nothing
+
+statement ok
+insert into k2 (id, u, v) select 4 + i, i * 10, 's' || i from generate_series(1, 5) i on conflict do nothing
+
+query IIT
+select id, u, v from k2 order by id
+----
+1 10 a
+2 20 b
+3 30 z
+4 NULL n
+8 40 s4
+9 50 s5
+
+# An ALTER's times are the session's clock's
+statement ok
+set time zone 'Asia/Karachi'
+
+statement ok
+create temp table tz1 (id int, at timestamptz)
+
+statement ok
+alter table tz1 alter column at set default '2024-06-01 00:00'
+
+statement ok
+alter table tz1 add column b timestamptz default '2024-06-02 00:00'
+
+statement ok
+alter table tz1 add check (at > '2024-01-01 00:00')
+
+statement ok
+insert into tz1 (id) values (1)
+
+statement ok
+insert into tz1 values (2, '2023-12-31 20:00+00')
+
+statement error 23514
+insert into tz1 values (3, '2023-12-31 18:00+00')
+
+query III
+select id, extract(epoch from at)::bigint, extract(epoch from b)::bigint from tz1 order by id
+----
+1 1717182000 1717268400
+2 1704052800 1717268400
+
+statement ok
+reset time zone
+
+statement ok
+insert into tz1 (id) values (4)
+
+statement error 23514
+insert into tz1 values (5, '2023-12-31 18:00+00')
+
+query III
+select id, extract(epoch from at)::bigint, extract(epoch from b)::bigint from tz1 order by id
+----
+1 1717182000 1717268400
+2 1704052800 1717268400
+4 1717182000 1717268400
