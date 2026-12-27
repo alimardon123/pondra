@@ -61,6 +61,11 @@ pub(crate) fn wanted(sql: &str) -> bool { crate::text::has_word_ci(sql, &["value
 /// `write::planned` reads those by the table's columns.
 pub(crate) fn made(stmt: &mut ast::Statement) { let _ = crate::walk::visit_mut(stmt, &mut Values::default()); }
 
+/// Is `e` a VALUES of one row, `= ANY (VALUES (2))`'s, which sqlparser reads as a function's call?
+pub(crate) fn one_row(e: &Expr) -> bool {
+    matches!(e, Expr::Function(f) if matches!(&f.name.0[..], [n] if n.as_ident().is_some_and(|n| n.quote_style.is_none() && n.value.eq_ignore_ascii_case("values"))))
+}
+
 #[derive(Default)]
 struct Values {
     stay: Vec<usize>, // (the addresses of the queries that do)
@@ -96,16 +101,34 @@ impl VisitorMut for Values {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        // (in brackets where an expression stands, `x IN ((VALUES (1), (2)))`, sqlparser reads its first row as a call and the others beside it)
+        let rows = match &*e {
+            Expr::Tuple(rows) if rows.first().is_some_and(one_row) => crate::text::print(&*e),
+            e if one_row(e) => format!("({})", crate::text::print(e)),
+            _ => return ControlFlow::Continue(()),
+        };
+        if let Ok(q) = crate::parsed::query(&format!("SELECT * FROM {rows} AS __l")) {
+            *e = Expr::Subquery(q);
+        }
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
         match e {
             Expr::InSubquery { subquery: q, .. } | Expr::Subquery(q) if matches!(*q.body, ast::SetExpr::Values(_)) => {
                 let values = std::mem::replace(&mut **q, crate::text::query_of(crate::text::select_of(vec![], vec![], None)));
                 **q = crate::text::rows_of(values);
             }
-            // (`x = (VALUES (2))`, whose one row sqlparser reads as a function's arguments)
-            Expr::Function(f) if matches!(&f.name.0[..], [n] if n.as_ident().is_some_and(|n| n.quote_style.is_none() && n.value.eq_ignore_ascii_case("values"))) => {
-                if let Ok(q) = crate::parsed::query(&format!("SELECT * FROM ({}) AS __l", crate::text::print(&*f))) {
-                    *e = Expr::Subquery(q);
+            // (a list of one subquery is that subquery, as Postgres reads its brackets)
+            Expr::InList { expr, list, negated } if list.len() == 1 => {
+                let mut one = &mut list[0];
+                while let Expr::Nested(inner) = one {
+                    one = inner;
+                }
+                if let Expr::Subquery(q) = one {
+                    let nothing = || Box::new(Expr::value(ast::Value::Null));
+                    *e = Expr::InSubquery { expr: std::mem::replace(expr, nothing()), subquery: q.clone(), negated: *negated };
                 }
             }
             _ => {}

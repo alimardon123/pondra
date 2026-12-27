@@ -4025,7 +4025,7 @@ fn over_a_list(e: &Expr) -> Option<Expr> {
         while let Expr::Nested(inner) = list {
             list = inner;
         }
-        matches!(list, Expr::Subquery(_))
+        matches!(list, Expr::Subquery(_)) || crate::long_lists::one_row(list)
     };
     let call = |name: &str, x: &Expr, list: Expr, op: &str| templated(&format!("{name}($_1, $_2, '{op}')"), &[x.clone(), list]);
     if let Some(it) = as_an_in(e) {
