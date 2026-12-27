@@ -221,6 +221,31 @@ SELECT count(*) FROM (SELECT DISTINCT to_timestamp(n) FROM (VALUES (1.0000001), 
 ----
 1
 
+# years that nanoseconds don't hold (1677 to 2262)
+query TTTT
+SELECT to_timestamp(32503680000)::text, to_timestamp('3000-01-01', 'YYYY-MM-DD')::text, to_timestamp(-62135596800)::text, to_timestamp(253402300799.5)::text
+----
+3000-01-01 00:00:00+00 3000-01-01 00:00:00+00 0001-01-01 00:00:00+00 9999-12-31 23:59:59.5+00
+
+query T
+SELECT (to_timestamp(n * 1e9) AT TIME ZONE 'UTC')::date::text FROM (VALUES (1), (32), (-32)) v(n) ORDER BY n
+----
+0955-12-17
+2001-09-09
+2984-01-15
+
+# a text with no template is read as a cast reads it, to the microsecond
+query TTT
+SELECT to_timestamp('3000-01-01 10:00:00+02')::text, to_timestamp('2024-01-01T00:00:00.123456789')::text, to_timestamp(DATE '2024-01-01')::text
+----
+3000-01-01 08:00:00+00 2024-01-01 00:00:00.123456+00 2024-01-01 00:00:00+00
+
+statement error 22008
+SELECT to_timestamp(1e15::float8)
+
+statement error 22008
+SELECT to_timestamp(9223372036854775807)
+
 statement ok
 DROP TABLE tts
 

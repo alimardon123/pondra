@@ -26,7 +26,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 133. **A time without seconds is a timestamp** (`optimize::seconds`): the `Seconds` optimizer rule
    gives a literal DataFusion would cast its `:00` before it is folded, and `query::strict` does
    the same for rows being written. `harness.py found`.
-140. **`to_timestamp` answers a TIMESTAMPTZ in every session**, as Postgres's and DuckDB's does; `to_timestamp_seconds`,
+140. **`to_timestamp` answers a TIMESTAMPTZ of microseconds in every session**, as Postgres's and DuckDB's does; `to_timestamp_seconds`,
    `_millis`, `_micros`, `_nanos` and `from_unixtime` a TIMESTAMP with no zone in a session in UTC, a TIMESTAMPTZ in any
    other (`optimize::register_zoned` re-makes DataFusion's functions with `naive()` config, and again in
    `with_updated_config`): a TIMESTAMP is the session's clock (507), and what they were given is an instant

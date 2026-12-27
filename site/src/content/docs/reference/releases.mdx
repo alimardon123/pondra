@@ -25,7 +25,8 @@ What follows is what you may have to change when you come from 0.90.
   one to write.
 - **`to_timestamp` answers a `TIMESTAMPTZ` in every session.** In one in UTC it answered a `TIMESTAMP`, so
   `to_timestamp(n) AT TIME ZONE 'America/New_York'` went the wrong way. A table made from it has a `TIMESTAMPTZ` column, and
-  JSON shows its times with a `Z`. For the old answer, write `to_timestamp(n)::TIMESTAMP`.
+  JSON shows its times with a `Z`. It counts microseconds, so it takes the year 3000, and cuts a text's further digits. For
+  the old answer, write `to_timestamp(n)::TIMESTAMP`.
 - **An interval's unit cuts what is smaller**, as in Postgres: `INTERVAL '1.5' DAY` is one day, where it was a day and a half.
 - **A list of dates goes by whole months.** `range(DATE '2024-01-31', DATE '2024-06-30', INTERVAL 1 MONTH)` has the last day
   of February, and each step starts from the one before it.

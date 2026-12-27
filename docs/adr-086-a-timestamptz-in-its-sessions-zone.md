@@ -41,7 +41,8 @@ missing exactly where a `TIMESTAMPTZ` meets what has none: a text, a `TIMESTAMP`
    (`to_timestamp_millis`, `from_unixtime`: DataFusion's own names) in a zoned one. A `TIMESTAMP` on UTC's clock would be
    another instant as soon as it met a `TIMESTAMPTZ` there. In a session in UTC the kind answer a `TIMESTAMP`, as they did.
    (Until 2026-12-27 `to_timestamp` did too, for DataFusion's own tests: `to_timestamp(n) AT TIME ZONE 'America/New_York'`,
-   Postgres's way to a local time, then went the other way round, ten hours off, without a word.)
+   Postgres's way to a local time, then went the other way round, ten hours off, without a word. Its unit was DataFusion's
+   too, a nanosecond, so the year 3000 was refused; it is Postgres's now, a microsecond.)
 6. **A session in UTC pays nothing:** neither rule looks at its plans, and its rows carry no mark.
 7. **A file's type is the file's, whoever reads it.** Arrow's CSV reader typed `2024-03-01T00:00:00Z` a `TIMESTAMP` and moved
    it to UTC's clock, which a session elsewhere then read as its own. A column whose sampled texts name their zone is a
