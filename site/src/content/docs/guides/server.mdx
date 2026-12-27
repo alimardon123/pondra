@@ -151,6 +151,12 @@ The process that serves the folder holds no lake itself. Each database runs as a
 starts when a connection or a request first names it. It stops after `PONDRA_DATABASE_IDLE_SECS` (600
 seconds) with no use.
 
+A database with a task on a schedule, a materialized view on a cron schedule or a view fed by a Kafka topic
+doesn't stop, since those run only while its node does. It starts with the server, before anyone asks for it.
+The server says so once in its log. To let the database stop, suspend the task or view (`ALTER TASK … SUSPEND`,
+`ALTER MATERIALIZED VIEW … SUSPEND`). A clone's tasks and feeds are suspended until you resume them, and its
+scheduled views catch up when it is next used, so an idle clone stops.
+
 - **Make and drop.** `CREATE DATABASE hr` makes a database, and `DROP DATABASE hr` keeps it for 7 days.
   [CREATE DATABASE](/pondra/sql/create-database/) has both, and `POST /databases` does the same over
   [HTTP](/pondra/reference/http/#many-databases-on-one-server).
