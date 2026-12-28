@@ -766,19 +766,27 @@ pub(crate) async fn may_reference(lake: &Lake, table: &str, c: &Constraint, scop
     Ok(())
 }
 
-/// Each FOREIGN KEY a statement adds, CREATE TABLE's and ALTER TABLE … ADD CONSTRAINT's, asked of its maker (`may_reference`);
-/// CREATE OR ALTER TABLE's, every link it names, kept or new; CREATE TABLE … CLONE's, every link its source has (the clone
-/// takes them whole: 12-09 audit M10), with IF NOT EXISTS too. A CREATE whose constraints don't read is left to its own
-/// refusal, later.
+/// Each FOREIGN KEY a statement makes (`links_made`), asked of its maker (`may_reference`).
 pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::rights::Scope) -> Result<()> {
+    for (table, k) in links_made(lake, stmt).await? {
+        may_reference(lake, &table, &k, scope).await?;
+    }
+    Ok(())
+}
+
+/// The constraints a statement gives a table, each with that table, among them every FOREIGN KEY it makes: CREATE TABLE's and ALTER
+/// TABLE … ADD CONSTRAINT's; the one an ALTER CONSTRAINT makes ENFORCED, as it will be; CREATE OR ALTER TABLE's, kept or new; CREATE
+/// TABLE … CLONE's, all its source has (the clone takes them whole: 12-09 audit M10), with IF NOT EXISTS too. A statement whose
+/// table isn't here, or whose constraints don't read, is left to its own refusal, later. Read by who may make one (`may_reference_in`) and by
+/// a project's fence (`protect::outside`).
+pub(crate) async fn links_made(lake: &Lake, stmt: &crate::write::Stmt) -> Result<Vec<(String, Constraint)>> {
+    let mut out = vec![];
     match stmt {
         crate::write::Stmt::Create(c) => {
             let table = crate::text::object(&c.name);
-            let Ok((_, links)) = crate::rules::create::carried(c) else { return Ok(()) };
-            let Ok(all) = crate::rules::create::constraints_of(c, &table, &links) else { return Ok(()) };
-            for k in &all {
-                may_reference(lake, &table, k, scope).await?;
-            }
+            let Ok((_, links)) = crate::rules::create::carried(c) else { return Ok(out) };
+            let Ok(all) = crate::rules::create::constraints_of(c, &table, &links) else { return Ok(out) };
+            out.extend(all.into_iter().map(|k| (table.clone(), k)));
         }
         crate::write::Stmt::Ddl(ds) => {
             for mut d in ds {
@@ -787,29 +795,16 @@ pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, sco
                     d = &**then;
                 }
                 match d {
-                    crate::ddl::Ddl::Constraint { table, change: Change::Add(k, _) } => may_reference(lake, table, k, scope).await?,
-                    // (an ALTER that makes a FOREIGN KEY enforced reads its parent as an ADD does: the link it names is the entry's)
+                    crate::ddl::Ddl::Constraint { table, change: Change::Add(k, _) } => out.push((table.clone(), k.clone())),
+                    // (it reads its parent, and can refuse its deletes, as an ADD does: the link it names is the entry's)
                     crate::ddl::Ddl::Constraint { table, change: Change::Alter { name, enforced: Some(true), .. } } => {
-                        let meta = lake.cat.get::<TableMeta>(&crate::store::table_key(table)).await?;
-                        for k in meta.iter().flat_map(|m| &m.constraints).filter(|k| k.name == *name) {
-                            may_reference(lake, table, k, scope).await?;
-                        }
+                        let named = kept_on(lake, table).await?.into_iter().filter(|k| k.name == *name);
+                        out.extend(named.map(|k| (table.clone(), Constraint { enforced: true, ..k })));
                     }
-                    // (CREATE TABLE … CLONE: the source's constraints come with the copy, so each link it has is asked of the clone)
-                    crate::ddl::Ddl::Clone { name, from } => {
-                        let (elsewhere, source) = crate::ddl::resolve(lake, from).await?;
-                        let meta = match elsewhere {
-                            Some(_) => None, // (an attached lake's: `clone` refuses it)
-                            None => lake.cat.get::<TableMeta>(&crate::store::table_key(&source)).await?, // (no table: `clone` refuses it)
-                        };
-                        for k in meta.iter().flat_map(|m| &m.constraints) {
-                            may_reference(lake, name, k, scope).await?;
-                        }
-                    }
-                    // (CREATE OR ALTER TABLE: the table it says, as a CREATE TABLE, every link it names asked)
+                    crate::ddl::Ddl::Clone { name, from } => out.extend(kept_on(lake, from).await?.into_iter().map(|k| (name.clone(), k))),
                     crate::ddl::Ddl::Object(crate::objects::Op::OrAlterTable { sql, .. }) => {
                         if let Some(made @ crate::write::Stmt::Create(_)) = crate::write::parse(sql) {
-                            Box::pin(may_reference_in(lake, &made, scope)).await?;
+                            out.extend(Box::pin(links_made(lake, &made)).await?);
                         }
                     }
                     _ => {}
@@ -818,7 +813,14 @@ pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, sco
         }
         _ => {}
     }
-    Ok(())
+    Ok(out)
+}
+
+/// The constraints of the table a statement names `name`: none of a table that isn't there, or is an attached lake's (its statement
+/// refuses it). A name that can't be looked up is an error, never none: a fence asks this.
+async fn kept_on(lake: &Lake, name: &str) -> Result<Vec<Constraint>> {
+    let (None, own) = crate::ddl::resolve(lake, name).await? else { return Ok(vec![]) };
+    Ok(lake.cat.get::<TableMeta>(&crate::store::table_key(&own)).await?.map_or(vec![], |m| m.constraints))
 }
 
 /// `puts` committed, then the flushes sequenced before them waited for (the sequencer's block): every write that reads
