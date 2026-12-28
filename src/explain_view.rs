@@ -273,9 +273,9 @@ fn kept_as(v: &View, meta: &TableMeta) -> Vec<(String, String)> {
         // at most once a lag: the guide's "When it moves")
         let runs = |reads: &[String], timed: bool| match (r.moves.words(None), r.moves.cron.is_some()) {
             (None, _) | (Some(_), true) if reads.is_empty() && !timed => "once, as it is made: what it reads is as it was at a moment gone by".into(),
-            (Some(w), true) => format!("at each tick of {w}, if {} changed since its last run{}", reads.join(", "), if timed { " (or as time passes: now(), another lake's table)" } else { "" }),
+            (Some(w), true) => format!("at each tick of {w}, if {} changed since its last run{}", reads.join(", "), if timed { " (or as time passes: now(), a TTL, another lake's table)" } else { "" }),
             (Some(w), false) => format!("once each task it follows has ended well in a run of their graph ({w}), never on a commit alone"),
-            (None, _) => format!("after a commit to {}{}", reads.join(", "), if timed { ", and as time passes (now(), another lake's table)" } else { "" }),
+            (None, _) => format!("after a commit to {}{}", reads.join(", "), if timed { ", and as time passes (now(), a TTL, another lake's table)" } else { "" }),
         };
         match &r.full {
             Some(f) => say("runs", runs(&f.reads, f.timed)),
@@ -400,7 +400,7 @@ mod tests {
         assert!(get(&ranked, "kept")[0].starts_with("run whole: ") && get(&ranked, "runs")[0] == "after a commit to orders", "{ranked:?}");
         assert!(get(&ranked, "node").iter().any(|n| n.starts_with("limit: first rows, ")) && get(&ranked, "node").iter().any(|n| n.starts_with("sort: first rows, ")), "{ranked:?}");
         // (a series reads nothing, so no time passes for it; one counted from today does)
-        for (days, runs) in [("DATE '2026-01-01', DATE '2026-01-09'", "after a commit to orders"), ("current_date - 6, current_date", "after a commit to orders, and as time passes (now(), another lake's table)")] {
+        for (days, runs) in [("DATE '2026-01-01', DATE '2026-01-09'", "after a commit to orders"), ("current_date - 6, current_date", "after a commit to orders, and as time passes (now(), a TTL, another lake's table)")] {
             let daily = said(&format!("CREATE MATERIALIZED VIEW daily AS SELECT d.day, count(o.id) AS n FROM generate_series({days}, INTERVAL '1 day') AS d(day) LEFT JOIN orders o ON o.id = date_part('day', d.day) GROUP BY d.day"), false).await?;
             assert!(get(&daily, "kept")[0].starts_with("run whole: ") && get(&daily, "runs") == [runs], "{daily:?}");
         }

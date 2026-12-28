@@ -806,7 +806,8 @@ because its rows mean something only by it.
 ### Change the time to live
 
 `TTL` sets how old a row's time column may get before the row goes. It works on a keyed table only, and the column must
-be a time or a date. The old setting is replaced, and `RESET (ttl)` takes the setting away.
+be a time or a date. The old setting is replaced, and `RESET (ttl)` takes the setting away. It is refused while a
+materialized view is kept from each change of the table: drop the view, set the time to live, then make the view again.
 
 **When to use it:** a table of visits where only the last few hours matter.
 

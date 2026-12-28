@@ -13,6 +13,13 @@ open which lake format.
 
 What follows is what you may have to change when you come from 0.90.
 
+- **Make each materialized view of a table with a `TTL` again.** A view kept from each change went on counting rows that
+  were past their time to live. A new one runs its whole query when the table changes, and once a minute. The views from
+  before keep their old way until you drop them and make them again. This holds for a view that joins such a table too.
+  Setting a `TTL` is refused while a view is kept from each change of the table, and the message says what to do
+  ([Let old rows expire](/pondra/guides/expire/#what-happens-to-views)).
+- **`format()` counts on from a named argument.** After `%2$s`, a plain `%s` takes the third value, as in Postgres. It took
+  the next one that no plain mark had taken.
 - **Rows appended with a name the table lacks are refused** (`42703`), and nothing of the batch is written. 0.90 left
   the value out in silence. A feed that sends more than its table keeps says so with `ignore_unknown=true`, as
   [Append rows](/pondra/guides/append/#rows-with-more-names-than-the-table-has) shows.

@@ -1486,30 +1486,23 @@ pub(crate) async fn looks_up_of(lake: &Lake, name: Option<&str>, written: &str, 
 
 /// Whether a view of the keyed table `source` (`src`) joined to others is kept as one of a table with no key is (`Source::looked`):
 /// it follows the tables it joins, and its joins say which of its rows a write changes (`plain_joins`), so that no write of a row has
-/// every group worked out again. `kept`: the plan its table keeps; a view of `source` alone needs none of this. Not where one of them
-/// has a TTL: a row that is over it goes without a write, and one put in its place finds no old row to take back. Such a view runs
-/// whole, and so does one whose query has no shape of its own (it reads the source's system columns, say).
+/// every group worked out again. `kept`: the plan its table keeps; a view of `source` alone needs none of this. One whose query has no
+/// shape of its own (it reads the source's system columns, say) runs whole.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn looked(lake: &Lake, name: Option<&str>, written: &str, planned: &str, source: &str, src: &TableMeta, kept: &LogicalPlan, merge: &BTreeMap<String, String>, can: bool, checks: bool, scope: &crate::rights::Scope) -> Result<bool> {
-    if !matches!(crate::rerun::unfollow(src), Some(crate::rerun::Unfollow::Keyed)) || src.ttl.is_some() || alone(kept, true) {
+    if !matches!(crate::rerun::unfollow(src), Some(crate::rerun::Unfollow::Keyed)) || alone(kept, true) {
         return Ok(false);
     }
     let Some(shape) = crate::rerun::shape(lake, planned, source, None, scope).await.ok().flatten() else { return Ok(false) };
     if !crate::rules_of_change::plain_joins(&shape, merge.is_empty().then_some(source)) {
         return Ok(false);
     }
-    let (_, joined) = looks_up_of(lake, name, written, planned, source, merge, can, checks, scope).await?;
-    for t in &joined {
-        if lake.cat.get::<TableMeta>(&table_key(t)).await?.is_none_or(|m| m.ttl.is_some()) {
-            return Ok(false);
-        }
-    }
-    Ok(!joined.is_empty())
+    Ok(!looks_up_of(lake, name, written, planned, source, merge, can, checks, scope).await?.1.is_empty())
 }
 
 /// The tables view `name` (its query `sql`) reads besides its source: each of this lake, not a view's, read whole (no
-/// partial rows, history or last step) and with row ids or a key, by which a write's old rows are matched. Else none (it
-/// reads anything else: a file, another lake's table, a view).
+/// partial rows, history or last step), with row ids or a key, by which a write's old rows are matched, and no TTL, past which a
+/// row goes without a write. Else none (it reads anything else: a file, another lake's table, a view).
 pub(crate) async fn followable_tables(lake: &Lake, sql: &str, source: &str, name: Option<&str>) -> Result<Vec<String>> {
     let (read, elsewhere) = crate::rerun::reads(lake, sql, source).await?;
     let mut joined: Vec<String> = read.into_iter().filter(|t| t != source && Some(t.as_str()) != name).collect();
@@ -1520,7 +1513,7 @@ pub(crate) async fn followable_tables(lake: &Lake, sql: &str, source: &str, name
     }
     for t in &joined {
         let Some(m) = lake.cat.get::<TableMeta>(&table_key(t)).await? else { return Ok(vec![]) };
-        let whole = m.merge.is_empty() && m.finish.is_none() && m.history.is_none() && (m.ids || !m.key.is_empty());
+        let whole = m.merge.is_empty() && m.finish.is_none() && m.history.is_none() && m.ttl.is_none() && (m.ids || !m.key.is_empty());
         if !whole || lake.cat.get::<View>(&view_key(t)).await?.is_some() {
             return Ok(vec![]);
         }
@@ -1542,7 +1535,7 @@ pub(crate) async fn unread_beside(lake: &Lake, name: Option<&str>, written: &str
 /// `unread_beside` finds, in words that say what it is. None when every table it reads is followed.
 pub(crate) async fn unfollowed(lake: &Lake, name: Option<&str>, written: &str, planned: &str, source: &str, merge: &BTreeMap<String, String>, can: bool, checks: bool, scope: &crate::rights::Scope, plan: &LogicalPlan) -> Result<Option<String>> {
     let left = unread_beside(lake, name, written, planned, source, merge, can, checks, scope, plan).await?;
-    Ok(left.first().map(|t| format!("{t} is read in a subquery, or is a view or a table no write's rows can be matched in, so a change of it says nothing of the rows it changes here")))
+    Ok(left.first().map(|t| format!("{t} is read in a subquery, or is a view, a table with a TTL or one no write's rows can be matched in, so a change of it says nothing of the rows it changes here")))
 }
 
 /// Whether `plan` reads table `t` only under the right side of an as-of join (`asof::marked`), and in no subquery: such rows
@@ -2665,6 +2658,26 @@ pub async fn can_follow(lake: &Lake, table: &str) -> Result<()> {
         };
     }
     Ok(())
+}
+
+/// What the views of `table` (`meta`) take from a TTL it is given: those that run whole run as time passes too (`Full::timed`), as one
+/// made after it does: their entries, for its commit. Refused while a view is kept from each change of it, or joins it so
+/// (`followable_tables`, `rules_of_change::chosen`: made after it, they run whole).
+pub(crate) async fn given_a_ttl(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut views = VIEWS.all(&lake.cat).await?;
+    if meta.taken_back || meta.looked_up {
+        let kept: Vec<&str> = views.iter().filter(|(_, v)| (v.inline() && v.source == table) || v.looks_up.iter().any(|t| t == table)).map(|(name, _)| name.as_str()).collect();
+        let them = kept.join(", ");
+        ensure!(kept.is_empty(), coded("0A000", format!("{table}: a TTL takes rows away without a write, and {them} would go on counting them, kept from each write to {table}: DROP MATERIALIZED VIEW {them}, change the TTL, then make each again (it runs its whole query when {table} changes)")));
+    }
+    let mut puts = vec![];
+    for (name, v) in &mut views {
+        if let Some(full) = v.rerun.as_mut().and_then(|r| r.full.as_mut()).filter(|f| !f.timed && f.reads.iter().any(|t| t == table)) {
+            full.timed = true;
+            puts.push((view_key(name), json(v)));
+        }
+    }
+    Ok(puts)
 }
 
 /// Another engine's change to `table` (`adopt`): refused, naming them, where views kept from each change follow it (a keyed
