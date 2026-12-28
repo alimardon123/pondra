@@ -184,20 +184,14 @@ fn take(cs: &[char], i: &mut usize, want: char) -> bool {
 const MAX_WIDTH: usize = 1 << 20;
 
 /// The width and the justification of a directive. A `*` width comes from an argument
-/// (taken before the value); a negative one means left-justified. A `*N$` width names its
-/// argument, but still takes the next one in turn, so the server gives the value after it
-/// (`%*1$s` with 5, ab prints ab, padded to 5). A NULL width is 0.
+/// (taken before the value, which follows it: `%*1$s` with 5, ab prints ab, padded to 5); a
+/// negative one means left-justified. A NULL width is 0.
 fn width_of(spec: &Spec, args: &[Option<&str>], seq: &mut usize) -> Result<(usize, bool), String> {
     let (width, left) = match spec.width {
         Width::None => (0, spec.left),
         Width::Num(n) => (n, spec.left),
         Width::Star(pos) => {
-            let turn = arg(args, None, seq)?;
-            let text = match pos {
-                Some(_) => arg(args, pos, &mut 0)?,
-                None => turn,
-            };
-            let Some(text) = text else {
+            let Some(text) = arg(args, pos, seq)? else {
                 return Ok((0, spec.left));
             };
             let w: i64 = text
@@ -213,17 +207,12 @@ fn width_of(spec: &Spec, args: &[Option<&str>], seq: &mut usize) -> Result<(usiz
     Ok((width, left))
 }
 
-/// The argument for a directive: the one it names, else the next in turn.
+/// The argument for a directive: the one it names, after which the next in turn is the one that follows it, else the
+/// next in turn.
 /// None (NULL) is a valid value, so the result is an Option of an Option.
 fn arg<'a>(args: &[Option<&'a str>], pos: Option<usize>, seq: &mut usize) -> Result<Option<&'a str>, String> {
-    let idx = match pos {
-        Some(n) => n - 1,
-        None => {
-            let k = *seq;
-            *seq += 1;
-            k
-        }
-    };
+    let idx = pos.map_or(*seq, |n| n - 1);
+    *seq = idx + 1;
     args.get(idx)
         .copied()
         .ok_or_else(|| "too few arguments for format()".to_string())
