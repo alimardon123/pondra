@@ -580,23 +580,12 @@ fn renames(sql: &str) -> Vec<(String, String)> {
     out
 }
 
-/// `GRANT … TO r` → `REVOKE … FROM r`.
+/// `GRANT … TO r` → `REVOKE … FROM r`, of that grant's filter only (`REVOKE … WHERE`), without what only a GRANT says (WITH INHERIT).
+/// One that doesn't read stays as it is written, which the REVOKE's refusal shows.
 fn revoke(sql: &str) -> String {
-    let (sql, rows) = match crate::users::rows_of(sql) {
-        Some((grant, rows)) => (grant.trim_end(), format!(" WHERE {rows}")), // (that grant's filter only: `REVOKE … WHERE`)
-        None => (sql, String::new()),
-    };
-    let at = sql.to_lowercase().rfind(" to ").unwrap_or(sql.len());
-    let body = sql.trim()[5..at.min(sql.trim().len())].trim();
-    format!("REVOKE {body} FROM {}{rows}", sql[at..].trim()[2..].trim())
-}
-
-/// Who a grant is to, each on its own: bi and ann of `SELECT ON t TO bi, ann WHERE …` (its name: the words after GRANT).
-fn grantees(name: &str) -> Vec<String> {
-    let whole = format!("GRANT {name}");
-    let grant = crate::users::rows_of(&whole).map_or(whole.as_str(), |(grant, _)| grant);
-    let at = grant.to_lowercase().rfind(" to ").map_or(grant.len(), |at| at + 4);
-    grant[at..].trim().trim_end_matches(';').split(',').map(|g| g.trim().to_lowercase()).collect()
+    let Some((what, who, rows)) = crate::pg_roles::granted(sql) else { return format!("REVOKE {}", sql.trim()[5..].trim()) };
+    let who = who.iter().map(|r| ident(r)).collect::<Vec<_>>().join(", ");
+    format!("REVOKE {} FROM {who}{}", what[5..].trim(), rows.map_or(String::new(), |rows| format!(" WHERE {rows}")))
 }
 
 /// What takes a pruned grant away: its REVOKE, then again each grant the project still gives the same user. Two grants may share a
@@ -606,8 +595,8 @@ fn ungranted(name: &str, objects: &[Declared]) -> Vec<String> {
     if taken.is_empty() {
         return taken; // (one that keeps nothing here: nobody loses a share with it)
     }
-    let whose = grantees(name);
-    let kept = objects.iter().filter(|d| d.kind.is("grant") && grantees(&d.name).iter().any(|g| whose.contains(g)));
+    let whose = crate::pg_roles::grants_to(name);
+    let kept = objects.iter().filter(|d| d.kind.is("grant") && crate::pg_roles::grants_to(&d.name).iter().any(|g| whose.contains(g)));
     taken.into_iter().chain(kept.map(|d| d.sql.clone())).collect()
 }
 
@@ -2323,6 +2312,14 @@ mod tests {
         assert_eq!(ungranted("SELECT ON t TO bi", &now), ["REVOKE SELECT ON t FROM bi", now[0].sql.as_str(), now[2].sql.as_str()], "what bi is still given is given again");
         assert_eq!(revoke("GRANT SELECT ON TABLE t TO analyst"), "REVOKE SELECT ON TABLE t FROM analyst");
         assert_eq!(revoke("GRANT SELECT ON TABLE t TO analyst WHERE note = 'to do'"), "REVOKE SELECT ON TABLE t FROM analyst WHERE note = 'to do'", "that filter's grant only");
+        // (however it names them, the REVOKE reads, and names the same roles)
+        for (to, from) in [("ROLE bi", "bi"), ("GROUP bi, ann", "bi, ann"), ("bi WITH INHERIT TRUE", "bi"), ("bi GRANTED BY ann", "bi"), ("\"ana@acme.com\"", "\"ana@acme.com\""), ("bi WITH INHERIT TRUE WHERE a = 1", "bi WHERE a = 1")] {
+            let sql = revoke(&format!("GRANT SELECT ON TABLE t TO {to}"));
+            assert_eq!(sql, format!("REVOKE SELECT ON TABLE t FROM {from}"));
+            assert!(matches!(crate::write::parse(&sql), Some(crate::write::Stmt::Ddl(_))), "{sql}");
+        }
+        let now = ["GRANT INSERT ON t TO ROLE bi", "GRANT INSERT ON t TO ann GRANTED BY bi"].map(declared);
+        assert_eq!(ungranted("SELECT ON t TO bi WITH INHERIT TRUE", &now), ["REVOKE SELECT ON t FROM bi", now[0].sql.as_str()]);
         assert_eq!(or_replace("CREATE VIEW v AS SELECT 1"), "CREATE OR REPLACE VIEW v AS SELECT 1");
         assert_eq!(or_replace("-- what\ncreate materialized view if not exists v AS SELECT 1"), "-- what\nCREATE OR REPLACE materialized view v AS SELECT 1");
         assert_eq!(or_replace("CREATE OR REPLACE VIEW v AS SELECT 'CREATE VIEW'"), "CREATE OR REPLACE VIEW v AS SELECT 'CREATE VIEW'");
