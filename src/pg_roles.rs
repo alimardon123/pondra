@@ -97,6 +97,19 @@ pub(crate) fn grantees(w: &mut Words, grant: bool) -> Result<Vec<String>> {
     Ok(who)
 }
 
+/// A GRANT's text taken apart: what comes before its TO, the roles it names (`grantees`), and its filter on rows. None: it doesn't read.
+pub(crate) fn granted(sql: &str) -> Option<(&str, Vec<String>, Option<&str>)> {
+    let (head, rows) = crate::users::rows_of(sql).map_or((sql, None), |(head, rows)| (head, Some(rows)));
+    let mut w = Words::of(head)?;
+    let to = w.0.iter().position(|x| matches!(x, W::Word(x, false) if x == "to"))?; // (the words are last first: the last TO, a quoted one none)
+    w.0.truncate(to + 1);
+    let what = head[..w.at()].trim();
+    Some((what, grantees(&mut w, true).ok()?, rows))
+}
+
+/// The roles a project's grant names (`name`: the words after GRANT, its key in the project).
+pub(crate) fn grants_to(name: &str) -> Vec<String> { granted(&format!("GRANT {name}")).map_or(vec![], |(_, who, _)| who) }
+
 /// Whether `list`, a GRANT's privileges as written, has one of `words`.
 fn any(list: &[String], words: &[&str]) -> bool { list.iter().any(|p| words.contains(&p.as_str())) }
 
