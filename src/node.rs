@@ -18793,6 +18793,76 @@ mod tests {
         .await
     }
 
+    /// A row past its table's TTL goes without a write, so no view of such a table, nor one that joins it, is kept from its changes
+    /// (known fault 43: each went on counting it): each runs whole, as time passes too, and is its query once a row expired and its key
+    /// came again. A TTL given later is refused while a view is kept from the table's changes, and has one that runs whole run by time.
+    #[tokio::test]
+    async fn views_of_a_table_whose_rows_expire_run_whole() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            let rows = async |sql: &str| datafusion::arrow::util::pretty::pretty_format_batches(&app.query(sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"))).unwrap().to_string();
+            let view = async |name: &str| app.lake.cat.get::<crate::views::View>(&crate::views::view_key(name)).await.unwrap().unwrap();
+            for t in ["k", "late"] {
+                run(&format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, g BIGINT, seen TIMESTAMP)")).await;
+            }
+            run("CREATE TABLE u (id BIGINT PRIMARY KEY, w BIGINT)").await;
+            run("CREATE TABLE o (id BIGINT, n BIGINT)").await;
+            run("INSERT INTO u VALUES (1, 10), (2, 20)").await;
+            run("INSERT INTO o VALUES (1, 1), (1, 2), (2, 3)").await;
+            run("ALTER TABLE k TTL seen + INTERVAL '1 hour'").await;
+            let views = [
+                ("groups", "SELECT g, count(*) AS n FROM k GROUP BY g"),
+                ("plain", "SELECT id, g FROM k"),
+                ("joined", "SELECT k.g, count(*) AS n, sum(u.w) AS w FROM k JOIN u ON k.id = u.id GROUP BY k.g"),
+                ("beside", "SELECT k.g, count(*) AS n, sum(o.n) AS s FROM o JOIN k ON k.id = o.id GROUP BY k.g"),
+                ("each", "SELECT o.n, k.g FROM o JOIN k ON k.id = o.id"),
+            ];
+            for (name, sql) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+                let r = view(name).await.rerun.unwrap_or_else(|| panic!("{name} is kept from each change"));
+                // (a joined table's TTL is a filter on now() in the view's plan, and is said so)
+                assert!(r.full.as_ref().is_some_and(|f| f.timed) && r.reason.contains(if sql.contains("FROM k") { "k has a TTL" } else { "now()" }), "{name}: {r:?}");
+            }
+            // (both rows go within two seconds, and one key comes again)
+            run("INSERT INTO k VALUES (1, 1, now()::TIMESTAMP - INTERVAL '3598 seconds'), (2, 1, now()::TIMESTAMP - INTERVAL '3598 seconds')").await;
+            for _ in 0..400 {
+                if rows("SELECT count(*) AS n FROM k").await.contains("| 0 ") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            run("INSERT INTO k VALUES (1, 1, now()::TIMESTAMP)").await;
+            for (name, sql) in views {
+                let want = rows(&format!("SELECT * FROM ({sql}) ORDER BY 1, 2")).await;
+                let mut got = String::new();
+                for _ in 0..400 {
+                    app.run_tasks().await.unwrap();
+                    got = rows(&format!("SELECT * FROM {name} ORDER BY 1, 2")).await;
+                    if got == want {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                assert_eq!(got, want, "{name}");
+            }
+            // (a TTL that comes after its views)
+            run("CREATE MATERIALIZED VIEW nth AS SELECT id, row_number() OVER (ORDER BY id) AS nth FROM late").await;
+            assert!(!view("nth").await.rerun.unwrap().full.unwrap().timed);
+            for (name, sql) in [("kept", "SELECT g, count(*) AS n FROM late GROUP BY g"), ("kept", "SELECT o.n, late.g FROM o JOIN late ON late.id = o.id")] {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+                assert!(view(name).await.rerun.is_none(), "{sql}: kept from each change");
+                let refused = format!("{:#}", run_sql(&app, &node, "ALTER TABLE late TTL seen + INTERVAL '1 hour'").await.unwrap_err());
+                assert!(refused.contains("DROP MATERIALIZED VIEW kept, change the TTL"), "{sql}: {refused}");
+                run(&format!("DROP MATERIALIZED VIEW {name}")).await;
+            }
+            run("ALTER TABLE late TTL seen + INTERVAL '1 hour'").await;
+            assert!(view("nth").await.rerun.unwrap().full.unwrap().timed, "a TTL's rows go as time passes");
+        }
+        .await
+    }
+
     /// Counts of distinct values are kept from the rows a commit added (`counted`): each view beside its query run whole, after rows
     /// of values the group had, new ones, both, none (NULL), a new group's and a NULL one's, in the log and in files; and worked out from the
     /// table again after an UPDATE or a DELETE, past which they are kept from what came again.
@@ -18868,6 +18938,7 @@ mod tests {
                     run(one).await;
                 }
                 let at = if sql.is_empty() || sql == "CHECKPOINT" { 0 } else { app.lake.visible() };
+                let several = sql.contains("; ");
                 for (name, sql, kept) in views {
                     let columns = (1..=sql.split(" FROM seen").next().unwrap().matches(" AS ").count() + 1).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
                     let order = columns.split(", ").take(2).collect::<Vec<_>>().join(", ");
@@ -18884,7 +18955,8 @@ mod tests {
                     }
                     assert_eq!(got, want, "{name} after {step}");
                     let ran = crate::rerun::FROM_CHANGE.lock().unwrap().contains(&ids[name]);
-                    assert_eq!(ran, *needs > 0 && kept >= *needs, "{name} after {step}: kept from what moved?");
+                    // (a run may come between a step's statements, and rightly keep the view from what one of them added)
+                    assert!(ran == (*needs > 0 && kept >= *needs) || (several && ran && kept > 0), "{name} after {step}: kept from what moved? {ran}");
                 }
             }
         }

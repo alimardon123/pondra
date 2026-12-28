@@ -297,7 +297,7 @@ pub struct Full {
     /// This lake's tables it reads: a commit that changes one starts a run.
     pub reads: Vec<String>,
     /// Its answer changes with nothing of this lake changing (`now()`, another lake's table, a
-    /// file): it runs every lag too (a minute unless given).
+    /// file, a table with a TTL): it runs every lag too (a minute unless given).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timed: bool,
 }
@@ -1347,7 +1347,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
         }
         Rule::Whole => {
             let (reads, timed) = moving_reads(lake, sql, source, scope).await?;
-            let timed = timed || changing(plan).is_some();
+            let timed = timed || changing(plan).is_some() || expires(lake, &reads).await?;
             (group_keys(plan), vec![], Some(Full { reads, timed }), why)
         }
         Rule::OnChange | Rule::AddsUp | Rule::Join | Rule::Top => bail!(coded("55000", format!("{name} is kept from each change: it isn't run again"))),
@@ -1421,6 +1421,16 @@ pub(crate) async fn moving_reads(lake: &Lake, sql: &str, source: &str, scope: &c
 
 /// Whether `local` is a table of this lake whose commits are its own (not a stored view, nor one another catalog keeps).
 async fn own_table(lake: &Lake, local: &str) -> Result<bool> { Ok(lake.cat.get::<TableMeta>(&table_key(local)).await?.is_some_and(|m| m.kept_by().is_none())) }
+
+/// Whether one of `tables` has a TTL: its rows go as time passes, with no commit.
+async fn expires(lake: &Lake, tables: &[String]) -> Result<bool> {
+    for t in tables {
+        if lake.cat.meta(&table_key(t)).await?.is_some_and(|m| m.ttl.is_some()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// Whether `a` gives the same rows whatever comes: tables of this lake, at a moment gone by.
 async fn stands_still(lake: &Lake, a: &crate::views::Apart, scope: &crate::rights::Scope) -> Result<bool> {

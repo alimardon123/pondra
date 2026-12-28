@@ -574,6 +574,13 @@ fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &
         let why = format!("{name} is a history view, whose __start_at and __end_at are worked out as it is read");
         return whole(why.clone(), Step::Source, why);
     }
+    // (a row over its table's TTL goes without a write, and one put in its place finds no old row to take back: no view of the table,
+    // nor one that joins it (`views::followable_tables`), is kept from its changes. The table's TTL can't come later either
+    // (`views::given_a_ttl`))
+    if src.ttl.is_some() && source.upstream.is_none() {
+        let why = format!("{name} has a TTL: a row past it goes without a write, so no change says that a view loses it");
+        return whole(why.clone(), Step::Keyed, why);
+    }
     // (a keyed table's change hands its views the rows it replaces (`change::appends`): a view row by row or of one GROUP BY, of its
     // rows alone or of tables joined to them, takes them back as it does an append table's; any other view of it runs whole)
     if source.upstream.is_none() && matches!(crate::rerun::unfollow(src), Some(crate::rerun::Unfollow::Keyed)) && !source.looked && !crate::views::alone(kept, true) {
@@ -1283,7 +1290,7 @@ mod tests {
             ("sizes", "SELECT n, count(*) AS groups FROM (SELECT g, count(*) AS n FROM o GROUP BY g) AS s GROUP BY n", "full", w("a GROUP BY under it over o looks across its rows")),
             ("above_avg", "SELECT id, amount FROM o WHERE amount > (SELECT avg(amount) FROM o)", "full", w("it reads o twice")),
             // (a subquery over another table: a change of m says nothing of the rows it changes here, so it runs whole, V1)
-            ("in_m", "SELECT id, amount FROM o WHERE g IN (SELECT g FROM m)", "full", w("m is read in a subquery, or is a view or a table no write's rows can be matched in, so a change of it says nothing of the rows it changes here")),
+            ("in_m", "SELECT id, amount FROM o WHERE g IN (SELECT g FROM m)", "full", w("m is read in a subquery, or is a view, a table with a TTL or one no write's rows can be matched in, so a change of it says nothing of the rows it changes here")),
             ("top_groups", "SELECT g, count(*) AS n FROM o GROUP BY g HAVING count(*) > 2 ORDER BY n DESC LIMIT 3", "incremental", None),
             ("recent_med", "SELECT g, median(amount) AS med FROM o WHERE ts > now() - INTERVAL '1 day' GROUP BY g", "full", w("median() needs every row of a group, and now() answers otherwise as time passes")),
             ("keyed_med", "SELECT g, median(v) AS med FROM k GROUP BY g", "full", w("median() needs every row of a group, and k is keyed (a new row says nothing of the group its key's old row was in)")),

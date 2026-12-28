@@ -98,6 +98,11 @@ SELECT sid FROM live_sessions ORDER BY sid;
 +-----+
 ```
 
+A materialized view of the table runs its whole query again when the table changes, and once a minute, so an expired row
+leaves it within about a minute. Set the time to live before you make such a view. A view that is already kept from each
+change of the table would never hear that a row expired, so `ALTER TABLE … TTL` is refused while there is one. Drop the
+view, set the time to live, then make the view again.
+
 ## Change or remove it
 
 `ALTER TABLE` changes the interval, and `RESET (ttl)` takes the time to live away. A hidden row may come back when you do
