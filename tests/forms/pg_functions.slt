@@ -191,6 +191,15 @@ NULL
 statement error 0A000 must be written in the call
 SELECT to_number(x, t) FROM (VALUES ('12', '99')) v(x, t)
 
+# A mark that names its argument: the next one that names none takes the argument after it, as in Postgres.
+query TTTT
+SELECT format('%2$s-%1$s-%s', 'a', 'b', 'c'), replace(format('%*1$s|%s', 5, 'ab', 'c'), ' ', '_'), replace(format('%1$*2$s|%s', 'x', 5, 'ab'), ' ', '_'), format('%s-%1$s-%s', 'a', 'b')
+----
+b-a-b ___ab|c ____x|5 a-a-b
+
+statement error 22023 too few arguments
+SELECT format('%3$s|%s', 'a', 'b', 'c')
+
 # What format and parse_ident refuse, by Postgres's SQLSTATEs.
 statement error 22023 too few arguments
 SELECT format('%s')
