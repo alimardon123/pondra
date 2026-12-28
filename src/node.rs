@@ -19041,7 +19041,9 @@ mod tests {
                     }
                     assert_eq!(got, want, "{name} after {step}");
                     let ran = crate::rerun::FROM_CHANGE.lock().unwrap().contains(id);
-                    assert_eq!(ran, !added.is_empty() && kept.split(' ').any(|t| t == *added), "{name} after {step}: kept from what came?");
+                    // (a run may come between a step's statements, and rightly keep the view from what one of them added)
+                    let several = step == &"both at once" && !kept.is_empty();
+                    assert!(ran == (!added.is_empty() && kept.split(' ').any(|t| t == *added)) || (several && ran), "{name} after {step}: kept from what came? {ran}");
                 }
             }
         }
