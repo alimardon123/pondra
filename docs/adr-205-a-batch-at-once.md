@@ -37,4 +37,16 @@ And in both:
 
 ## Measured
 
-@@TABLE@@
+The engine's part (5 and 6), beside main of 2027-01-01, which has the crates' part already (#2300). TPC-H SF1 in memory, 4 cores, milliseconds:
+
+| | before | now | DuckDB 2.0 |
+|---|---|---|---|
+| `l_partkey NOT IN (SELECT p_partkey FROM part WHERE p_size < 25)` | 156 | 24 | 44 |
+| `p_partkey NOT IN (SELECT l_partkey FROM lineitem WHERE l_quantity < 2)` | 8.1 | 6.6 | 12 |
+| a grouped table a HAVING keeps 57 rows of, `NOT IN` the orders of one priority | 40 | 40 | 48 |
+| `sum(round(l_extendedprice, 1))` | 27 | 9 | 8 |
+| `GROUP BY round(l_extendedprice / 1000)` | 44 | 26 | 16 |
+| `sum(l_extendedprice::BIGINT)` | 31 | 24 | 6 |
+
+No query is slower: TPC-H 0.998 of the time over 22 queries (q16, which has a NOT IN, 0.75), TPC-DS SF1 1.000 over 99, ClickBench 0.997 over 43. The eight that
+looked slower there (TPC-H q10, q14; TPC-DS q48, q59, q99; ClickBench q29, q30, q40) are even when asked alone, 15 to 25 rounds in both orders.
