@@ -377,7 +377,8 @@ meanwhile, and every node of a cluster takes a share.
 ```
 
 It answers when it is done, with how many files it wrote again. Run once more, it does only what is left, so one that was
-stopped goes on from there. The old files stay until the table's retention has passed: leave room for a second copy of it.
+stopped goes on from there. The old files stay until the table's retention has passed, or as long as a
+clone or a pin needs them: leave room for a second copy of it.
 `CONCURRENTLY` and `VERBOSE` are taken and change nothing. `REINDEX SCHEMA`, `DATABASE` and `SYSTEM` are refused: name one
 table at a time.
 
