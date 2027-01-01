@@ -421,8 +421,9 @@ mod tests {
         Ok(())
     }
 
-    /// Sums that a pass before gave names, and a plain one beside a sum with a constant;
-    /// a DECIMAL's keep their type, and are left where their own sum may pass 38 digits.
+    /// Sums that a pass before gave names, and a plain one beside a sum with a constant:
+    /// a DECIMAL's are made of one and keep their type, but where that sum may pass 38
+    /// digits; another type's are left, as they needn't be what each is by itself.
     #[test]
     fn test_simplify_common_sum_arg_aliased() -> Result<()> {
         let plan = |a: DataType, exprs: Vec<Expr>| -> Result<LogicalPlan> {
@@ -442,9 +443,8 @@ mod tests {
                 ],
             )?,
             @r"
-        Projection: sum(test.a), sum(test.a) + Int64(2) * CAST(count(test.a) AS Int64) AS two, sum(test.a) + Int64(3) * CAST(count(test.a) AS Int64) AS three
-          Aggregate: groupBy=[[]], aggr=[[sum(test.a), count(test.a)]]
-            TableScan: test
+        Aggregate: groupBy=[[]], aggr=[[sum(test.a), sum(test.a + Int64(2)) AS two, sum(test.a + Int64(3)) AS three]]
+          TableScan: test
         "
         )?;
         let five = || lit(ScalarValue::Decimal128(Some(5), 3, 1));
@@ -453,6 +453,15 @@ mod tests {
             plan(DataType::Decimal128(15, 2), sums())?,
             @r"
         Projection: sum(test.a), sum(test.a) + Decimal128(0.5,3,1) * CAST(count(test.a) AS Decimal128(3, 1)) AS sum(test.a + Decimal128(0.5,3,1))
+          Aggregate: groupBy=[[]], aggr=[[sum(test.a), count(test.a)]]
+            TableScan: test
+        "
+        )?;
+        let named = vec![sum(col("a")), sum(col("a") + five()).alias("more")];
+        assert_optimized_plan_equal!(
+            plan(DataType::Decimal128(15, 2), named)?,
+            @r"
+        Projection: sum(test.a), sum(test.a) + Decimal128(0.5,3,1) * CAST(count(test.a) AS Decimal128(3, 1)) AS more
           Aggregate: groupBy=[[]], aggr=[[sum(test.a), count(test.a)]]
             TableScan: test
         "

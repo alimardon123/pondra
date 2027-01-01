@@ -65,19 +65,9 @@ pub(super) fn rewrite_multiple_linear_aggregates(
     // First pass -- figure out any aggregates that can be split and have common
     // expressions.
     for agg in agg_expr.iter() {
-        let Some(agg_function) = aggregate(agg) else {
-            continue;
-        };
-
-        let Some(arg) = candidate_linear_param(&agg_function.params) else {
-            continue;
-        };
-
-        // (`sum(x)` beside `sum(x + 1)` has the sum already)
-        let arg =
-            ExprLiteral::try_new(arg).map_or(arg, |expr_literal| expr_literal.expr());
-        let counter = common_args.entry((&agg_function.func, arg)).or_insert(0);
-        *counter += 1;
+        if let Some((agg_function, of, _)) = linear(agg, input)? {
+            *common_args.entry((&agg_function.func, of)).or_insert(0) += 1;
+        }
     }
 
     // (agg_index, new_expr)
@@ -86,20 +76,12 @@ pub(super) fn rewrite_multiple_linear_aggregates(
     // Second pass, actually rewrite any aggregates that have a common
     // expression and enough duplicates.
     for (idx, agg) in agg_expr.iter().enumerate() {
-        let Some(agg_function) = aggregate(agg) else {
-            continue;
-        };
-
-        let Some(arg) = candidate_linear_param(&agg_function.params) else {
-            continue;
-        };
-
-        let Some(expr_literal) = ExprLiteral::try_new(arg) else {
+        let Some((agg_function, of, Some(expr_literal))) = linear(agg, input)? else {
             continue;
         };
 
         // Not enough common expressions to make it worth rewriting
-        let common = (&agg_function.func, expr_literal.expr());
+        let common = (&agg_function.func, of);
         if common_args.get(&common).unwrap_or(&0) < &DUPLICATE_THRESHOLD
             || !sums_alone(&expr_literal, input)?
         {
@@ -144,14 +126,39 @@ pub(super) fn rewrite_multiple_linear_aggregates(
     Ok(true)
 }
 
-/// The aggregate that `expr` is, under whatever name: a pass before gives one whose
-/// argument it wrote anew its old name.
-fn aggregate(expr: &Expr) -> Option<&AggregateFunction> {
-    match expr {
-        Expr::AggregateFunction(function) => Some(function),
-        Expr::Alias(alias) => aggregate(&alias.expr),
-        _ => None,
-    }
+/// The aggregate that `expr` is, what it is of, and the constant beside that, where the
+/// rewrite may take it or count it.
+///
+/// A DECIMAL's `sum(x)` counts beside `sum(x + 1)`, which has the sum already, and so does
+/// one under the name that a pass before gave it as it wrote its argument anew. Another
+/// type's don't: a sum put together of its parts isn't always what it is added up row by
+/// row (a DOUBLE's last digit, a BIGINT past its range on the way), so an answer would
+/// change with the sums beside it.
+fn linear<'a>(
+    expr: &'a Expr,
+    input: &DFSchema,
+) -> Result<Option<(&'a AggregateFunction, &'a Expr, Option<ExprLiteral<'a>>)>> {
+    let (function, renamed) = match expr {
+        Expr::AggregateFunction(function) => (function, false),
+        Expr::Alias(alias) => match alias.expr.as_ref() {
+            Expr::AggregateFunction(function) => (function, true),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let Some(arg) = candidate_linear_param(&function.params) else {
+        return Ok(None);
+    };
+    let literal = ExprLiteral::try_new(arg);
+    let of = literal.as_ref().map_or(arg, |literal| literal.expr());
+    let adds_exactly = || {
+        of.get_type(input)
+            .map(|t| matches!(t, DataType::Decimal128(..)))
+    };
+    Ok(match (literal.is_none() || renamed) && !adds_exactly()? {
+        true => None,
+        false => Some((function, of, literal)),
+    })
 }
 
 /// Whether a DECIMAL argument's own sum stays within 38 digits, however many rows it is
