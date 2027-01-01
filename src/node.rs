@@ -2020,16 +2020,16 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!((hot.outside_held().len(), sum().await.unwrap()), (1, "501500".to_string()));
-        secret("lister").await.unwrap();
-        assert!(sum().await.is_err(), "refused, as the bucket refuses it");
         // (a load reads through its own statement's store or none: another caller's may be in its place by then)
         let key = hot.outside_held()[0].0.clone();
         let word = key.split_once('@').unwrap().1.split_once(':').unwrap().0;
         let opened = || crate::ext::opened_as(&app.lake, "s3://b/d/a.parquet", word);
-        assert!(word.len() == 16 && opened().is_err(), "{key}");
+        assert!(word.len() == 16 && opened().is_ok(), "{key}");
+        secret("lister").await.unwrap();
+        assert!(sum().await.is_err(), "refused, as the bucket refuses it");
+        assert!(opened().is_err());
         secret("reader").await.unwrap();
         assert_eq!((hot.outside_held().len(), sum().await.unwrap()), (1, "501500".to_string()), "held for the first one still");
-        assert!(opened().is_ok());
     }
 
     /// A changed table's old rows are listed once for the reads that find the same ones (invariant 658): the list is another's after a
