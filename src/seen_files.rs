@@ -9,14 +9,20 @@ use datafusion::object_store::ObjectMeta;
 use std::sync::{Arc, Mutex};
 
 /// A file changed since less than this may change again and show the same time: a file system's clock goes by steps, and a
-/// web server's by whole seconds.
+/// web server's by whole seconds (a FAT volume's by two, the coarsest).
 const STILL_MS: i64 = 2_000;
 
 /// The bytes kept at most, of all tables together.
 const MOST: usize = 32 << 20;
 
+/// What tells the file listed as `o` at `asked` (`wall_ms`) from its other versions: its e-tag. None where it has none or a weak one
+/// (`W/…`: another version of about the same), or may have changed since with nothing to tell it by.
+pub(crate) fn version(o: &ObjectMeta, asked: i64) -> Option<&str> {
+    o.e_tag.as_deref().filter(|tag| !tag.starts_with("W/") && o.last_modified.timestamp_millis() <= asked - STILL_MS)
+}
+
 /// What the last statements' tables of files were found to be, by the table's name (`ext_names::name`: its paths, format and
-/// options), each with the listing it was found from. Charged to the lake.
+/// options) and the stores it is read through (`ext::Stores::opened`), each with the listing it was found from. Charged to the lake.
 pub struct Kept(Mutex<ByteLru<String, (Vec<ObjectMeta>, Arc<Table>)>>);
 
 impl Kept {
@@ -30,8 +36,7 @@ impl Kept {
     /// to tell it by, or it is past the bound: a folder of some thousands of files is found anew by each statement.
     pub(crate) fn put(&self, name: String, listed: Vec<ObjectMeta>, asked: i64, table: &Table) {
         let bytes = 2 * name.len() + 100 * table.0.len() + listed.iter().zip(&table.1).map(|(o, f)| size_of::<ObjectMeta>() + o.location.as_ref().len() + bytes(f)).sum::<usize>();
-        let unsure = |o: &ObjectMeta| o.e_tag.is_none() || o.last_modified.timestamp_millis() > asked - STILL_MS;
-        if listed.is_empty() || bytes > MOST || listed.iter().any(unsure) {
+        if listed.is_empty() || bytes > MOST || listed.iter().any(|o| version(o, asked).is_none()) {
             return;
         }
         let value = (listed, Arc::new(table.clone()));
@@ -100,7 +105,7 @@ mod tests {
         }
         assert!(kept.of("u", &found(&[a.clone(), b.clone()])).is_none(), "another name");
         // (listed a second after it was written, and read for eight: it may have changed meanwhile)
-        for (name, unsure, asked) in [("untagged", object("a", 1, 9, None), now), ("new", object("a", 1, 0, Some("x")), now), ("slow", a.clone(), now - 8_000)] {
+        for (name, unsure, asked) in [("untagged", object("a", 1, 9, None), now), ("weakly", object("a", 1, 9, Some("W/x")), now), ("new", object("a", 1, 0, Some("x")), now), ("slow", a.clone(), now - 8_000)] {
             kept.put(name.into(), vec![unsure.clone()], asked, &table(1));
             assert!(kept.of(name, &found(&[unsure])).is_none(), "{name}");
         }

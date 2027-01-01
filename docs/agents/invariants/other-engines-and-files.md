@@ -214,5 +214,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    its first line may be cut, and what is wrong there is the scan's to say. `a_column_s_type_is_guessed_from_all_over_a_file`.
 691. **What files were found to be is believed only while a listing says they are the same** (`seen_files::Kept`, ADR-221): every statement lists the files it names,
    and takes the columns, rows, ranges and options kept for them only where each one's name, size, time and e-tag are what they were, none more and none less. A file
-   without an e-tag, or changed less than two seconds before its listing, is never kept, nor what an extension's format reads, nor types written out in
-   a session with settings of its own (a TIMESTAMPTZ is in its time zone). Who may read a file is asked before, each time (`ext::check`). `cargo test --lib a_table_of_files_is_found_anew_once_one_of_them_changes`, `a_table_is_kept_for_the_listing_it_was_found_from`
+   without an e-tag or with a weak one, or changed less than two seconds before its listing, is never kept, nor what an extension's format reads, nor types written out in
+   a session with settings of its own (a TIMESTAMPTZ is in its time zone). Who may read a file is asked before, each time (`ext::check`), and what
+   one secret found is kept for that one (`ext::Stores::opened`). `cargo test --lib a_table_of_files_is_found_anew_once_one_of_them_changes`, `a_table_is_kept_for_the_listing_it_was_found_from`

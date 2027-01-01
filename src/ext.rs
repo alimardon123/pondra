@@ -695,7 +695,9 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
     // caller's settings: a TIMESTAMPTZ is in its time zone)
     let typed = ["columns", "hive_types", "types"].iter().any(|o| spec.options.contains_key(*o)) && (crate::set::any() || crate::set::zone().is_some());
     let kept = (!typed && state.config().get_extension::<crate::ext_names::Formats>().is_none()).then(|| lake.state::<crate::seen_files::Kept>()).transpose()?;
-    let name = crate::ext_names::name(spec);
+    // (what one caller's keys found isn't told to another's, who may list the files and not read them)
+    let stores = lake.state::<Stores>()?;
+    let name = spec.urls.iter().fold(crate::ext_names::name(spec), |name, u| name + " " + &stores.opened(u));
     let (columns, files, settled) = match kept.as_ref().and_then(|k| k.of(&name, &found)) {
         Some(table) => table,
         None => {
@@ -830,6 +832,9 @@ impl Stores {
     fn with(&self, root: &str) -> Option<String> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(root).cloned()
     }
+
+    /// What the store that `url` is read through was opened with, as a word of its own ("" for the node's: every caller's).
+    fn opened(&self, url: &str) -> String { root(url).and_then(|r| self.with(&r)).map_or_else(String::new, |with| crate::users::sha256(&with)[..16].to_string()) }
 
     /// The store at `root` was made with `with`.
     fn made(&self, root: String, with: String) {
