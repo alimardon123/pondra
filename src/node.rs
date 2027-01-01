@@ -1898,6 +1898,123 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Files outside the lake are held in memory by their version (invariant 695): the second scan of one starts the load of the
+    /// columns it asked for, a file written anew answers with its new rows at once and its old columns are let go of, and one that
+    /// may have changed unseen, or whose column is read as another type than its own, stays read from its file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_outside_the_lake_is_held_by_its_version() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        let dir = std::env::temp_dir().join(format!("pondra-held-files-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = dir.display().to_string();
+        let run = |sql: String| { let (app, node) = (&app, &node); async move { crate::ext::scope(true, run_sql(app, node, &sql)).await.unwrap() } };
+        let ago = std::cell::Cell::new(60);
+        let settle = |name: &str| {
+            ago.set(ago.get() - 1);
+            let then = std::time::SystemTime::now() - std::time::Duration::from_secs(ago.get());
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(then).unwrap();
+        };
+        let hot = crate::hot::of(&app.lake);
+        // (the columns held of files outside the lake, once no load runs)
+        let held = async || {
+            for _ in 0..1000 {
+                if hot.usage().2 == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            hot.outside_held()
+        };
+        let rows = "SELECT i AS n, 'v' || i % 3 AS v, i * 1.5 AS d, CASE WHEN i % 7 > 0 THEN DATE '2024-01-01' + i::INT END AS t FROM generate_series(1, 20000) g(i)";
+        run(format!("COPY ({rows}) TO '{at}/a.parquet'")).await;
+        let asked = format!("SELECT count(*), sum(n), count(DISTINCT v), count(t), max(t) FROM '{at}/*.parquet' WHERE n > 10");
+        let first = run(asked.clone()).await;
+        assert_eq!((run(asked.clone()).await, held().await), (first.clone(), vec![]), "just written: another write may give it the same time");
+        settle("a.parquet");
+        assert_eq!((run(asked.clone()).await, held().await), (first.clone(), vec![]), "read once");
+        assert_eq!((run(asked.clone()).await, held().await.len()), (first.clone(), 3), "the second read has its columns loaded");
+        let plan = |sql: &str| run(format!("EXPLAIN {sql}"));
+        assert!(!plan(&asked).await.contains("a.parquet"), "{}", plan(&asked).await);
+        assert_eq!(run(asked.clone()).await, first, "and read from there");
+        assert!(plan(&format!("SELECT sum(d) FROM '{at}/*.parquet'")).await.contains("a.parquet"), "a column not asked for twice");
+        // (one more file is read beside the one held)
+        run(format!("COPY (SELECT 20001 AS n, 'w' AS v, 1.5 AS d, DATE '2100-01-01' AS t) TO '{at}/b.parquet'")).await;
+        assert_eq!(run(format!("SELECT count(*), sum(n), count(DISTINCT v), max(t) FROM '{at}/*.parquet'")).await, "20001 200030001 4 2100-01-01");
+        std::fs::remove_file(dir.join("b.parquet")).unwrap();
+        // (written anew with as many rows: another version, and nothing is held of the one before)
+        run(format!("COPY (SELECT n + 1 AS n, v, d, t FROM ({rows})) TO '{at}/a.parquet'")).await;
+        settle("a.parquet");
+        let sum = format!("SELECT sum(n), min(v) FROM '{at}/*.parquet'");
+        assert_eq!((run(sum.clone()).await, held().await), ("200030000 v0".to_string(), vec![]), "its new rows, and none of the old held");
+        assert_eq!((run(sum.clone()).await, held().await.len(), run(sum.clone()).await), ("200030000 v0".to_string(), 2, "200030000 v0".to_string()));
+        // (declared as another type: read by the reader that makes it so)
+        let typed = format!("SELECT sum(n) FROM read_parquet('{at}/a.parquet', columns => {{'n': 'DOUBLE'}})");
+        for _ in 0..3 {
+            assert_eq!(run(typed.clone()).await, "200030000");
+        }
+        assert_eq!(held().await.len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What one secret read of a file is held for that secret (invariant 695): another that may list the bucket, and not read the
+    /// file, is refused as the bucket refuses it, though the file's columns are in memory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_held_for_one_secret_isnt_told_to_another() {
+        use axum::http::{header, StatusCode};
+        use axum::response::IntoResponse;
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        let run = |sql: String| { let (app, node) = (&app, &node); async move { crate::ext::scope(true, run_sql(app, node, &sql)).await } };
+        let file = std::env::temp_dir().join(format!("pondra-held-secret-{}.parquet", uuid::Uuid::new_v4().simple()));
+        run(format!("COPY (SELECT i AS n FROM generate_series(1, 1000) g(i)) TO '{}'", file.display())).await.unwrap();
+        let bytes = bytes::Bytes::from(std::fs::read(&file).unwrap());
+        std::fs::remove_file(&file).unwrap();
+        // (a bucket of that file, which both keys may list and only `reader` may read)
+        let bucket = move |req: axum::extract::Request| {
+            let bytes = bytes.clone();
+            async move {
+                let said = |name: header::HeaderName| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                if req.uri().query().is_some_and(|q| q.contains("list-type=2")) {
+                    let file = format!("<Key>d/a.parquet</Key><LastModified>2024-01-01T00:00:00.000Z</LastModified><ETag>&quot;one&quot;</ETag><Size>{}</Size>", bytes.len());
+                    return ([(header::CONTENT_TYPE, "application/xml")], format!("<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated><KeyCount>1</KeyCount><Contents>{file}</Contents></ListBucketResult>")).into_response();
+                }
+                if !said(header::AUTHORIZATION).contains("Credential=reader/") {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                let n = bytes.len();
+                let (from, to) = match said(header::RANGE).trim_start_matches("bytes=").split_once('-') {
+                    Some(("", last)) => (n - last.parse::<usize>().unwrap().min(n), n),
+                    Some((from, to)) => (from.parse().unwrap(), to.parse::<usize>().map_or(n, |to| (to + 1).min(n))),
+                    None => (0, n),
+                };
+                let told = [(header::ETAG, "\"one\"".to_string()), (header::LAST_MODIFIED, "Mon, 01 Jan 2024 00:00:00 GMT".to_string()), (header::CONTENT_RANGE, format!("bytes {from}-{}/{n}", to - 1))];
+                (StatusCode::PARTIAL_CONTENT, told, bytes.slice(from..to)).into_response()
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, axum::Router::new().fallback(bucket)).await.unwrap() });
+        let secret = |key: &str| run(format!("CREATE OR REPLACE SECRET s (TYPE s3, KEY_ID '{key}', SECRET 'x', REGION 'eu-west-1', ENDPOINT 'http://{at}', SCOPE 's3://b')"));
+        let hot = crate::hot::of(&app.lake);
+        let sum = || run("SELECT sum(n + 1) FROM 's3://b/d/*.parquet'".to_string());
+        secret("reader").await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(sum().await.unwrap(), "501500");
+        }
+        for _ in 0..1000 {
+            if hot.outside_held().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!((hot.outside_held().len(), sum().await.unwrap()), (1, "501500".to_string()));
+        secret("lister").await.unwrap();
+        assert!(sum().await.is_err(), "refused, as the bucket refuses it");
+        secret("reader").await.unwrap();
+        assert_eq!((hot.outside_held().len(), sum().await.unwrap()), (1, "501500".to_string()), "held for the first one still");
+    }
+
     /// A changed table's old rows are listed once for the reads that find the same ones (invariant 658): the list is another's after a
     /// further change, a purge, or another table made under the name, and a read of an earlier moment never takes a later one's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

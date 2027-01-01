@@ -88,6 +88,10 @@ its own setting keeps that budget beside it:
 | Function answers | The answers of a function that says `cache = '…'` | `PONDRA_FUNCTION_CACHE_MB` |
 | Pages | Answers of more than 10,000 rows, for the console's pages | `PONDRA_PAGES_MB` |
 
+The hot columns hold a Parquet file that you name by its path too, from the second query that reads it. Each query
+still lists the files, so one that was written anew is read anew. The columns of your tables come first: a file outside
+the lake takes only the memory they leave.
+
 The sizes of the caches with a budget of their own are the defaults shown here:
 
 ```sql

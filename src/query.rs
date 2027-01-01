@@ -1950,15 +1950,18 @@ impl Pruned {
         if files.is_empty() {
             return Ok(None);
         }
-        let schema = &self.facts.schema;
-        let table = crate::ext::plain(&files.iter().collect::<Vec<_>>(), schema, spec, self.meta.outside.as_ref(), self.cuts().as_deref()).map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
-        let Some(table) = table else { return Ok(None) };
-        let read = table.schema(); // (its partition's columns last; a column with its table's id, which the plan above doesn't know, isn't `schema`'s)
-        let places: Option<Vec<usize>> = asked.iter().map(|&i| read.index_of(schema.field(i).name()).ok().filter(|&j| read.field(j) == schema.field(i))).collect();
-        match places {
-            Some(places) => Ok(Some(table.scan(state, Some(&places), &[], None).await?)),
-            None => Ok(None),
-        }
+        let (schema, cuts) = (&self.facts.schema, self.cuts());
+        let read = async |files: Vec<&DataFile>| {
+            let table = crate::ext::plain(&files, schema, spec, self.meta.outside.as_ref(), cuts.as_deref()).map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
+            let Some(table) = table else { return Ok(None) };
+            let read = table.schema(); // (its partition's columns last; a column with its table's id, which the plan above doesn't know, isn't `schema`'s)
+            let places: Option<Vec<usize>> = asked.iter().map(|&i| read.index_of(schema.field(i).name()).ok().filter(|&j| read.field(j) == schema.field(i))).collect();
+            match places {
+                Some(places) => Ok(Some(table.scan(state, Some(&places), &[], None).await?)),
+                None => Ok(None),
+            }
+        };
+        crate::hot::outside(&self.lake, state, Arc::new(schema.project(asked)?), files, self.sized().1, cuts.clone(), read).await
     }
 
     /// `plan` as this scan's share of the table, where the query is spread.

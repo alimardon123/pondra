@@ -9,11 +9,17 @@ use datafusion::object_store::ObjectMeta;
 use std::sync::{Arc, Mutex};
 
 /// A file changed since less than this may change again and show the same time: a file system's clock goes by steps, and a
-/// web server's by whole seconds.
+/// web server's by whole seconds (a FAT volume's by two, the coarsest).
 const STILL_MS: i64 = 2_000;
 
 /// The bytes kept at most, of all tables together.
 const MOST: usize = 32 << 20;
+
+/// What tells the file listed as `o` at `asked` (`wall_ms`) from its other versions: its e-tag. None where it has none or a weak one
+/// (`W/…`: another version of about the same), or may have changed since with nothing to tell it by.
+pub(crate) fn version(o: &ObjectMeta, asked: i64) -> Option<&str> {
+    o.e_tag.as_deref().filter(|tag| !tag.starts_with("W/") && o.last_modified.timestamp_millis() <= asked - STILL_MS)
+}
 
 /// What the last statements' tables of files were found to be, by the table's name (`ext_names::name`: its paths, format and
 /// options), each with the listing it was found from. Charged to the lake.
@@ -30,8 +36,7 @@ impl Kept {
     /// to tell it by, or it is past the bound: a folder of some thousands of files is found anew by each statement.
     pub(crate) fn put(&self, name: String, listed: Vec<ObjectMeta>, asked: i64, table: &Table) {
         let bytes = 2 * name.len() + 100 * table.0.len() + listed.iter().zip(&table.1).map(|(o, f)| size_of::<ObjectMeta>() + o.location.as_ref().len() + bytes(f)).sum::<usize>();
-        let unsure = |o: &ObjectMeta| o.e_tag.is_none() || o.last_modified.timestamp_millis() > asked - STILL_MS;
-        if listed.is_empty() || bytes > MOST || listed.iter().any(unsure) {
+        if listed.is_empty() || bytes > MOST || listed.iter().any(|o| version(o, asked).is_none()) {
             return;
         }
         let value = (listed, Arc::new(table.clone()));
@@ -83,7 +88,7 @@ mod tests {
         };
         let found = |objects: &[ObjectMeta]| -> Vec<Found> {
             let url = ListingTableUrl::parse("mem://m/").unwrap();
-            objects.iter().map(|o| Found { store: Arc::new(InMemory::new()), url: url.clone(), object: o.clone() }).collect()
+            objects.iter().map(|o| Found { store: Arc::new(InMemory::new()), url: url.clone(), object: o.clone(), asked: 0 }).collect()
         };
         let table = |n: usize| -> Table { (vec![("a".into(), "BIGINT".into())], vec![DataFile::default(); n], crate::ext_spec::Spec { urls: vec!["mem://m/".into()], format: "parquet".into(), options: Default::default() }) };
         let (kept, a, b) = (Kept::make(), object("a", 1, 9, Some("x")), object("b", 1, 9, Some("y")));

@@ -615,11 +615,12 @@ pub struct Added {
 // ---------------------------------------------------------------- one listing, one reader
 
 /// A file a spec names, as every form lists it: the session's store for it, the URL it was listed under, and its
-/// listing (its name, size, time and e-tag).
+/// listing (its name, size, time and e-tag), asked for at `asked` (`wall_ms`).
 pub struct Found {
     pub store: Arc<dyn ObjectStore>,
     pub url: ListingTableUrl,
     pub object: ObjectMeta,
+    pub asked: i64,
 }
 
 impl Found {
@@ -658,7 +659,7 @@ pub async fn listed(state: &SessionState, spec: &Spec, places: &(dyn Fn(&str) ->
         let ending = state.config().get_extension::<Formats>().and_then(|f| f.0.get(&spec.format).map(|a| a.suffix.clone())).unwrap_or_else(|| spec.format.clone()); // (an extension's format: its files' ending)
         let wanted = if u.ends_with('/') { format!(".{ending}{}", compression(spec)?.get_ext()) } else { String::new() }; // (a folder: its files of that format, compressed as it is)
         let named = glob.as_ref().map(|_| places(&raw_of(&url))).unwrap_or_default(); // (the file of that very name: `q[1].csv`, which its glob doesn't match)
-        let mut objects: Vec<(ListingTableUrl, ObjectMeta)> = vec![];
+        let (mut objects, asked): (Vec<(ListingTableUrl, ObjectMeta)>, _) = (vec![], crate::clock::wall_ms() as i64);
         for at in kept_at(&url, places)? {
             let list = async { at.list_all_files(&state, store.as_ref(), &wanted).await?.try_collect().await };
             let mut there: Vec<ObjectMeta> = match list.await {
@@ -684,7 +685,7 @@ pub async fn listed(state: &SessionState, spec: &Spec, places: &(dyn Fn(&str) ->
                 return Err(e);
             }
         }
-        found.extend(objects.into_iter().map(|(url, object)| Found { store: store.clone(), url, object }));
+        found.extend(objects.into_iter().map(|(url, object)| Found { store: store.clone(), url, object, asked }));
     }
     found.order_by(|a, b| a.object.location.cmp(&b.object.location)); // (every node lists them in one order)
     Ok(found)
@@ -1245,7 +1246,7 @@ pub async fn data_files(state: &SessionState, format: &Arc<dyn FileFormat>, sche
         let part = if hived { folders(&hit.url, &hit.object) } else { vec![] };
         async move {
             let full = hit.full(); // (`file:///x`, `s3://b/x`)
-            let (store, o) = (hit.store, hit.object);
+            let (store, o, asked) = (hit.store, hit.object, hit.asked);
             let mut starts = vec![];
             let s = if parquet {
                 let mut s = format.infer_stats(&state, &store, schema.clone(), &o).await?;
@@ -1262,6 +1263,7 @@ pub async fn data_files(state: &SessionState, format: &Arc<dyn FileFormat>, sche
             let mut f = data_file(full, o.size, s.as_ref(), &schema);
             f.split_offsets = starts;
             f.modified = o.last_modified.timestamp_nanos_opt(); // (its reads open it as listed: `scan::Files`)
+            f.version = crate::seen_files::version(&o, asked).filter(|_| parquet).map(|tag| Box::new(crate::data_file::Version { e_tag: tag.into(), store: String::new() })); // (its store's: `ext::resolve`)
             f.stats.retain(|c, _| as_stored.contains(c));
             if missing {
                 f.nulls = None; // (a column declared that the files don't hold is all NULL)
@@ -2216,7 +2218,7 @@ mod tests {
             let url = listing_url(blob).unwrap();
             assert_eq!(url.object_store().as_str(), "blob:///", "the store URL; the registry key it is read through is blob://");
             let object = ObjectMeta { location: Path::from(url.prefix().as_ref()), last_modified: chrono::DateTime::UNIX_EPOCH, size: 4, e_tag: None, version: None };
-            let found = Found { store: Arc::new(InMemory::new()), url, object };
+            let found = Found { store: Arc::new(InMemory::new()), url, object, asked: 0 };
             let full = found.full();
             assert_eq!(full, name, "{blob}");
             assert_eq!(blob_of(&full).as_deref(), Some(blob));

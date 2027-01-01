@@ -21,6 +21,9 @@
 //! files a scan loaded and left the rest in Parquet for good (a 10M-row table of nine files kept five of
 //! them hot at 0.33 GB of query memory).
 //!
+//! A Parquet file outside the lake may change under its name, so it is held under its version as listed and the store it is
+//! read through (`outside`, ADR-226): another version is another key. It takes no room of a table's columns (`State::room`).
+//!
 //! A file with a lineage (another engine's, or written without a leader) gets its rows' system
 //! columns from it here, and an append table's file with rows deleted is held without them: both
 //! read as `query::files_once` reads them, cold or hot.
@@ -417,10 +420,10 @@ impl Hot {
             Err(std::sync::TryLockError::WouldBlock) => return 0,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
         };
-        let mut oldest: Vec<(Instant, (String, String))> = s.cols.iter().map(|(k, c)| (c.read, k.clone())).collect();
+        let mut oldest: Vec<_> = s.cols.iter().map(|(k, c)| (!outer(&k.0), c.read, k.clone())).collect(); // (those of files outside the lake first)
         oldest.sort();
         let (mut freed, mut gone) = (0, vec![]);
-        for (_, k) in oldest {
+        for (_, _, k) in oldest {
             if freed >= bytes {
                 break;
             }
@@ -469,6 +472,18 @@ impl Hot {
         rows.retain(|k, _| !gone.contains(base(k)));
     }
 
+    /// Lets go of what is held of `f`, a file outside the lake, as it was before it changed: no statement lists it so again.
+    fn changed(&self, f: &DataFile) {
+        let Some(version) = &f.version else { return };
+        let (now, of) = (outside_key(f, version), outside_key(f, &crate::data_file::Version { e_tag: String::new(), store: version.store.clone() }));
+        let mut s = self.state.lock().unwrap();
+        let before: HashSet<String> = s.rows.range(of.clone()..).map(|(k, _)| k).take_while(|k| k.starts_with(&of)).filter(|k| !k.starts_with(&now)).cloned().collect();
+        if !before.is_empty() {
+            let gone: Vec<(String, String)> = s.cols.keys().filter(|(k, _)| before.contains(k)).cloned().collect();
+            gone.iter().for_each(|k| _ = s.let_go(k));
+        }
+    }
+
     /// `file`'s columns of `schema` as they are held, if all of them are (`get`), marked as read by a query's scan, so the
     /// cache keeps them as a query's. Nothing is loaded here: a column that isn't held is None, and the plan loads it.
     pub(crate) fn whole(&self, f: &DataFile, schema: &SchemaRef) -> Option<Held> { self.get(&f.path, schema, true) }
@@ -506,8 +521,12 @@ impl Hot {
     fn load(self: &Arc<Self>, lake: Arc<Lake>, file: DataFile, fields: Vec<FieldRef>, deletes: bool, gate: LoadGate, cut: Option<Vec<(u64, u64)>>, room: usize, waited: bool) -> bool {
         let read = cut.as_ref().map_or(file.bytes, |c| c.iter().map(|(from, to)| to - from).sum());
         let guess = (read as usize).max(1 << 20) * 4; // decoded ZSTD Parquet: roughly 4x, LZ4's 3x (checked after)
+        // (a file outside the lake may be far bigger than one of ours, and have a thousand columns: what its footer says those asked take)
+        let asked = || fields.iter().map(|f| file.sizes.get(f.name())).sum::<Option<u64>>();
+        let guess = file.version.as_ref().and_then(|_| asked()).map_or(guess, |n| (n as f64 * read as f64 / file.bytes.max(1) as f64) as usize);
         let key = cut.as_deref().map_or_else(|| key(&file, deletes), |c| cut_key(&file, c));
-        let memory = self.memory;
+        let outside = file.version.is_some();
+        let memory = self.memory && !outside; // (a file outside the lake isn't in its memory)
         let fields: Vec<FieldRef> = {
             let mut s = self.state.lock().unwrap();
             let missing: Vec<FieldRef> = fields.into_iter().filter(|f| !s.cols.contains_key(&(key.clone(), f.name().clone()))).collect();
@@ -532,7 +551,7 @@ impl Hot {
                 let (hot, line, held) = (hot.clone(), line.clone(), held.clone());
                 move |estimate: usize| {
                     let mut s = hot.state.lock().unwrap();
-                    let fits = s.room(estimate, if waited { 0 } else { estimate }, room);
+                    let fits = s.room(outside, estimate, if waited { 0 } else { estimate }, room);
                     if fits {
                         s.loading += estimate;
                         held.store(estimate, std::sync::atomic::Ordering::Relaxed);
@@ -555,13 +574,14 @@ impl Hot {
             let (rows, columns) = match decoded {
                 Ok(Ok(decoded)) => decoded,
                 Ok(Err(estimate)) => return s.needs(key.clone(), estimate), // (its footer says it can't fit: not decoded)
+                Err(_) if outside => return s.needs(key.clone(), usize::MAX), // (not one to hold, or changed since: this version isn't read for it again)
                 Err(_) => return,
             };
             if s.rows.get(&key).is_some_and(|r| **r != rows) {
                 return; // (batches cut differently: can't be combined)
             }
             let bytes: usize = columns.iter().map(Column::bytes).sum();
-            if !s.room(bytes, if waited { 0 } else { bytes }, room) {
+            if !s.room(outside, bytes, if waited { 0 } else { bytes }, room) {
                 s.needs(key.clone(), bytes); // (the next scan waits for this much room before it decodes the file again)
                 return;
             }
@@ -632,6 +652,10 @@ impl Hot {
     #[cfg(test)]
     pub(crate) fn has(&self, path: &str) -> bool { held(&self.state.lock().unwrap().rows, path) }
 
+    /// The columns held of files outside the lake, each with its file's key.
+    #[cfg(test)]
+    pub(crate) fn outside_held(&self) -> Vec<(String, String)> { self.state.lock().unwrap().cols.keys().filter(|(f, _)| outer(f)).cloned().collect() }
+
     /// The columns held of the file at `path`, by name.
     #[cfg(test)]
     pub(crate) fn names(&self, path: &str) -> std::collections::BTreeSet<String> {
@@ -681,7 +705,7 @@ impl Hot {
         let total = columns.iter().map(Column::bytes).sum();
         let own = columns.iter().zip(fields).filter(|(_, (_, asked))| asked.is_none()).map(|(c, _)| c.bytes()).sum();
         let mut s = self.state.lock().unwrap();
-        if s.rows.contains_key(path) || !s.room(total, own, room) {
+        if s.rows.contains_key(path) || !s.room(outer(path), total, own, room) {
             return 0;
         }
         s.hold(path, fields.iter().map(|(f, asked)| (f, *asked)), rows, columns);
@@ -749,7 +773,7 @@ impl Keeping {
             let bytes = new.iter().map(|(_, n)| n).sum::<usize>();
             let own = self.columns.iter().zip(&new).filter(|(k, _)| k.asked.is_none()).map(|(_, (_, n))| n).sum::<usize>();
             let mut s = self.hot.state.lock().unwrap();
-            if s.writing + bytes <= self.hot.max / Self::SHARE && s.room(bytes, own, self.room) {
+            if s.writing + bytes <= self.hot.max / Self::SHARE && s.room(false, bytes, own, self.room) {
                 (s.writing, s.own) = (s.writing + bytes, s.own + own);
                 break bytes;
             }
@@ -824,7 +848,7 @@ impl State {
         // (the share is an eighth of the budget, and the guess is of a whole file, when a view may read two columns of sixteen: the
         // footer says what those take, as the load reads it)
         let own = if waited { 0 } else { need.unwrap_or(1) };
-        (memory || self.twice(key)) && self.room(need.unwrap_or(if memory { 0 } else { guess }), own, room)
+        (memory || self.twice(key)) && self.room(outer(key), need.unwrap_or(if memory { 0 } else { guess }), own, room)
     }
 
     /// Notes that `key` decodes to `bytes` (or its footer says it would), which didn't fit (`need`). Bounded as `once` is:
@@ -879,7 +903,9 @@ impl State {
 
     /// Is there room for `bytes` more, `own` of them only the node's own work's, after dropping columns unread for a minute
     /// (oldest first)? What the node's own work reads takes the place of its like alone, once that has its `share`.
-    fn room(&mut self, bytes: usize, own: usize, max: usize) -> bool {
+    /// The lake's tables come first: a file `outside` it takes only the place of its like, and theirs is given up for a table's
+    /// whenever it was read.
+    fn room(&mut self, outside: bool, bytes: usize, own: usize, max: usize) -> bool {
         let max = max.saturating_sub(self.loading + self.writing); // (a decode running holds its estimate, `load`; a file being written what it keeps, `Keeping`)
         let over = |s: &State| (s.used + bytes > max, own > 0 && s.own + own > s.share);
         if over(self) == (false, false) {
@@ -888,9 +914,14 @@ impl State {
         if bytes > max || own > self.share {
             return false; // (nothing it could let go of would do)
         }
-        let mut idle: Vec<_> = self.cols.iter().filter(|(_, c)| c.read.elapsed() > IDLE).map(|(k, c)| (c.read, c.asked.is_some(), k.clone())).collect();
+        let gives = |k: &str, c: &Col| match (outside, outer(k)) {
+            (true, false) => false,
+            (false, true) => true,
+            _ => c.read.elapsed() > IDLE,
+        };
+        let mut idle: Vec<_> = self.cols.iter().filter(|(k, c)| gives(&k.0, c)).map(|(k, c)| (!outer(&k.0), c.read, c.asked.is_some(), k.clone())).collect();
         idle.sort();
-        for (_, asked, k) in idle {
+        for (_, _, asked, k) in idle {
             match over(self) {
                 (false, false) => break,
                 (false, true) if asked => continue,
@@ -908,6 +939,9 @@ fn held_elsewhere(column: &Arc<Column>) -> bool { Arc::strong_count(column) > 1 
 /// A file's name here: its path, and for a file read without its deleted rows, which deletes it
 /// has (more rows deleted since: another entry, decoded again).
 fn key(f: &DataFile, deletes: bool) -> String {
+    if let Some(version) = &f.version {
+        return outside_key(f, version); // (outside the lake a file may change under its name: another version, another key)
+    }
     if !deletes || f.deletes.is_empty() {
         return f.path.clone();
     }
@@ -916,6 +950,12 @@ fn key(f: &DataFile, deletes: bool) -> String {
     format!("{:?}", f.deletes).hash(&mut h);
     format!("{}#{:x}", f.path, h.finish())
 }
+
+/// `key` of a file outside the lake (no path in a lake holds `://`: `outer`). Its versions through one store begin alike (`Hot::changed`).
+fn outside_key(f: &DataFile, v: &crate::data_file::Version) -> String { format!("{}@{}:{}", f.path, v.store, v.e_tag) }
+
+/// Is a name here a file's outside the lake?
+fn outer(key: &str) -> bool { key.contains("://") }
 
 /// A name here's file: `key` without its deletes (or its cut).
 fn base(key: &str) -> &str { key.rsplit_once('#').map_or(key, |(path, _)| path) }
@@ -927,7 +967,7 @@ fn held(rows: &BTreeMap<String, Arc<Vec<usize>>>, path: &str) -> bool { rows.ran
 /// held apart from the whole file's (which `put` may hold under its path). A cut file has no deletes (`key`'s `#`).
 fn cut_key(f: &DataFile, cut: &[(u64, u64)]) -> String {
     let ranges: Vec<String> = cut.iter().map(|(from, to)| format!("{from}-{to}")).collect();
-    format!("{}#{}", f.path, ranges.join(","))
+    format!("{}#{}", key(f, false), ranges.join(","))
 }
 
 /// `fields` of `file`, cast to their types (a column the file lacks, added to the table after it
@@ -943,15 +983,38 @@ async fn decode(lake: &Lake, file: &DataFile, fields: &[FieldRef], deletes: bool
     let format = crate::file_formats::of(file)?;
     anyhow::ensure!(cut.is_none() || (file.lineage.is_none() && (file.deletes.is_empty() || !deletes)), "{}: a share of a file by byte ranges is one with no lineage or deletes to read", file.path); // (`spmd::deal` cuts no other: their rows go by their place in the whole file)
     anyhow::ensure!(format.columns().is_some(), "{}: the hot tier decodes a file's columns, which the {} format's can't be", file.path, format.name()); // (before its bytes are read: it stays read from its file)
-    let bytes = lake.object(&file.path).await?;
-    let gone = if deletes && !file.deletes.is_empty() { crate::lake_scan::deleted_rows(lake, file).await? } else { vec![] };
+    let bytes = match &file.version {
+        Some(version) => outside_bytes(lake, file, version, format, fields, cut.as_deref()).await?,
+        None => lake.object(&file.path).await?,
+    };
+    let (gone, outside) = (if deletes && !file.deletes.is_empty() { crate::lake_scan::deleted_rows(lake, file).await? } else { vec![] }, file.version.is_some());
     let (fields, lineage) = (fields.to_vec(), file.lineage);
-    tokio::task::spawn_blocking(move || read_columns(format, bytes, &gone, &fields, lineage, fits, cut.as_deref())).await?
+    tokio::task::spawn_blocking(move || read_columns(format, bytes, &gone, &fields, lineage, fits, cut.as_deref(), outside)).await?
+}
+
+/// What `decode` reads of a file outside the lake, from its own store: the bytes its `fields` take, of this `version` of it.
+async fn outside_bytes(lake: &Lake, file: &DataFile, version: &crate::data_file::Version, format: &dyn crate::file_formats::TableFileFormat, fields: &[FieldRef], cut: Option<&[(u64, u64)]>) -> Result<bytes::Bytes> {
+    let url = crate::scan::listed(&file.path)?;
+    let of = crate::file_formats::Stored { store: lake.object_store(&url)?, path: url.prefix().clone(), bytes: file.bytes };
+    let names: Vec<&str> = fields.iter().map(|f| f.name().as_str()).collect();
+    format.columns().context("a format with columns")?.fetch(&of, &version.e_tag, &names, cut).await
+}
+
+/// Is a column of type `file`, as a file outside the lake has it, one of type `table` with no more to it than how its texts are
+/// kept? Its own reader turns any other into the table's its own way (a time of 96 bits, a struct's fields by their names).
+fn as_it_is(file: &DataType, table: &DataType) -> bool {
+    use DataType::*;
+    match (file, table) {
+        (Dictionary(_, file), table) => as_it_is(file, table),
+        (Utf8 | LargeUtf8 | Utf8View, Utf8 | LargeUtf8 | Utf8View) | (Binary | LargeBinary | BinaryView, Binary | LargeBinary | BinaryView) => true,
+        (file, table) => file == table && !file.is_nested(),
+    }
 }
 
 /// `decode`'s reading, of a file's `bytes` (in `format`) whose rows `gone` are deleted; `cut`: only its rows a read of
-/// these byte ranges reads.
-fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: bytes::Bytes, gone: &[u64], fields: &[FieldRef], lineage: Option<Lineage>, fits: impl FnOnce(usize) -> bool, cut: Option<&[(u64, u64)]>) -> Result<std::result::Result<Decoded, usize>> {
+/// these byte ranges reads; `outside`: of a file outside the lake, whose columns are read only as they are (`as_it_is`).
+#[allow(clippy::too_many_arguments)]
+fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: bytes::Bytes, gone: &[u64], fields: &[FieldRef], lineage: Option<Lineage>, fits: impl FnOnce(usize) -> bool, cut: Option<&[(u64, u64)]>, outside: bool) -> Result<std::result::Result<Decoded, usize>> {
     let mut file = format.columns().with_context(|| format!("{}: the hot tier decodes files' columns, which this format's aren't", format.name()))?.open(bytes)?;
     if let Some(cut) = cut {
         file.within(cut)?;
@@ -960,6 +1023,9 @@ fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: bytes:
     // (the file's column each field is read from: none for one its lineage makes or the file lacks)
     let made = |f: &FieldRef| lineage.is_some() && [crate::text::ROW_ID, crate::text::VERSION, crate::text::CREATED, crate::text::UPDATED].contains(&f.name().as_str());
     let roots: Vec<Option<usize>> = fields.iter().map(|f| if made(f) { None } else { schema.index_of(f.name()).ok() }).collect();
+    if let Some((f, _)) = fields.iter().zip(&roots).find(|(f, root)| outside && !root.is_some_and(|i| as_it_is(schema.field(i).data_type(), f.data_type()))) {
+        anyhow::bail!("{}: its file has it as another type, or not at all", f.name());
+    }
     let guess = file.estimate(&roots.iter().flatten().copied().collect::<Vec<_>>());
     if !fits(guess) {
         return Ok(Err(guess));
@@ -1181,46 +1247,20 @@ impl TableProvider for HotFiles {
                 kept
             }
         };
-        let mut held: Vec<Held> = self.log.iter().map(|p| p.read(&schema)).collect::<Result<_>>().map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
-        let mut cold = vec![];
-        let hot = of(&self.lake); // (once a scan, not once a file)
-        let seen = state.config().get_extension::<Seen>();
-        let waited = seen.as_ref().is_some_and(|s| s.waited);
-        // (a share of files by byte ranges: this scan's, or its session's, given to the reader of its files, `query::Pruned`)
-        let cuts = self.cuts.clone().or_else(|| state.config().get_extension::<crate::scan::Ranges>());
-        if let Some(c) = &cuts {
-            c.read.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        let cut = |f: &DataFile| cuts.as_ref().and_then(|c| c.by.get(&f.path));
-        for f in files {
-            // A scan of no columns reads no data: a plain file is its rows, from the catalog (no lookup, no load). (A share
-            // of one by byte ranges: its row groups' rows, from its footer.)
-            if schema.fields().is_empty() && plain_file(f, deletes) && cut(f).is_none() {
-                held.push(Held::rows_only(f.rows));
-                continue;
-            }
-            match Seen::get(seen.as_deref(), &hot, &cut(f).map_or_else(|| key(f, deletes), |c| cut_key(f, c)), &schema) {
-                Some(h) => held.push(h),
-                None => cold.push(f),
-            }
-        }
+        let log = self.log.iter().map(|p| p.read(&schema)).collect::<Result<_>>().map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
+        let halves = Halves::of(&self.lake, state, schema, log, files, deletes, self.cuts.clone());
         let mut plans: Vec<Arc<dyn ExecutionPlan>> = vec![];
-        let (plain, special): (Vec<&DataFile>, Vec<&DataFile>) = cold.iter().copied().partition(|f| plain_file(f, deletes));
+        let (plain, special): (Vec<&DataFile>, Vec<&DataFile>) = halves.cold.iter().copied().partition(|f| plain_file(f, deletes));
         // (a share by ranges is planned from its entry whatever its sizes: only that scan reads a file by ranges)
-        let (planned, footed): (Vec<&DataFile>, Vec<&DataFile>) = plain.iter().copied().partition(|f| cut(f).is_some() || crate::scan::sized(f, &self.schema));
-        // The loads this scan starts wait on this sender: the files of its plan carry it (`gated`), so they start when the
-        // last copy of those files goes, with the query's plan. Here the scan lets go of its own copy.
-        let (go, gate) = tokio::sync::oneshot::channel::<()>();
-        let gate: LoadGate = futures::FutureExt::shared(gate);
-        let holder = Arc::new(Gate::new(go));
+        let (planned, footed): (Vec<&DataFile>, Vec<&DataFile>) = plain.iter().copied().partition(|f| halves.cut(f).is_some() || crate::scan::sized(f, &self.schema));
         for planned in crate::scan::by_store(|p| self.lake.full(p), &planned) {
             // (planned from their entries: no footer is read to plan, and the opener reads each one it decodes)
             let table = crate::scan::own(|p| self.lake.full(p), &planned, &self.schema).map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
-            let table = match &cuts {
+            let table = match &halves.cuts {
                 Some(cuts) => crate::scan::cut(table, &planned, &cuts.by),
                 None => table,
             };
-            plans.push(gated(told(table.scan(state, projection, filters, limit).await?, &self.known)?, &holder)?);
+            plans.push(halves.reading(told(table.scan(state, projection, filters, limit).await?, &self.known)?)?);
         }
         for footed in crate::scan::by_store(|p| self.lake.full(p), &footed) {
             crate::metrics::add(&self.lake.node.metrics.footers_planned, footed.len() as u64);
@@ -1230,39 +1270,108 @@ impl TableProvider for HotFiles {
                 let options = crate::file_formats::listing(format, state);
                 let config = ListingTableConfig::new_with_multi_paths(urls).with_listing_options(options).with_schema(self.schema.clone());
                 let table = ListingTable::try_new(config)?.with_cache(state.runtime_env().cache_manager.get_file_statistic_cache());
-                plans.push(gated(told(table.scan(state, projection, filters, limit).await?, &self.known)?, &holder)?);
+                plans.push(halves.reading(told(table.scan(state, projection, filters, limit).await?, &self.known)?)?);
             }
         }
         if !special.is_empty() {
             let state = state.as_any().downcast_ref::<datafusion::execution::SessionState>().ok_or_else(|| datafusion::error::DataFusionError::Internal("a session without its state".into()))?;
             let ctx = datafusion::prelude::SessionContext::new_with_state(state.clone());
             let df = crate::query::files_once(&self.lake, &ctx, &special, &self.meta, &self.schema).await.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
-            let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-            plans.push(gated(df.select_columns(&names)?.create_physical_plan().await?, &holder)?);
+            let names: Vec<&str> = halves.schema.fields().iter().map(|f| f.name().as_str()).collect();
+            plans.push(halves.reading(df.select_columns(&names)?.create_physical_plan().await?)?);
         }
-        drop(holder); // (its copies are in the plan's files: the loads wait for them; with no file to carry it, they start now)
-        // (queries come first: what they hold now is off the cache's budget, so a node under load keeps its memory for them,
-        // both bounded by `--memory-gb`; read once a scan, not once a file)
-        let room = match cold.is_empty() {
-            true => 0,
-            false => hot.room_for(&self.lake),
-        };
-        for f in cold {
-            hot.load(self.lake.clone(), f.clone(), schema.fields().to_vec(), deletes, gate.clone(), cut(f).cloned(), room, waited); // (in the background: the next read has the file)
+        halves.beside(plans, widened(&self.known, &self.log, !self.files.is_empty()), state)
+    }
+}
+
+/// The files of one scan: those whose columns of `schema` are held here, and the others, which it reads and starts the loads of.
+struct Halves<'a> {
+    lake: &'a Arc<Lake>,
+    schema: SchemaRef,
+    held: Vec<Held>,
+    cold: Vec<&'a DataFile>,
+    deletes: bool, // (`load`)
+    waited: bool,  // (`Seen`)
+    cuts: Option<Arc<crate::scan::Ranges>>, // (a share of some files by byte ranges: this scan's, or its session's, given to the reader of its files, `query::Pruned`)
+    gate: LoadGate,
+    /// What the loads wait on: the files of the scan's plan carry it (`reading`), so they start when the last copy of those files
+    /// goes, with the query's plan. The scan lets go of its own copy as it ends (`beside`).
+    holder: Arc<Gate>,
+}
+
+impl<'a> Halves<'a> {
+    /// `files` as they are held now, after what is `held` beside them.
+    fn of(lake: &'a Arc<Lake>, state: &dyn Session, schema: SchemaRef, held: Vec<Held>, files: impl IntoIterator<Item = &'a DataFile>, deletes: bool, cuts: Option<Arc<crate::scan::Ranges>>) -> Halves<'a> {
+        let seen = state.config().get_extension::<Seen>();
+        let cuts = cuts.or_else(|| state.config().get_extension::<crate::scan::Ranges>());
+        if let Some(c) = &cuts {
+            c.read.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        if !held.is_empty() {
-            let known = widened(&self.known, &self.log, !self.files.is_empty());
-            let source = HotSource::new(schema.clone(), held, state.config().target_partitions().max(1), known, self.lake.node.metrics.clone());
+        let (go, gate) = tokio::sync::oneshot::channel::<()>();
+        let waited = seen.as_ref().is_some_and(|s| s.waited);
+        let mut halves = Halves { lake, schema, held, cold: vec![], deletes, waited, cuts, gate: futures::FutureExt::shared(gate), holder: Arc::new(Gate::new(go)) };
+        let hot = self::of(lake); // (once a scan, not once a file)
+        for f in files {
+            let cut = halves.cut(f);
+            // A scan of no columns reads no data: a plain file is its rows, from the catalog (no lookup, no load). (A share
+            // of one by byte ranges: its row groups' rows, from its footer.)
+            if halves.schema.fields().is_empty() && plain_file(f, deletes) && cut.is_none() {
+                halves.held.push(Held::rows_only(f.rows));
+                continue;
+            }
+            match Seen::get(seen.as_deref(), &hot, &cut.map_or_else(|| key(f, deletes), |c| cut_key(f, c)), &halves.schema) {
+                Some(h) => halves.held.push(h),
+                None => halves.cold.push(f),
+            }
+        }
+        halves
+    }
+
+    fn cut(&self, f: &DataFile) -> Option<&Vec<(u64, u64)>> { self.cuts.as_ref()?.by.get(&f.path) }
+
+    /// `plan`, which reads files of these: their loads wait for it.
+    fn reading(&self, plan: Arc<dyn ExecutionPlan>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> { gated(plan, &self.holder) }
+
+    /// The scan: `plans`, which read the cold files, beside a source of the held ones, whose columns are `known` so. The loads start
+    /// once the plan is gone; with no file to carry their gate, now.
+    fn beside(self, mut plans: Vec<Arc<dyn ExecutionPlan>>, known: Arc<HashMap<String, Known>>, state: &dyn Session) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        if !self.cold.is_empty() {
+            // (queries come first: what they hold now is off the cache's budget, so a node under load keeps its memory for them,
+            // both bounded by `--memory-gb`; read once a scan, not once a file)
+            let hot = of(self.lake);
+            let room = hot.room_for(self.lake);
+            for f in &self.cold {
+                hot.load(self.lake.clone(), (*f).clone(), self.schema.fields().to_vec(), self.deletes, self.gate.clone(), self.cut(f).cloned(), room, self.waited); // (in the background: the next read has the file)
+            }
+        }
+        if !self.held.is_empty() {
+            let source = HotSource::new(self.schema.clone(), self.held, state.config().target_partitions().max(1), known, self.lake.node.metrics.clone());
             if !source.parts.is_empty() {
                 plans.push(DataSourceExec::from_data_source(source));
             }
         }
-        let plan: Arc<dyn ExecutionPlan> = match plans.len() {
-            0 => Arc::new(EmptyExec::new(schema)),
-            _ => UnionExec::try_new(plans)?,
-        };
-        Ok(plan)
+        match plans.len() {
+            0 => Ok(Arc::new(EmptyExec::new(self.schema))),
+            _ => UnionExec::try_new(plans),
+        }
     }
+}
+
+/// A scan of `files` of a table outside the lake, as `HotFiles` scans the lake's own: those held here, and the others as `read`
+/// plans them (None: it can't, and nothing is scanned). A file that may have changed unseen since it was listed is read each time
+/// (`DataFile::version`), and so is one with more to it than its own rows and columns (`DataFile::outside`).
+pub(crate) async fn outside(lake: &Arc<Lake>, state: &dyn Session, schema: SchemaRef, files: &[DataFile], known: Arc<HashMap<String, Known>>, cuts: Option<Arc<crate::scan::Ranges>>, read: impl AsyncFnOnce(Vec<&DataFile>) -> datafusion::error::Result<Option<Arc<dyn ExecutionPlan>>>) -> datafusion::error::Result<Option<Arc<dyn ExecutionPlan>>> {
+    let hot = of(lake);
+    let (ours, others): (Vec<&DataFile>, Vec<&DataFile>) = files.iter().partition(|f| hot.on() && f.version.is_some() && f.outside.is_none());
+    let halves = Halves::of(lake, state, schema, vec![], ours, true, cuts);
+    halves.cold.iter().for_each(|f| hot.changed(f));
+    let asked: Vec<&DataFile> = halves.cold.iter().copied().chain(others).collect();
+    let mut plans = vec![];
+    if !asked.is_empty() {
+        let Some(plan) = read(asked).await? else { return Ok(None) };
+        plans.push(halves.reading(plan)?);
+    }
+    halves.beside(plans, known, state).map(Some)
 }
 
 /// A scan's loads wait on this: a shared receiver, which opens (with `Ok`, or `Err` once the sender is gone) when the
@@ -2174,9 +2283,31 @@ pub(crate) mod tests {
     #[test]
     fn a_running_decode_holds_its_estimate() {
         let mut s = State { loading: 60, ..Default::default() };
-        assert!(!s.room(50, 0, 100) && s.room(40, 0, 100));
+        assert!(!s.room(false, 50, 0, 100) && s.room(false, 40, 0, 100));
         s.loading = 0;
-        assert!(s.room(100, 0, 100), "once it's over, the room is the cache's again");
+        assert!(s.room(false, 100, 0, 100), "once it's over, the room is the cache's again");
+    }
+
+    /// The lake's own tables come first in the one budget: a file outside it takes the room that is free and its like's, never a
+    /// table's columns, however long ago those were read; a table takes an outside file's, however lately that was read.
+    #[test]
+    fn a_file_outside_the_lake_takes_no_tables_room() {
+        let hot = Hot { max: 1 << 30, own: false, memory: false, state: Default::default(), slot: tokio::sync::Semaphore::new(1) };
+        let column = || -> Vec<ArrayRef> { vec![Arc::new(datafusion::arrow::array::Float64Array::from_iter_values((0..1000).map(|i| i as f64 / 7.0)))] };
+        ["data/t/a.parquet", "file:///x/a.parquet@:1", "file:///x/b.parquet@:1"].iter().for_each(|f| hot.held(f, "v", column()));
+        let mut s = hot.state.lock().unwrap();
+        let (all, one) = (s.used, s.used / 3);
+        let Some(long_ago) = Instant::now().checked_sub(IDLE * 2) else { return }; // (a machine just started)
+        s.cols.values_mut().for_each(|c| c.read = long_ago);
+        assert!(!s.room(true, 2 * one + 8, 0, 2 * one) && s.used == all, "more than there is: nothing is let go of");
+        assert!(!s.room(true, 2 * one + 8, 0, all) && s.rows.len() == 1 && s.rows.contains_key("data/t/a.parquet"), "its like's alone");
+        drop(s);
+        ["file:///x/a.parquet@:1", "file:///x/b.parquet@:1"].iter().for_each(|f| hot.held(f, "v", column()));
+        let mut s = hot.state.lock().unwrap();
+        assert!(!s.room(true, one, 0, all) && s.used == all, "read a moment ago: an outside file's stays for another");
+        s.cols.values_mut().for_each(|c| c.read = long_ago);
+        s.cols.iter_mut().filter(|(k, _)| outer(&k.0)).for_each(|(_, c)| c.read = Instant::now());
+        assert!(s.room(false, one, 0, all) && s.rows.contains_key("data/t/a.parquet") && s.rows.len() == 2, "a table's takes an outside file's first");
     }
 
     /// A file that didn't fit was never held, so a commit that replaced it lets go of what was noted for it all the same
@@ -2235,7 +2366,7 @@ pub(crate) mod tests {
         let hot = Hot { max: all, own: false, memory: false, state: Mutex::new(State { share: 2 * one, ..Default::default() }), slot: tokio::sync::Semaphore::new(1) };
         let hold = |file: &str, asked: bool| hot.state.lock().unwrap().hold(file, [(&field, asked.then(Instant::now))].into_iter(), vec![1_000], vec![column()]);
         let own = || { let s = hot.state.lock().unwrap(); (s.used / one, s.own / one) };
-        let room = |own: usize| hot.state.lock().unwrap().room(one, own, all);
+        let room = |own: usize| hot.state.lock().unwrap().room(false, one, own, all);
         hold("data/t/q.parquet", true);
         hold("data/t/a.parquet", false);
         assert!(room(one), "the share has room for one more");
@@ -2390,7 +2521,7 @@ pub(crate) mod tests {
         let lineage = Some(Lineage { first: 100, version: 7, ms: 5 });
         let gone = [0u64, 5, 8_191, 8_192, 19_999];
 
-        let (rows, columns) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone(), &gone, &fields, lineage, |_| true, None).unwrap().unwrap();
+        let (rows, columns) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone(), &gone, &fields, lineage, |_| true, None, false).unwrap().unwrap();
         let out: Vec<Vec<ArrayRef>> = columns.iter().map(read).collect();
         let kept: Vec<i64> = (0..n).filter(|i| !gone.contains(&(*i as u64))).collect();
         assert_eq!(rows.iter().sum::<usize>(), kept.len());
@@ -2407,7 +2538,7 @@ pub(crate) mod tests {
         assert!(columns[0].ranges.is_some());
 
         let guess = crate::file_formats::Columns::open(&crate::file_formats::parquet::PARQUET, body.clone()).unwrap().estimate(&[0, 1]);
-        match read_columns(&crate::file_formats::parquet::PARQUET, body, &gone, &fields, lineage, |_| false, None).unwrap() {
+        match read_columns(&crate::file_formats::parquet::PARQUET, body, &gone, &fields, lineage, |_| false, None, false).unwrap() {
             Err(estimate) => assert!(estimate > 0 && estimate <= guess, "{estimate} of {guess}"),
             Ok(_) => panic!("read though it doesn't fit"),
         }
@@ -2437,7 +2568,7 @@ pub(crate) mod tests {
         let mut all = vec![];
         for m in 0..members {
             let mine: Vec<(u64, u64)> = ranges.iter().copied().skip(m).step_by(members).collect();
-            let (_, out) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone(), &[], &fields, None, |_| true, Some(&mine))?.map_err(|e| anyhow::anyhow!("doesn't fit: {e}"))?;
+            let (_, out) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone(), &[], &fields, None, |_| true, Some(&mine), false)?.map_err(|e| anyhow::anyhow!("doesn't fit: {e}"))?;
             let held: Vec<i64> = read(&out[0]).iter().flat_map(|a| a.as_primitive::<Int64Type>().values().to_vec()).collect();
             let file = |bytes| crate::scan::File { key: key.clone(), size, rows: n as u64, partition: vec![], deleted: None, range: None, only: None, bytes: Some(bytes), stats: Arc::new(datafusion::common::Statistics::new_unknown(&schema)), modified: None, format: &crate::file_formats::parquet::PARQUET, groups: vec![], words: vec![] };
             let files = crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files: mine.iter().map(|&r| file(r)).collect(), adapter: None, row: None };

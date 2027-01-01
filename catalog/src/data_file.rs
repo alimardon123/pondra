@@ -20,6 +20,16 @@ pub fn text(v: &ScalarValue) -> Option<String> {
     (s.len() <= 64).then(|| s.to_string())
 }
 
+/// A version of a file outside the lake.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Version {
+    /// What tells it from the file's others: its listing's e-tag (`seen_files::version`).
+    pub e_tag: String,
+    /// What the store it is read through was opened with (`ext::Stores::opened`): who may list a file may not be one who may read it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub store: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct DataFile {
     pub path: String,
@@ -91,6 +101,10 @@ pub struct DataFile {
     /// changes under its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modified: Option<i64>,
+    /// A file outside the lake that can't have changed unseen since it was listed: the version its columns are held in memory
+    /// under (`hot::key`). None: nothing tells it from another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<Box<Version>>,
     /// Its file format's name (`file_formats.rs`): none for Parquet, the default, so a file written before formats were
     /// kept per file reads as it did (`file_formats::of`).
     #[serde(default, skip_serializing_if = "String::is_empty")]

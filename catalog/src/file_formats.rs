@@ -95,6 +95,16 @@ pub struct Stored {
     pub bytes: u64, // its size
 }
 
+impl Stored {
+    /// Its bytes in `range` (None: all) in its version `e_tag`, which the answer that brings them names: a file that changed is refused.
+    pub async fn part(&self, e_tag: &str, range: Option<Range<u64>>) -> Result<bytes::Bytes> {
+        let asked = datafusion::object_store::GetOptions { range: range.map(Into::into), if_match: Some(e_tag.to_string()), ..Default::default() };
+        let found = self.store.get_opts(&self.path, asked).await?;
+        anyhow::ensure!(found.meta.e_tag.as_deref() == Some(e_tag), "{}: changed since it was listed", self.path);
+        Ok(found.bytes().await?)
+    }
+}
+
 /// A file read a block at a time by its format's own index (`serve.rs`: a key's newest row, block by block).
 pub trait Blocks: Sync + std::fmt::Debug {
     /// `file`'s index: what a lookup keeps of a file, once read (files never change).
@@ -152,6 +162,10 @@ fn taken(block: &RecordBatch, places: &[(usize, usize)]) -> Result<RecordBatch> 
 pub trait Columns: Sync + std::fmt::Debug {
     /// `bytes`, a whole file, open for its columns: strings read as views (no copy of their bytes).
     fn open(&self, bytes: bytes::Bytes) -> Result<Box<dyn OpenFile>>;
+    /// The bytes of `file` that `open`, and a `read` of its columns named `columns`, take (`within`: of the rows a scan of these byte
+    /// ranges reads), each in its place among zeros that are never touched: a file outside the lake may be of any size, and one of
+    /// its many columns asked for. All of the version `e_tag` of it. Every byte, where the format says no less.
+    fn fetch<'a>(&'a self, file: &'a Stored, e_tag: &'a str, _columns: &'a [&'a str], _within: Option<&'a [(u64, u64)]>) -> BoxFuture<'a, Result<bytes::Bytes>> { Box::pin(file.part(e_tag, None)) }
 }
 
 /// A file open for its columns.

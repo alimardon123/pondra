@@ -534,6 +534,51 @@ impl Columns for Parquet {
         let hint = Arc::new(Schema::new_with_metadata(views.collect::<Vec<_>>(), file.metadata().clone()));
         Ok(Box::new(Open(bytes.clone(), ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new().with_schema(hint))?, None)))
     }
+
+    fn fetch<'a>(&'a self, file: &'a Stored, e_tag: &'a str, columns: &'a [&'a str], within: Option<&'a [(u64, u64)]>) -> BoxFuture<'a, Result<bytes::Bytes>> { fetched(file, e_tag, columns, within).boxed() }
+}
+
+/// What one request of a file's tail asks for, in which its footer nearly always is.
+const TAIL: u64 = 64 << 10;
+/// The bytes between two column chunks that one request reads past rather than two be made, and the most one asks for.
+const PAST: u64 = 1 << 20;
+const TOGETHER: u64 = 16 << 20;
+/// How many of those requests are out at once.
+const AT_ONCE: usize = 4;
+
+/// `Columns::fetch` of a Parquet file: its footer, and the named columns' chunks.
+async fn fetched(file: &Stored, e_tag: &str, columns: &[&str], within: Option<&[(u64, u64)]>) -> Result<bytes::Bytes> {
+    use futures::StreamExt;
+    let tail = |n: u64| file.part(e_tag, Some(file.bytes.saturating_sub(n)..file.bytes));
+    let mut end = tail(TAIL).await?;
+    let told = end.len().checked_sub(8).with_context(|| format!("{}: no Parquet file is this short", file.path))?;
+    let footer = 8 + u64::from(u32::from_le_bytes(end[told..told + 4].try_into()?));
+    if footer > end.len() as u64 {
+        anyhow::ensure!(footer <= file.bytes, "{}: its footer says it is longer than the file", file.path);
+        end = tail(footer).await?;
+    }
+    let meta = datafusion::parquet::file::metadata::ParquetMetaDataReader::decode_metadata(&end[end.len() - footer as usize..end.len() - 8])?;
+    let groups = within.map(|w| groups_within(&meta, w));
+    let groups = meta.row_groups().iter().enumerate().filter(|(i, _)| groups.as_ref().is_none_or(|g| g.contains(i)));
+    let chunks = groups.flat_map(|(_, g)| g.columns()).filter(|c| c.column_path().parts().first().is_some_and(|root| columns.contains(&root.as_str())));
+    let mut chunks: Vec<(u64, u64)> = chunks.map(|c| c.byte_range()).collect();
+    chunks.sort_unstable();
+    let mut asked: Vec<std::ops::Range<u64>> = vec![];
+    for (at, n) in chunks {
+        match asked.last_mut() {
+            Some(last) if at <= last.end + PAST && at + n - last.start <= TOGETHER => last.end = last.end.max(at + n),
+            _ => asked.push(at..at + n),
+        }
+    }
+    let mut out = vec![0u8; usize::try_from(file.bytes)?]; // (the system's zeros: a page of them takes memory once it is written)
+    let mut read = futures::stream::iter(asked).map(|r| async move { anyhow::Ok((r.start, file.part(e_tag, Some(r)).await?)) }).buffer_unordered(AT_ONCE);
+    let mut part = Some((file.bytes - end.len() as u64, end));
+    while let Some((at, bytes)) = part {
+        out.get_mut(at as usize..at as usize + bytes.len()).with_context(|| format!("{}: a column past the file's end", file.path))?.copy_from_slice(&bytes);
+        part = read.next().await.transpose()?;
+    }
+    drop(read);
+    Ok(out.into())
 }
 
 /// A file's bytes and their footer, and the row groups read of it (None: all).
@@ -1502,6 +1547,51 @@ mod tests {
         assert_eq!((row.num_rows(), row.column(0).as_primitive::<Int64Type>().value(0)), (1, 637));
         assert_eq!(row.column(4).as_string::<i32>().value(0), "3-37"); // (`c3`: after `id`, `c0`..`c2`)
         assert!(asked_now <= 3, "a row's pages in {asked_now} requests (one per page was 26 or more)");
+        Ok(())
+    }
+
+    /// A load of a file outside the lake (invariant 695) asks for its footer and its columns' bytes alone, each where the file has
+    /// them, and every answer is of the version named: a file that changed is refused.
+    #[tokio::test]
+    async fn what_a_load_asks_of_a_file_is_its_columns_of_one_version() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::object_store::{memory::InMemory, path::Path, ObjectStoreExt};
+        const ROWS: i64 = 160_000; // (a column's chunk is over `PAST`, so the one between two asked for isn't read past)
+        let schema = Arc::new(Schema::new(["a", "b", "c", "d"].map(|c| Field::new(c, DataType::Int64, true)).to_vec()));
+        let any = |i: i64, c: i64| i.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(c);
+        let group = |g: i64| -> anyhow::Result<RecordBatch> { Ok(RecordBatch::try_new(schema.clone(), (0..4).map(|c| Arc::new(Int64Array::from_iter_values((0..ROWS).map(|i| any(g * ROWS + i, c)))) as ArrayRef).collect())?) };
+        let props = WriterProperties::builder().set_dictionary_enabled(false).set_max_row_group_row_count(Some(ROWS as usize)).build();
+        let mut w = ArrowWriter::try_new(vec![], schema.clone(), Some(props))?;
+        (0..2).try_for_each(|g| anyhow::Ok(w.write(&group(g)?)?))?;
+        let bytes = bytes::Bytes::from(w.into_inner()?);
+        let (store, path) = (Arc::new(InMemory::new()), Path::from("x/a.parquet"));
+        store.put(&path, bytes.clone().into()).await?;
+        let e_tag = store.head(&path).await?.e_tag.context("a tag")?;
+        let file = Stored { store: store.clone(), path: path.clone(), bytes: bytes.len() as u64 };
+        let meta = ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new())?;
+        let (second, at) = (meta.metadata().row_group(1), |g: usize, c: usize| meta.metadata().row_group(g).column(c).byte_range());
+        for (columns, within) in [(vec!["a", "c"], None), (vec!["b"], Some(vec![(start(second), bytes.len() as u64)])), (vec![], None)] {
+            let got = PARQUET.fetch(&file, &e_tag, &columns, within.as_deref()).await?;
+            assert_eq!(got.len(), bytes.len());
+            for (g, c) in (0..2).flat_map(|g| (0..4).map(move |c| (g, c))) {
+                let (from, n) = at(g, c);
+                let (from, to) = (from as usize, (from + n) as usize);
+                let asked = columns.contains(&schema.field(c).name().as_str()) && (g == 1 || within.is_none());
+                let to = if c == 3 && g == 1 { to.min(bytes.len() - TAIL as usize) } else { to }; // (the tail came with the footer)
+                assert!(if asked { got[from..to] == bytes[from..to] } else { got[from..to].iter().all(|b| *b == 0) }, "{columns:?} group {g} column {c}: asked {asked}");
+            }
+            let mut open = PARQUET.open(got)?;
+            if let Some(w) = &within {
+                open.within(w)?;
+            }
+            let places: Vec<usize> = columns.iter().map(|c| schema.index_of(c)).collect::<std::result::Result<_, _>>()?;
+            let read: usize = open.read(&places, 8192)?.map(|b| Ok(b?.num_rows())).sum::<anyhow::Result<usize>>()?;
+            assert_eq!(read as i64, if within.is_some() { ROWS } else { 2 * ROWS });
+        }
+        store.put(&path, bytes.clone().into()).await?;
+        assert!(PARQUET.fetch(&file, &e_tag, &["a"], None).await.is_err(), "the same bytes written again are another version");
+        assert!(file.part("another", Some(0..8)).await.is_err());
         Ok(())
     }
 

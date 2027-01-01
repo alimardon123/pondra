@@ -216,3 +216,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    and takes the columns, rows, ranges and options kept for them only where each one's name, size, time and e-tag are what they were, none more and none less. A file
    without an e-tag, or changed less than two seconds before its listing, is never kept, nor what an extension's format reads, nor types written out in
    a session with settings of its own (a TIMESTAMPTZ is in its time zone). Who may read a file is asked before, each time (`ext::check`). `cargo test --lib a_table_of_files_is_found_anew_once_one_of_them_changes`, `a_table_is_kept_for_the_listing_it_was_found_from`
+695. **What is held of a file outside the lake is one version of it, read through one store** (`hot::key`, `DataFile::version`, ADR-226): its listing's e-tag, and none where that is
+   missing, weak, or of a file changed less than two seconds before. Every answer of a load names that e-tag or the load is thrown away (`Stored::part`). The key names what the
+   store was opened with (`ext::Stores::opened`), since who may list a file may not be one who may read it. Only a column that the file has as the table has it is held (`as_it_is`), of a
+   file with nothing else to it (`DataFile::outside`). And no outside file takes a table's room (`State::room`). `cargo test --lib a_file_outside_the_lake_is_held_by_its_version`,
+   `a_file_held_for_one_secret_isnt_told_to_another`, `a_file_outside_the_lake_takes_no_tables_room`, `what_a_load_asks_of_a_file_is_its_columns_of_one_version`
