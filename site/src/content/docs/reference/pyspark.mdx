@@ -36,7 +36,12 @@ orders.write.mode("overwrite").saveAsTable("orders")
 
 | Name | Does |
 |---|---|
-| `SparkSession.builder` | `.remote(url)` for a node, `.master("local[*]")` for a lake here (`.config("spark.pondra.lake", folder)`), `.config(key, value)`, `.appName(name)` (accepted, not used), `.getOrCreate()` |
+| `SparkSession.builder` | `.remote(url)` for a node, `.config("spark.sql.warehouse.dir", folder)` for a lake that is kept in a folder or a bucket, and neither for one in memory. `.config(key, value)`, `.config(map={…})`, `.appName(name)`, `.master(m)` (kept, not used) and `.enableHiveSupport()` (nothing to do). See [Open a session](/pondra/guides/pyspark/#open-a-session) |
+| `builder.getOrCreate()`, `builder.create()` | the open session with these settings added, or a new one; always a new one |
+| `spark.newSession()` | another session on the same lake, with settings and temporary views of its own. It ends with the session it was made from |
+| `with … as spark:` | stops the session at the block's end |
+| `spark.sparkContext` | `setLogLevel` (checked, not used), `appName`, `master`, `version`, `applicationId`, `defaultParallelism` and `getConf()`. RDDs aren't here: `parallelize` and the like raise `NotImplementedError` with what to use instead |
+| `SparkSession("lake")` | Pondra's own shortcut, which Spark hasn't: a session on a folder, a bucket's URL or a node's address |
 | `SparkSession.getActiveSession()` | the session in use, or `None` |
 | `spark.sql(query, args=…)` | a DataFrame of a query. `args` fills the `:name` markers. Spark's `range(…)` in its FROM is its rows as `id`, as `spark.range`. Its numbers are typed as Spark's: `0.5` is a DECIMAL and `1e3` a DOUBLE, and a DECIMAL beside a FLOAT or DOUBLE in one VALUES column, `array`, `map` or `if` becomes a DOUBLE. A statement that isn't a query (an `INSERT`, `CREATE TABLE … AS`, `UPDATE`, `MERGE`) runs now, read as Spark SQL as a Spark session reads it (`spark_sql_text`), in the session's time zone; Pondra's own statements (`SHOW`, `SET`…) as written |
 | `spark.con.sql(query)` | Pondra's own SQL, past Spark's reader: a [Python frame](/pondra/reference/frames/) of a query, or a statement that runs now. `spark.createDataFrame(spark.con.sql(…))` makes it a Spark DataFrame ([Pondra's own SQL](/pondra/guides/pyspark/#query-with-spark-sql)) |
@@ -1246,7 +1251,7 @@ False BIGINT VARCHAR
 
 ## Ending the session
 
-`spark.stop()` ends the session. This page's session is a remote one, so its node keeps running; a session on a lake opened here stops its node too. Nothing after it on this page uses a session.
+`spark.stop()` ends the session. This page's session is a remote one, so its node keeps running; a session on a lake opened here stops its node with the last connection to it. Nothing after it on this page uses a session.
 
 ```python
 # Stop the session, then there is none
@@ -1274,7 +1279,7 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
   that doesn't resolve, as `spark.table("missing")`), `ParseException` and `IllegalArgumentException`,
   picked by the SQLSTATE's class. `getSqlState()` gives the code, and `getErrorClass()` gives
   Pondra's name for the kind, not Spark's error class.
-- There is no Scala or Java client, no `SparkContext`, and no Spark Connect server.
+- There is no Scala or Java client, there are no RDDs under `spark.sparkContext`, and no Spark Connect server.
 - `printSchema()` shows Arrow's type names (`int64`, `list<element: int64>`), not Spark's. `dtypes` gives Spark's
   names for the plain types (`bigint`, `string`, `double`, `timestamp`, `decimal(10,2)`) and Arrow's for the rest.
 - A UDF runs in Python on the nodes with the imports, helpers and constants it uses. Anything

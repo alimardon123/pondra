@@ -500,17 +500,17 @@ pub fn schema_string(columns: &[(String, String)]) -> Option<String> {
             let each = fs.iter().map(|(n, t, nullable)| Some(json!({"name": n, "type": element(t)?, "nullable": nullable, "metadata": {}})));
             return Some(json!({"name": name, "type": {"type": "struct", "fields": each.collect::<Option<Vec<_>>>()?}, "nullable": true, "metadata": {}}));
         }
-        let t = match t.as_str() {
+        let t = match &*crate::outside::held_as(t) {
             "Int64" => "long",
             "Int32" => "integer",
             "Int16" => "short",
             "Int8" => "byte",
             "Float64" => "double",
             "Float32" => "float",
-            "Utf8" | "LargeUtf8" | "Utf8View" => "string",
+            "Utf8" => "string",
             "Boolean" => "boolean",
             "Date32" => "date",
-            "Binary" | "LargeBinary" => "binary",
+            "Binary" => "binary",
             // (Delta has no fixed width: an INET's 17 bytes are binary to its readers, as Parquet's fixed-length bytes read)
             t if t.starts_with("FixedSizeBinary(") => "binary",
             // (Delta's `timestamp` is an instant; `timestamp_ntz` a wall-clock time)
@@ -544,6 +544,18 @@ fn checkpoint_schema() -> Arc<Schema> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A column's type is Delta's whichever way a file's reader or a frame laid it out in memory (Iceberg's:
+    /// `iceberg::tests::a_type_is_published_as_its_files_hold_it`).
+    #[test]
+    fn a_type_is_published_as_its_files_hold_it() {
+        let delta = |t: &str| schema_string(&[("x".into(), t.into())]).map(|s| serde_json::from_str::<Value>(&s).unwrap()["fields"][0]["type"].clone());
+        for (t, one) in [("BinaryView", "binary"), ("LargeBinary", "binary"), ("Utf8View", "string"), ("Dictionary(Int32, Utf8)", "string"), ("Dictionary(Int8, LargeBinary)", "binary"), ("Dictionary(Int32, Int64)", "long")] {
+            assert_eq!(delta(t), Some(one.into()), "{t}");
+        }
+        assert_eq!(delta("BinaryView[]").unwrap()["elementType"], "binary");
+        assert_eq!(delta("Dictionary(Int32, UInt64)"), None);
+    }
 
     /// Mapped by name, a field carries its column's id (`Column.id`) and the name the files hold it under, listed in
     /// SQL's order; a dropped column leaves the schema.

@@ -294,6 +294,20 @@ pub struct Node {
     pub words: String,
     /// It reads the view's source: a scan of it, itself or under it, or a scan of no name its nearest alias names (`walk`).
     pub reads: bool,
+    /// It is a step of a table's own plan, which no query wrote (`inlined`).
+    pub inlined: bool,
+}
+
+/// Is `n` a step of a table's own plan inlined under its name (`query::named`: its columns as SQL has them, a keyed table's delete
+/// markers left out), over its scan of no name? Its name's alias is one too: the scan alone says the table.
+pub(crate) fn inlined(n: &LogicalPlan) -> bool {
+    let unnamed = |p: &LogicalPlan| p.schema().iter().any(|(q, _)| q.is_some_and(|q| q.table() == datafusion::logical_expr::UNNAMED_TABLE));
+    match n {
+        LogicalPlan::SubqueryAlias(_) | LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => {
+            n.inputs().iter().any(|i| unnamed(i) || (!matches!(i, LogicalPlan::SubqueryAlias(_)) && inlined(i)))
+        }
+        _ => false,
+    }
 }
 
 impl Node {
@@ -331,7 +345,7 @@ fn ruled(n: &LogicalPlan, rules: &ChangeRules, of: &TableReference) -> Node {
         LogicalPlan::Aggregate(a) => rules.needs_every_row(a),
         _ => None,
     };
-    Node { rule: if why.is_some() { Rule::ByKey } else { rule }, why, words, reads: reads(n, of), kind }
+    Node { rule: if why.is_some() { Rule::ByKey } else { rule }, why, words, reads: reads(n, of), inlined: inlined(n), kind }
 }
 
 /// What makes a view look across rows of its source `of` that each write's rows alone can't answer (`chosen` asks
@@ -486,8 +500,11 @@ pub fn way(plan: &LogicalPlan, source: &Source) -> Way {
 /// Each node of a view's plan with its kind's rule (no way chosen, so no first rows: `topped`), as `how` says them: a view
 /// kept from each change that moves at ticks (`SCHEDULE`, `AFTER`) runs by key or whole, whatever its way (`views::made`).
 pub fn said(plan: &LogicalPlan, source: &str) -> Vec<String> {
-    walk(crate::registry::get().section::<ChangeRules>(), plan, &crate::query::table_ref(source)).iter().map(Node::said).collect()
+    told(&walk(crate::registry::get().section::<ChangeRules>(), plan, &crate::query::table_ref(source)))
 }
+
+/// The lines that say each of `nodes` with its rule, but a table's own steps (`Node::inlined`).
+pub fn told(nodes: &[Node]) -> Vec<String> { nodes.iter().filter(|n| !n.inlined).map(Node::said).collect() }
 
 /// `way` by the rules in `rules` (the registry's, or a test's own: an extension's node with its entry or without).
 pub fn way_in(rules: &ChangeRules, plan: &LogicalPlan, source: &Source) -> Way {
@@ -556,6 +573,13 @@ fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &
     if src.history.is_some() {
         let why = format!("{name} is a history view, whose __start_at and __end_at are worked out as it is read");
         return whole(why.clone(), Step::Source, why);
+    }
+    // (a row over its table's TTL goes without a write, and one put in its place finds no old row to take back: no view of the table,
+    // nor one that joins it (`views::followable_tables`), is kept from its changes. The table's TTL can't come later either
+    // (`views::given_a_ttl`))
+    if src.ttl.is_some() && source.upstream.is_none() {
+        let why = format!("{name} has a TTL: a row past it goes without a write, so no change says that a view loses it");
+        return whole(why.clone(), Step::Keyed, why);
     }
     // (a keyed table's change hands its views the rows it replaces (`change::appends`): a view row by row or of one GROUP BY, of its
     // rows alone or of tables joined to them, takes them back as it does an append table's; any other view of it runs whole)
@@ -1266,7 +1290,7 @@ mod tests {
             ("sizes", "SELECT n, count(*) AS groups FROM (SELECT g, count(*) AS n FROM o GROUP BY g) AS s GROUP BY n", "full", w("a GROUP BY under it over o looks across its rows")),
             ("above_avg", "SELECT id, amount FROM o WHERE amount > (SELECT avg(amount) FROM o)", "full", w("it reads o twice")),
             // (a subquery over another table: a change of m says nothing of the rows it changes here, so it runs whole, V1)
-            ("in_m", "SELECT id, amount FROM o WHERE g IN (SELECT g FROM m)", "full", w("m is read in a subquery, or is a view or a table no write's rows can be matched in, so a change of it says nothing of the rows it changes here")),
+            ("in_m", "SELECT id, amount FROM o WHERE g IN (SELECT g FROM m)", "full", w("m is read in a subquery, or is a view, a table with a TTL or one no write's rows can be matched in, so a change of it says nothing of the rows it changes here")),
             ("top_groups", "SELECT g, count(*) AS n FROM o GROUP BY g HAVING count(*) > 2 ORDER BY n DESC LIMIT 3", "incremental", None),
             ("recent_med", "SELECT g, median(amount) AS med FROM o WHERE ts > now() - INTERVAL '1 day' GROUP BY g", "full", w("median() needs every row of a group, and now() answers otherwise as time passes")),
             ("keyed_med", "SELECT g, median(v) AS med FROM k GROUP BY g", "full", w("median() needs every row of a group, and k is keyed (a new row says nothing of the group its key's old row was in)")),

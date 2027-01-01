@@ -43,7 +43,7 @@ pub fn is(sql: &str) -> bool {
     (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "VACUUM" | "USE" | "UNLISTEN" | "LOCK")
         && crate::runs::execute_of(sql).is_none()) // (EXECUTE TASK: the leader's)
         || crate::extension::is(sql) // (DuckDB's INSTALL, FORCE INSTALL and LOAD, and Pondra's: `extension.rs`)
-        || matches!(word.as_str(), "CREATE" | "ALTER" | "DROP" | "COMMENT") && crate::built_in_already::is(sql) // (Postgres's built-in extensions, and OWNER TO: `built_in_already.rs`)
+        || matches!(word.as_str(), "CREATE" | "ALTER" | "DROP" | "COMMENT") && crate::built_in_already::is(sql) // (what is built in or kept nowhere: Postgres's extensions, OWNER TO, SET TABLESPACE)
         || word == "ALTER" && triggers(sql).is_some()
 }
 
@@ -1213,6 +1213,9 @@ pub fn in_zone<F: std::future::Future>(zone: Option<String>, work: F) -> impl st
 /// `work` planned as the node's own, by none of the session's settings, in the node's time zone and over the lake's tables and
 /// views alone (`temp::aside`): a view's rows, whoever's write brings them.
 pub fn of_node<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> { OF_NODE.scope((), crate::temp::aside(in_zone(None, work))) }
+
+/// `of_node`, for work that waits for nothing and reads no table.
+pub(crate) fn by_node<T>(work: impl FnOnce() -> T) -> T { OF_NODE.sync_scope((), || IN_ZONE.sync_scope(None, work)) }
 
 /// The time zone the current session's queries are planned in, where it isn't the node's own (`zone_of`). What an answer is
 /// kept under and a query's parts carry; None in no session.

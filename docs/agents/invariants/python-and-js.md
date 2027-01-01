@@ -38,3 +38,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 648. **Python's values are made in one place, with no pyarrow** (`columns.py`, `memory.py`; ADR-172): `rows()`, `item()`, `show()`, a cursor's fetches,
    pondra.spark's `collect()` and a function's arguments read an answer's Arrow where it lies, so an install with pyarrow and one without answer alike and a
    first answer waits for no import. A type it doesn't know is pyarrow's to read, never text. `frames_check.py` `values`; `inprocess_check.py` `sql`.
+694. **A Spark session opens as PySpark's does, and never keeps or loses a table in silence** (`pondra.spark`'s builder; ADR-225): the builder's
+   settings are the session's, no place is a lake in memory and its first table says so, and a warehouse that can't be one is refused.
+   `spark_openings.py` holds PySpark's answers; `frames_check.py` runs it with ours.

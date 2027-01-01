@@ -509,6 +509,9 @@ impl Merge {
     /// The rows an `INSERT … ON CONFLICT` (or `INSERT OR …`) gives, as written and as parsed; None for a MERGE.
     pub fn upsert(&self) -> Option<&Upsert> { self.upsert.as_ref() }
 
+    /// The columns, and the expressions, that its ON CONFLICT names, for the table's UNIQUE to be found by them (`write::target_told`).
+    pub(crate) fn conflict_target(&mut self) -> Option<&mut Vec<String>> { self.upsert.as_mut().filter(|u| u.constraint.is_none()).map(|u| &mut u.on) }
+
     /// Is it an `INSERT … ON CONFLICT DO NOTHING` (or `INSERT OR IGNORE`)?
     pub fn skips(&self) -> bool { self.upsert.as_ref().is_some_and(|u| u.update.is_none()) }
 
@@ -605,7 +608,7 @@ fn from_source(values: &[String], source: Option<&ast::Ident>) -> bool {
 }
 
 /// The terms an AND joins, through parentheses (any other condition is one term).
-fn conjuncts<'a>(e: &'a ast::Expr, out: &mut Vec<&'a ast::Expr>) {
+pub(crate) fn conjuncts<'a>(e: &'a ast::Expr, out: &mut Vec<&'a ast::Expr>) {
     match e {
         ast::Expr::BinaryOp { left, op: ast::BinaryOperator::And, right } => {
             conjuncts(left, out);
@@ -656,7 +659,7 @@ impl Upsert {
     /// the table's key or a UNIQUE. None: it names neither. Another constraint is refused as Postgres refuses it, and a unique index
     /// is no constraint there.
     fn on<'a>(&'a self, target: &str, meta: &'a TableMeta) -> Result<&'a [String]> {
-        let Some(name) = &self.constraint else { return Ok(&self.on) };
+        let Some(name) = &self.constraint else { return crate::over::matched(&self.on, meta, target) };
         if !meta.key.is_empty() && meta.key_called(target) == *name {
             return Ok(&meta.key);
         }
@@ -672,15 +675,8 @@ impl Upsert {
     /// row conflicts).
     fn conflicts(&self, meta: &TableMeta, target: &str) -> Result<Vec<Vec<String>>> {
         let on = self.on(target, meta)?;
-        if let Some(c) = on.iter().find(|c| !meta.columns().any(|(n, _)| n == c.as_str())) {
+        if let Some(c) = on.iter().find(|c| !crate::over::is_computed(c) && !meta.columns().any(|(n, _)| n == c.as_str())) {
             return Err(crate::codes::coded("42703", format!("column \"{c}\" does not exist")));
-        }
-        // (a table that keeps nothing unique takes any columns, as a MERGE does; one that does is asked what it keeps, as in Postgres)
-        let kept = || Some(&meta.key).filter(|k| !k.is_empty()).into_iter().chain(meta.constraints.iter().filter(|c| c.kind == crate::table_record::Kind::Unique).map(|c| &c.columns));
-        let same = |c: &Vec<String>| c.iter().all(|c| on.contains(c)) && on.iter().all(|o| c.contains(o));
-        if !on.is_empty() && kept().next().is_some() && !kept().any(same) {
-            let keeps = kept().map(|c| format!("({})", c.join(", "))).collect::<Vec<_>>().join(" or ");
-            return Err(crate::codes::coded("42P10", format!("there is no unique or exclusion constraint matching the ON CONFLICT specification: write ON CONFLICT {keeps}, what {target} keeps unique")));
         }
         let own: &[String] = if on.is_empty() { &meta.key } else { on };
         let mut sets: Vec<Vec<String>> = Some(own.to_vec()).filter(|c| !c.is_empty()).into_iter().collect();
@@ -709,14 +705,14 @@ impl Upsert {
     /// The MERGE this is, for a table of these columns, whose rows `given` names: a row whose `on` columns match one of the
     /// table's updates it (DO UPDATE) or is skipped (DO NOTHING); the others are inserted. The rows are the proposed ones
     /// `merge` shaped once for the table, as a plain INSERT's are, and `excluded` holds them as an INSERT writes them.
-    fn merge(&self, meta: &TableMeta, m: &Merge, given: &[String], on: &[String]) -> Merge {
+    fn merge(&self, meta: &TableMeta, m: &Merge, given: &[String], on: &[String]) -> Result<Merge> {
         // Every column of the table is in `excluded` and the insert: one the rows leave out holds its default (NULL with none),
         // as the rows were shaped. `_deleted` only when the rows give it.
         let columns: Vec<String> = meta.columns().map(|(c, _)| c.to_string()).filter(|c| c != "_deleted" || given.contains(c)).collect();
         let (a, x) = (q(&m.alias), "excluded");
         let names: Vec<String> = columns.iter().map(|c| q(c)).collect();
         let source = format!("(SELECT {} FROM {PROPOSED_TABLE}) AS {x}", names.join(", "));
-        let on_sql = on.iter().map(|c| format!("{a}.{} = {x}.{}", q(c), q(c))).collect::<Vec<_>>().join(" AND ");
+        let on_sql = crate::over::on(on, &|c| Ok(Some(format!("{a}.{}", q(c)))), Some(&|c| Ok(Some(format!("{x}.{}", q(c))))))?.unwrap_or_default();
         let insert = Clause { kind: Kind::NotMatched, when: None, action: Action::Insert(columns.clone(), columns.iter().map(|c| format!("{x}.{}", q(c))).collect()) };
         let mut clauses = vec![];
         if let Some((set, when)) = &self.update {
@@ -730,7 +726,7 @@ impl Upsert {
             }
         }
         clauses.push(insert);
-        Merge { sql: m.sql.clone(), target: m.target.clone(), alias: m.alias.clone(), source, on: on_sql, clauses, semi: false, own: None, upsert: None }
+        Ok(Merge { sql: m.sql.clone(), target: m.target.clone(), alias: m.alias.clone(), source, on: on_sql, clauses, semi: false, own: None, upsert: None })
     }
 }
 
@@ -803,8 +799,9 @@ const NARROWED: usize = 1024;
 pub(crate) fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option<String> {
     use datafusion::arrow::util::display::array_value_to_string;
     let mut each = vec![];
-    for c in on {
-        let column = rows.column_by_name(c)?;
+    // (a UNIQUE's computed column narrows by the column it holds, where it holds one: `over::alone`)
+    for (c, column) in on.iter().filter_map(|c| Some((crate::over::alone(c)?, rows.column_by_name(c)))) {
+        let column = column?;
         let text = match column.data_type() {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => true,
             t if t.is_integer() => false,
@@ -821,9 +818,9 @@ pub(crate) fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option
         if keys.is_empty() {
             return None;
         }
-        each.push(format!("{alias}.{} IN ({})", q(c), keys.into_iter().collect::<Vec<_>>().join(", ")));
+        each.push(format!("{alias}.{} IN ({})", q(&c), keys.into_iter().collect::<Vec<_>>().join(", ")));
     }
-    Some(each.join(" AND "))
+    (!each.is_empty()).then(|| each.join(" AND "))
 }
 
 /// 21000: a DO UPDATE whose rows give a key twice, as Postgres refuses it.
@@ -834,15 +831,16 @@ pub(crate) fn upserts_twice() -> anyhow::Error {
 /// An upsert's `new` rows in the order `proposed` gave them, by their values of `on`, its conflict columns, where a RETURNING answers
 /// them: a program takes each answer for the row it sent at that place, as Django's `bulk_create` takes its objects' keys, and Postgres
 /// answers so. A row whose DO UPDATE changed one of those values comes after them.
-pub(crate) fn as_proposed(new: Vec<RecordBatch>, proposed: &RecordBatch, on: &[String]) -> Result<Vec<RecordBatch>> {
+pub(crate) fn as_proposed(meta: &TableMeta, new: Vec<RecordBatch>, proposed: &RecordBatch, on: &[String]) -> Result<Vec<RecordBatch>> {
     use datafusion::arrow::{array::UInt32Array, compute::{cast, take_record_batch}, row::{RowConverter, SortField}};
     use std::collections::{HashMap, VecDeque};
     if !crate::returning::asked() || new.iter().map(RecordBatch::num_rows).sum::<usize>() < 2 {
         return Ok(new);
     }
     let Some(all) = crate::rules::concat_conformed(&new)? else { return Ok(new) };
+    let (proposed, had) = (crate::over::rows(meta, proposed, on)?, crate::over::rows(meta, &all, on)?); // (a UNIQUE's computed columns too)
     let of = |b: &RecordBatch| on.iter().map(|c| Ok(cast(b.column_by_name(c).with_context(|| format!("{c}?"))?, proposed.column_by_name(c).with_context(|| format!("{c}?"))?.data_type())?)).collect::<Result<Vec<_>>>();
-    let (given, had) = (of(proposed)?, of(&all)?);
+    let (given, had) = (of(&proposed)?, of(&had)?);
     let rows = RowConverter::new(given.iter().map(|c| SortField::new(c.data_type().clone())).collect())?;
     let (given, had) = (rows.convert_columns(&given)?, rows.convert_columns(&had)?);
     let mut places: HashMap<_, VecDeque<usize>> = HashMap::new(); // (several of one value: NULLs, which conflict with nothing)
@@ -950,10 +948,13 @@ impl std::error::Error for Overtaken {}
 #[allow(clippy::too_many_arguments)]
 async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>, closed: bool) -> Result<Value> {
     // (`write::parse` reads the text alone, no lake: a parse made before the lock is the one made under it)
-    let stmt = match parsed {
+    let mut stmt = match parsed {
         Some(stmt) => stmt,
         None => crate::write::parse(sql).context("not an UPDATE, DELETE or MERGE")?,
     };
+    if let Some(told) = crate::write::target_told(lake, &mut stmt, scope) {
+        told.await?;
+    }
     // (a retried job is answered before anything is read: its own change is in, so a DELETE sent again would find no row and
     // say 0, an INSERT meet its own keys, and a table changed since refuse what is done)
     // (by a transaction of its own too, where it waited for a row: `write::by_leader`; its mark is its table's where no client named the job)
@@ -1391,9 +1392,11 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         Some(u) => {
             let given = u.given(meta, &m.target)?; // (its width and conflict columns are checked before its rows are worked out)
             let sets = u.conflicts(meta, &m.target)?;
-            let mut rows = proposed_rows(lake, table, meta, rules, &given, u, upto, scope).await?;
+            let rows = proposed_rows(lake, table, meta, rules, &given, u, upto, scope).await?;
+            let columns: Vec<usize> = (0..rows.num_columns()).collect(); // (theirs: a UNIQUE's computed ones come after them)
+            let mut rows = crate::over::rows(meta, &rows, &sets.concat())?.into_owned();
             let [on] = &sets[..] else {
-                return Ok((vec![], vec![unheld(lake, table, rows, &sets, upto).await?]));
+                return Ok((vec![], vec![unheld(lake, table, rows, &sets, upto).await?.project(&columns)?]));
             };
             conflict = on.clone();
             // (one row of VALUES, an ORM's upsert, can't repeat a key: its rows aren't looked at for one)
@@ -1405,12 +1408,12 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
                 }
                 rows = first_of_each(&rows, &sets)?;
             }
-            built = u.merge(meta, m, &given, on);
+            built = u.merge(meta, m, &given, on)?;
             // (its target read narrowed to the keys it proposes: `narrowed`)
             if let Some(keys) = narrowed(&rows, on, &q(&m.alias)) {
                 built.on = format!("{} AND {keys}", built.on);
             }
-            proposed = Some(rows);
+            proposed = Some(rows.project(&columns)?);
             &built
         }
         None => m,
@@ -1501,7 +1504,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
                 Writes::Row(values) => {
                     let (o, n) = select_as(lake, meta, None, Some(&values), &rest, upto, &a, scope, None).await?;
                     match unseen {
-                        Some(on) => (o, not_unseen(lake, table, n, on, updates, upto).await?),
+                        Some(on) => (o, not_unseen(lake, table, meta, n, on, updates, upto).await?),
                         None => (o, n),
                     }
                 }
@@ -1515,7 +1518,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         Some(rows) => {
             let rows = Arc::new(meta.typed_rows(rows)?); // (a date sent as text is the table's then: `as_proposed` finds its place)
             let (old, new) = PROPOSED.scope(rows.clone(), clauses).await?;
-            Ok((old, as_proposed(new, &rows, &conflict)?))
+            Ok((old, as_proposed(meta, new, &rows, &conflict)?))
         }
         None => clauses.await,
     }
@@ -1799,10 +1802,11 @@ fn news_of(rows: &RecordBatch, cols: &[&str], i: usize, marks: Option<&[std::col
 
 /// The rows an upsert inserts (`rows`, which match no row its writer reads on `on`) but those a row the writer doesn't read holds
 /// the conflict key of: DO NOTHING skips them; DO UPDATE (`updates`) is refused 42501 for one (`merge`'s `unseen`).
-async fn not_unseen(lake: &Lake, table: &str, rows: Vec<RecordBatch>, on: &[String], updates: bool, upto: u64) -> Result<Vec<RecordBatch>> {
+async fn not_unseen(lake: &Lake, table: &str, meta: &TableMeta, rows: Vec<RecordBatch>, on: &[String], updates: bool, upto: u64) -> Result<Vec<RecordBatch>> {
     let mut kept = vec![];
     for b in rows {
-        let held = crate::constraints::held_of(lake, table, &b, on, upto, true).await?;
+        let keyed = crate::over::rows(meta, &b, on)?;
+        let held = crate::constraints::held_of(lake, table, &keyed, on, upto, true).await?;
         if held.true_count() > 0 && updates {
             return Err(crate::codes::coded("42501", format!("a row of {table} you can't read (a filter on its rows in your grant) holds a key these rows give: ON CONFLICT DO UPDATE can't update it")));
         }
@@ -2599,7 +2603,7 @@ mod tests {
         let key = crate::store::table_key("s");
         let mut m = lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap();
         let references = Some(("s".to_string(), vec!["id".to_string()]));
-        m.constraints = vec![Constraint { name: "up".into(), kind: Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, index: false, enforced: false, on: Some(OnViolation::Fail), id: "up1".into(), held: Default::default() }];
+        m.constraints = vec![Constraint { name: "up".into(), kind: Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, index: false, enforced: false, on: Some(OnViolation::Fail), id: "up1".into(), held: Default::default(), over: None }];
         lake.cat.commit(vec![(key.clone(), crate::store::json(&m))], &[]).await.unwrap();
         let meta = Arc::new(lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap());
         let rules = meta.rules().unwrap();
@@ -2749,7 +2753,7 @@ mod tests {
     fn a_conflicts_constraint_is_the_columns_it_is_on() {
         use crate::table_record::{Constraint, Kind};
         let mut k = table(&["id"], &["id", "v", "w"]);
-        let named = |name: &str, kind: Kind, index: bool| Constraint { name: name.into(), kind, columns: vec!["v".into()], references: None, full: false, index, enforced: true, on: None, id: String::new(), held: Default::default() };
+        let named = |name: &str, kind: Kind, index: bool| Constraint { name: name.into(), kind, columns: vec!["v".into()], references: None, full: false, index, enforced: true, on: None, id: String::new(), held: Default::default(), over: None };
         k.constraints = vec![named("One V", Kind::Unique, false), named("v_idx", Kind::Unique, true), named("up", Kind::ForeignKey, false)];
         k.checks = vec![("small".into(), "w < 9".into())];
         let on = |k: &TableMeta, name: &str| {

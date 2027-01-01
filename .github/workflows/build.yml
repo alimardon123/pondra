@@ -624,7 +624,9 @@ jobs:
             "$@"
           }
           profiled=
-          tuned=$PROFILED
+          # (every platform of a release, Windows too: it takes no profile, so it is tuned while its fat LTO holds. By `PROFILED`, false
+          # there, Windows never got its mark, and release.yml refused 0.91.0 after every job was green)
+          tuned=${{ needs.plan.outputs.profiled }}
           if [ "$PROFILED" = true ] && [ "${{ matrix.platform }}" != windows-x64 ]; then # (Windows's has none, ADR-133)
             if [ -f ${{ matrix.target }}.profdata ]; then profiled="tools/pgo/build.sh use ${{ matrix.target }}.profdata"; else tuned=false; echo "::warning::no profile: ${{ matrix.platform }}'s packages are built without one"; fi
           fi
@@ -692,6 +694,11 @@ jobs:
         with:
           name: pondra-npm
           path: dist/pondra-[0-9]*.tgz
+      # (red here, hours before a tag asks: release.yml publishes no plain program. Last, so that the packages are kept and tried)
+      - name: A release's program is tuned
+        if: needs.plan.outputs.profiled == 'true'
+        run: |
+          [ -f dist/tuned-${{ matrix.platform }} ] || { echo "::error::${{ matrix.platform }}'s program is a plain build, and release.yml publishes none: the Build step says what was given up; re-run this job"; exit 1; }
 
   # linux-x64's packages, tried as a user gets them, and its program held to its size and its start: beside the suites, which
   # need the build alone. (As steps of linux-x64's job they took 100 of its 776 s, and everything after it waited, 12-24.)
@@ -859,7 +866,14 @@ jobs:
         uses: ./.github/actions/crate-cache # (the crates below the program, by their content: the action says how)
         with:
           name: unit
-      - run: cargo test --release --lib $CRATES
+      # The compiler of the root crate's tests takes 12 to 14 GB, and the machine has 16: it stopped 3 of 17 runs on 12-27
+      # as they were built ("The runner has received a shutdown signal", or it was lost), no test begun. So it gets 8 GB of swap
+      # more (what the compiler has read and won't soon read again goes there), and the log says what the largest process took.
+      - name: Room for the compiler
+        run: |
+          sudo fallocate -l 8G /mnt/room && sudo chmod 600 /mnt/room && sudo mkswap /mnt/room && sudo swapon /mnt/room
+          free -m
+      - run: /usr/bin/time -f 'The largest process took %M KB' cargo test --release --lib $CRATES
         env:
           CRATES: ${{ needs.plan.outputs.crates }} # (every crate, `-p` each: `plan`)
           PONDRA_SIM_SEEDS: 8 # (the sim's scenarios over 8 seeds, a few seconds: 2,000 a night, sim.yml)

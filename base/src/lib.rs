@@ -80,6 +80,8 @@ pub mod pg_numbers;
 pub mod pg_matches;
 // Postgres's regular expression patterns in the `regex` crate's syntax: `pg_patterns::translated`, wherever a pattern is compiled.
 pub mod pg_patterns;
+// A pattern looked for step by step where it has one way through it, else by the `regex` crate: `pg_matches`' own.
+mod pg_steps;
 // `date_trunc` over every moment and interval Postgres has, decades to millennia too.
 pub mod date_trunc;
 // `date_diff` and `date_sub` in whole microseconds: a part's boundaries between two moments, and its whole ones.
@@ -97,6 +99,7 @@ pub mod languages;
 pub mod dialect;
 pub mod passes;
 pub mod united;
+pub mod unlike;
 pub mod sorts;
 // `x op ANY(list)` and `x op ALL(list)` with Postgres's NULLs.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
