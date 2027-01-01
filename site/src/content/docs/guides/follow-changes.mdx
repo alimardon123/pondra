@@ -97,19 +97,27 @@ with its row as it is now: `upsert`, or `delete` when the group is gone.
 **When to use it:** keep a copy of some totals in another database, or start a job when one of them moves.
 
 ```sql
+-- What was sold
 CREATE TABLE sales (id INT PRIMARY KEY, item VARCHAR, qty INT);
 
+-- Kept as the table changes
 CREATE MATERIALIZED VIEW by_item AS
-SELECT item, sum(qty) AS qty FROM sales GROUP BY item;
+SELECT item, sum(qty) AS qty
+FROM sales
+GROUP BY item;
 
 INSERT INTO sales VALUES (1, 'tea', 2), (2, 'cake', 1);
 
--- Tea sells twice more, and the cake comes back
+-- Tea sells twice more
 INSERT INTO sales VALUES (3, 'tea', 1), (4, 'tea', 4);
+
+-- The cake comes back
 DELETE FROM sales WHERE id = 2;
 
 -- What moved
-SELECT _change_type, item, qty FROM changes(by_item) ORDER BY _version;
+SELECT _change_type, item, qty
+FROM changes(by_item)
+ORDER BY _version;
 ```
 
 ```text
