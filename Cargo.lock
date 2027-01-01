@@ -1528,7 +1528,7 @@ dependencies = [
 [[package]]
 name = "datafusion"
 version = "55.1.0"
-source = "git+https://github.com/alimardon123/pondra?rev=9529b5631811c6053d4365ee2d6e6a21cac55338#9529b5631811c6053d4365ee2d6e6a21cac55338"
+source = "git+https://github.com/alimardon123/pondra?rev=b94e1f48e4eb9dafa1976a472ac7c6a51b5b949c#b94e1f48e4eb9dafa1976a472ac7c6a51b5b949c"
 dependencies = [
  "arrow",
  "arrow-schema",
