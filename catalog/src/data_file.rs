@@ -25,7 +25,7 @@ pub fn text(v: &ScalarValue) -> Option<String> {
 pub struct Version {
     /// What tells it from the file's others: its listing's e-tag (`seen_files::version`).
     pub e_tag: String,
-    /// What the store it is read through was opened with (`ext::Stores::opened`): who may list a file may not be one who may read it.
+    /// What the store it is read through was opened with (`ext::register`): who may list a file may not be one who may read it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub store: String,
 }
