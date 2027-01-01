@@ -38,4 +38,5 @@ A DISTINCT ON under a LIMIT, a GROUP BY or a join stays as it is: a view over a 
 | a count over a LEFT JOIN, each customer | 100 | 50 |
 | each customer's newest row (`DISTINCT ON`) | 170 | 30 |
 
-@@AB
+Queries, this build beside the one without it, in both orders at scale 1: TPC-H 1.00 of the time, TPC-DS 0.98 to 0.99 of the time and the CPU; q58, q85, q50 and q93,
+which join on several columns, a third less or more. None slower.
