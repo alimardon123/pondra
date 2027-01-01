@@ -30,7 +30,9 @@ const PER_PARTITION: usize = 4;
 const LEAST: u64 = 16 << 20;
 
 /// The same where a file's entry or footer says where its row groups start (`by_groups`): a morsel is whole row groups then and none is
-/// empty, so they are finer. (A bucket is asked no more often: a reader asks for each row group's columns by themselves.)
+/// empty, so they are finer. (A bucket is asked no more often: a reader asks for each row group's columns by themselves.) Not where the
+/// rows leave the plan as they are read (`in_order`): each row group of a table made of a sorted file holds as many morsels of it as
+/// fit, on four cores every fourth one, and the finer those are the less a range of its values skips.
 const PER_PARTITION_GROUPS: usize = 16;
 const LEAST_GROUPS: u64 = 4 << 20;
 
@@ -65,9 +67,11 @@ impl PhysicalOptimizerRule for Morsels {
         if !config.execution.enable_file_stream_work_stealing || !config.optimizer.repartition_file_scans || crate::optimize::spread(&plan) {
             return Ok(plan);
         }
+        let mut kept = vec![];
+        in_order(&plan, &mut kept);
         crate::optimize::execs_up(plan, &mut |p| {
             let Some(files) = files(&p) else { return Ok(Transformed::no(p)) };
-            Ok(match finer(files) {
+            Ok(match finer(files, kept.contains(&Arc::as_ptr(&p).cast())) {
                 Some(groups) => Transformed::yes(scan(files, groups)),
                 None => Transformed::no(p),
             })
@@ -78,6 +82,15 @@ impl PhysicalOptimizerRule for Morsels {
     fn name(&self) -> &str { "Morsels" }
 
     fn schema_check(&self) -> bool { true }
+}
+
+/// The scans whose rows leave `plan` in the order they are read, by where each step is: a table or a file made of them is written so.
+fn in_order(plan: &Arc<dyn ExecutionPlan>, scans: &mut Vec<*const ()>) {
+    if files(plan).is_some() {
+        scans.push(Arc::as_ptr(plan).cast());
+    }
+    let keeps = plan.maintains_input_order();
+    plan.children().into_iter().zip(keeps).filter(|(_, keeps)| *keeps).for_each(|(child, _)| in_order(child, scans));
 }
 
 /// The files `p` scans, if it is a scan of files.
@@ -180,8 +193,9 @@ fn joined(pieces: Vec<PartitionedFile>) -> Vec<PartitionedFile> {
 /// share: a scan that keeps its files' order, or whose groups are the plan's partitioning, or a file read with a
 /// selection of its own (a table's deletes), or one too small to be worth it. The files' own source cuts them, as it
 /// cuts DataFusion's own ranges, so a file it reads only from its start stays whole: a compressed CSV or JSON file, a
-/// CSV with newlines in its values, an Arrow stream (each refused its ranges at the read, the 11-10 audit's H2).
-fn finer(files: &FileScanConfig) -> Option<Vec<FileGroup>> {
+/// CSV with newlines in its values, an Arrow stream (each refused its ranges at the read, the 11-10 audit's H2). `kept`: its rows leave
+/// the plan as they are read.
+fn finer(files: &FileScanConfig, kept: bool) -> Option<Vec<FileGroup>> {
     let parts = files.file_groups.len();
     if parts < 2 || files.preserve_order || files.output_partitioning.is_some() || !files.output_ordering.is_empty() {
         return None;
@@ -192,7 +206,8 @@ fn finer(files: &FileScanConfig) -> Option<Vec<FileGroup>> {
         return None;
     }
     let bytes: u64 = all.iter().map(|f| f.effective_size()).sum();
-    let pieces = by_groups(&all, LEAST_GROUPS.max(bytes / (parts * PER_PARTITION_GROUPS) as u64)).filter(|cut| cut.len() >= parts);
+    let whole_groups = || by_groups(&all, LEAST_GROUPS.max(bytes / (parts * PER_PARTITION_GROUPS) as u64));
+    let pieces = (!kept).then(whole_groups).flatten().filter(|cut| cut.len() >= parts);
     let cut = match pieces {
         // (as many as there were, yet each whole row groups: DataFusion's ranges of a file with a row group for each core are a little
         // longer than those, so one of them held two and another none)
@@ -248,6 +263,10 @@ mod tests {
         FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source).with_file_compression_type(compression).with_file_groups(groups.into_iter().map(FileGroup::new).collect()).build()
     }
 
+    fn cut_finer(files: &FileScanConfig) -> Option<Vec<FileGroup>> {
+        finer(files, false)
+    }
+
     /// Each file's ranges, in the order the queue holds them.
     fn ranges(groups: &[FileGroup]) -> Vec<(String, i64, i64)> {
         groups.iter().flat_map(FileGroup::iter).map(|f| {
@@ -262,7 +281,7 @@ mod tests {
         let quarter = (size / 4) as i64;
         let file = PartitionedFile::new("a.parquet", size);
         let groups = (0..4).map(|i| vec![file.clone().with_range(i * quarter, (i + 1) * quarter)]).collect();
-        let cut = finer(&scan(groups)).expect("cut finer");
+        let cut = cut_finer(&scan(groups)).expect("cut finer");
         assert_eq!(cut.len(), 4, "as many partitions as before");
         assert!(cut.iter().all(|g| g.len() == 4), "{:?}", cut.iter().map(FileGroup::len).collect::<Vec<_>>());
         let r = ranges(&cut);
@@ -274,7 +293,7 @@ mod tests {
     #[test]
     fn many_files_are_cut_across_their_ends_and_none_is_lost() {
         let files: Vec<_> = (0..3).map(|i| PartitionedFile::new(format!("f{i}.parquet"), 300 << 20)).collect();
-        let cut = finer(&scan(vec![vec![files[0].clone(), files[1].clone()], vec![files[2].clone()]])).expect("cut finer");
+        let cut = cut_finer(&scan(vec![vec![files[0].clone(), files[1].clone()], vec![files[2].clone()]])).expect("cut finer");
         assert_eq!(cut.len(), 2);
         let r = ranges(&cut);
         assert!(r.len() > 3 && r.len() <= 2 * PER_PARTITION + 3, "{r:?}");
@@ -296,7 +315,7 @@ mod tests {
             // (as DataFusion cuts them: four ranges by their bytes)
             let all = scan(files.iter().map(|(f, _)| vec![f.clone()]).collect());
             let four = all.file_source.repartitioned(4, 0, None, &all).unwrap().unwrap();
-            let cut = finer(&four)?;
+            let cut = cut_finer(&four)?;
             assert_eq!(cut.len(), 4);
             let groups: Vec<usize> = ranges(&cut).iter().map(|(name, from, to)| {
                 let starts = &files.iter().find(|(f, _)| f.object_meta.location.as_ref() == name).unwrap().1;
@@ -310,6 +329,22 @@ mod tests {
         assert_eq!(read(&[file("a", 3 << 20, 9), file("b", 9 << 20, 5)]), Some(vec![2, 2, 2, 2, 1, 1, 1, 1, 1, 1]));
         assert_eq!(read(&[file("a", 1 << 20, 1_000)]).map(|r| (r.len(), r[0])), Some((63, 16)), "sixteen a core at most");
         assert_eq!(read(&[file("a", 1 << 20, 4)]), None, "one piece");
+        // (where its rows leave the plan as they are read: as few pieces as of a file that says nothing)
+        let all = scan(vec![vec![file("a", 20 << 20, 36).0]]);
+        let four = scan(all.file_source.repartitioned(4, 0, None, &all).unwrap().unwrap().file_groups.into_iter().map(FileGroup::into_inner).collect());
+        let pieces = |plan: Arc<dyn ExecutionPlan>| {
+            let mut config = ConfigOptions::default();
+            config.execution.enable_file_stream_work_stealing = true;
+            let mut plan = Morsels.optimize(plan, &config).unwrap();
+            while files(&plan).is_none() {
+                plan = plan.children()[0].clone();
+            }
+            files(&plan).unwrap().file_groups.iter().map(FileGroup::len).sum::<usize>()
+        };
+        let leaf = super::scan(&four, four.file_groups.clone());
+        let limited = |p| Arc::new(datafusion::physical_plan::limit::LocalLimitExec::new(p, 9)) as Arc<dyn ExecutionPlan>;
+        let gathered = |p| Arc::new(datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec::new(p)) as Arc<dyn ExecutionPlan>;
+        assert_eq!([pieces(leaf.clone()), pieces(limited(leaf.clone())), pieces(gathered(limited(leaf)))], [16, 16, 36]);
         // (a group for each core, whose quarters by their bytes are a little longer than the groups: one of those held two, and one none)
         assert_eq!(read(&[file("a", 40 << 20, 4)]), Some(vec![1; 4]), "one each");
         let starts = vec![4, 10 << 20, 20 << 20];
@@ -317,25 +352,25 @@ mod tests {
         let most = read(&[(uneven, starts)]).unwrap();
         assert!(most.len() > 4 && most.iter().all(|n| *n <= 2), "fewer groups than cores: by their bytes, as the rest {most:?}");
         let (whole, (plain, _)) = (file("a", 5 << 19, 90), file("b", 1, 0));
-        let cut = finer(&scan(vec![vec![whole.0], vec![PartitionedFile { object_meta: PartitionedFile::new("b", 300 << 20).object_meta, ..plain }]])).unwrap();
+        let cut = cut_finer(&scan(vec![vec![whole.0], vec![PartitionedFile { object_meta: PartitionedFile::new("b", 300 << 20).object_meta, ..plain }]])).unwrap();
         assert!(ranges(&cut).len() <= 2 * PER_PARTITION + 2, "by their bytes: {:?}", ranges(&cut));
     }
 
     #[test]
     fn small_ordered_or_selected_scans_are_left_as_they_are() {
         let small = (0..4).map(|i| vec![PartitionedFile::new(format!("s{i}.parquet"), 4 << 20)]).collect();
-        assert!(finer(&scan(small)).is_none(), "16 MB in all: no morsel worth an open");
+        assert!(cut_finer(&scan(small)).is_none(), "16 MB in all: no morsel worth an open");
         let one = scan(vec![vec![PartitionedFile::new("a.parquet", 1 << 30)]]);
-        assert!(finer(&one).is_none(), "one partition has no one to share with");
-        let text = |size: u64| finer(&scan_of(Arc::new(CsvSource::new(schema())), FileCompressionType::UNCOMPRESSED, (0..4).map(|i| vec![PartitionedFile::new(format!("t{i}.csv"), size)]).collect()));
+        assert!(cut_finer(&one).is_none(), "one partition has no one to share with");
+        let text = |size: u64| cut_finer(&scan_of(Arc::new(CsvSource::new(schema())), FileCompressionType::UNCOMPRESSED, (0..4).map(|i| vec![PartitionedFile::new(format!("t{i}.csv"), size)]).collect()));
         assert_eq!(text(4 << 20).map(|cut| cut.iter().map(FileGroup::len).sum()), Some(8), "16 MB of text on this machine: 2 MB each");
         assert!(text(2 << 20).is_none());
         let mut ordered = scan(vec![vec![PartitionedFile::new("a.parquet", 1 << 30)], vec![PartitionedFile::new("b.parquet", 1 << 30)]]);
         ordered.preserve_order = true;
-        assert!(finer(&ordered).is_none(), "a scan that keeps its order");
+        assert!(cut_finer(&ordered).is_none(), "a scan that keeps its order");
         let mut selected = PartitionedFile::new("a.parquet", 1 << 30);
         selected.extensions.insert(1u8);
-        let beside = |f: PartitionedFile| finer(&scan(vec![vec![f], vec![PartitionedFile::new("b.parquet", 1 << 30)]]));
+        let beside = |f: PartitionedFile| cut_finer(&scan(vec![vec![f], vec![PartitionedFile::new("b.parquet", 1 << 30)]]));
         assert!(beside(selected.clone()).is_none(), "a file read with its own selection");
         assert!(beside(selected.with_extension(crate::scan::RangesOfRows::default())).is_none(), "and marked");
         assert!(beside(PartitionedFile::new("a.parquet", 1 << 30).with_extension(crate::scan::RangesOfRows::default())).is_some(), "a table's file, marked and nothing else");
@@ -348,10 +383,10 @@ mod tests {
 
     #[test]
     fn files_read_only_from_their_start_stay_whole() {
-        assert!(finer(&scan_of(Arc::new(CsvSource::new(schema())), FileCompressionType::UNCOMPRESSED, three())).is_some(), "a plain CSV is cut");
-        assert!(finer(&scan_of(Arc::new(CsvSource::new(schema())), FileCompressionType::GZIP, three())).is_none(), "a gzipped CSV");
-        assert!(finer(&scan_of(Arc::new(ArrowSource::new_file_source(schema())), FileCompressionType::UNCOMPRESSED, three())).is_some(), "an Arrow file is cut");
-        assert!(finer(&scan_of(Arc::new(ArrowSource::new_stream_file_source(schema())), FileCompressionType::UNCOMPRESSED, three())).is_none(), "an Arrow stream");
+        assert!(cut_finer(&scan_of(Arc::new(CsvSource::new(schema())), FileCompressionType::UNCOMPRESSED, three())).is_some(), "a plain CSV is cut");
+        assert!(cut_finer(&scan_of(Arc::new(CsvSource::new(schema())), FileCompressionType::GZIP, three())).is_none(), "a gzipped CSV");
+        assert!(cut_finer(&scan_of(Arc::new(ArrowSource::new_file_source(schema())), FileCompressionType::UNCOMPRESSED, three())).is_some(), "an Arrow file is cut");
+        assert!(cut_finer(&scan_of(Arc::new(ArrowSource::new_stream_file_source(schema())), FileCompressionType::UNCOMPRESSED, three())).is_none(), "an Arrow stream");
     }
 
     /// A plan over a scan of one file of `rows` rows, `groups` row groups of 30 KB each (0: its entry doesn't say) and a footer to fill
