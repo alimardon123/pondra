@@ -129,21 +129,29 @@ impl Rerun {
     /// What this view is kept from, its query planned as `plan`, where it counts distinct values and is kept from the rows its table gains.
     fn counts(&self, plan: &LogicalPlan) -> Option<Counted> { self.may_count().then(|| Counted::of(peeled(plan))).flatten().filter(|c| c.by == self.keys) }
 
-    /// Whether a run of this view, its query planned as `plan`, adds to the last one's rows (`adds_on`).
-    fn adds_on(&self, plan: &LogicalPlan) -> bool { self.counts(plan).is_some() || self.top != Some(false) && fitting(plan, self.full.is_some(), &self.keys, &self.joins).is_some() }
-
     fn may_count(&self) -> bool { self.counted != Some(false) && self.full.is_none() && self.joins.is_empty() && self.newest.is_none() && self.versions.is_none() }
 }
 
 /// Is `v` a view whose rows a run leaves exactly as of its commit, for the next to add to them what came since (`exact_mark`): one
 /// that counts distinct values (`Rerun::counts`), or keeps first rows (`fitting`)?
 async fn adds_on(lake: &Lake, v: &View, r: &Rerun, now: u64) -> Result<bool> {
-    match (r.counted.or((!r.may_count()).then_some(false)), r.top) {
+    // (first rows are never added to where every table read replaces its rows (`added`), so none is read as of a commit: one that keeps
+    // no past, a GROUP BY view's, can't be once its files hold a later commit's rows)
+    let first = r.top != Some(false) && {
+        let mut grows = false;
+        for t in follows(v) {
+            let meta: Option<TableMeta> = lake.cat.get(&table_key(&t)).await?;
+            grows |= meta.is_none_or(|m| unfollow(&m).is_none()); // (None: another lake's)
+        }
+        grows
+    };
+    match (r.counted.or((!r.may_count()).then_some(false)), r.top.filter(|_| first)) {
         (Some(true), _) | (_, Some(true)) => Ok(true),
-        (Some(false), Some(false)) => Ok(false),
+        (Some(false), _) if !first => Ok(false),
         _ => {
             let ctx = run_session(lake, v, now).await?;
-            Ok(r.adds_on(&crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan()))
+            let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
+            Ok(r.counts(&plan).is_some() || first && fitting(&plan, r.full.is_some(), &r.keys, &r.joins).is_some())
         }
     }
 }
@@ -2349,6 +2357,10 @@ async fn step(lake: &Lake, view: &str, v: &View, most: u64) -> Result<Option<u64
     if !whole(lake, std::slice::from_ref(&v.source), done, false).await? {
         return Ok(None); // (every key worked out again: once)
     }
+    let src: TableMeta = lake.cat.get(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?;
+    if unfollow(&src).is_some() {
+        return Ok(None); // (`added` takes none of its rows: the whole query, once)
+    }
     let others: Vec<String> = follows(v).into_iter().filter(|t| *t != v.source).collect();
     let (mut rows, mut to, mut more) = (0, None, false);
     for (n, s) in lake.segments_after(done).await? {
@@ -2362,16 +2374,19 @@ async fn step(lake: &Lake, view: &str, v: &View, most: u64) -> Result<Option<u64
         rows += s.rows_of(&v.source);
         to = to.or((rows >= most).then_some(n));
     }
-    if to.is_none() || !more {
+    let Some(to) = to.filter(|_| more) else {
         return Ok(None); // (nothing after it: all there is, so that no step finds nothing to do)
-    }
+    };
     if !others.is_empty() {
+        if !whole(lake, &others, to, true).await? {
+            return Ok(None); // (one can't be read as of the step: a GROUP BY view's table, which keeps no past)
+        }
         // (a run of rows that don't only add goes over the whole query: once, not a step at a time)
         let ctx = run_session(lake, v, done).await?;
         let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan();
-        return Ok(to.filter(|_| crate::top::grows_by(&plan, &table_ref(&v.source))));
+        return Ok(Some(to).filter(|_| crate::top::grows_by(&plan, &table_ref(&v.source))));
     }
-    Ok(to)
+    Ok(Some(to))
 }
 
 /// One step of `run`, which ends with the one that reaches commit `goal`: whether this is that one (it alone marks the turn's
