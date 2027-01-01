@@ -5182,6 +5182,37 @@ mod tests {
         .await
     }
 
+    /// A write that takes a row which rows of another table may name isn't checked beside one that names it: each would see the other's table
+    /// as it was. It waits for the lock by itself, and one of the two is refused (invariant 692).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_named_row_isnt_taken_beside_the_row_that_names_it() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| run_sql(&app, &node, sql);
+            run("CREATE TABLE p (id INT PRIMARY KEY, code TEXT UNIQUE)").await.unwrap();
+            run("CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p (id), code TEXT REFERENCES p (code))").await.unwrap();
+            run("INSERT INTO p SELECT n, 'c' || n FROM generate_series(1, 9) g(n)").await.unwrap();
+            for (n, takes) in [
+                "DELETE FROM p WHERE id = 1",
+                "UPDATE p SET id = 20 WHERE id = 2",
+                "UPDATE p SET code = 'other' WHERE id = 3",
+                "INSERT INTO p VALUES (4, 'c4') ON CONFLICT (id) DO UPDATE SET code = 'new'",
+                "BEGIN; DELETE FROM p WHERE id = 5; COMMIT",
+            ].into_iter().enumerate() {
+                let i = n + 1;
+                let (names, more) = (format!("INSERT INTO c VALUES ({i}, {i}, 'c{i}')"), format!("INSERT INTO c VALUES ({}, 9, 'c9')", 100 + i));
+                let said = sent_together(&app, &node, 2, &[&names, takes, &more]).await;
+                let codes: Vec<&str> = said.iter().map(|o| o.as_ref().map_or_else(|e| crate::codes::of(e), |_| "in")).collect();
+                assert!(codes == ["in", "23503", "in"] || codes == ["23503", "in", "in"], "{takes}: {codes:?}");
+                let orphans = run("SELECT count(*) FROM c LEFT JOIN p ON p.id = c.p AND p.code = c.code WHERE p.id IS NULL").await.unwrap();
+                assert_eq!(orphans, "0", "{takes}");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// A write whose client goes away as it waits, or as it is checked beside others, holds up none of them, and lands whole or not at
     /// all (invariant 692).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -26672,7 +26703,7 @@ mod tests {
                 };
                 crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("zone-1".into())), crate::log::placed_as(placed.map(|p| ("t".to_string(), p)), of))
             };
-            let lead = |b: crate::write::ChangeBody| crate::change::run_sent(&app.lake, app.seq.as_ref().expect("the leader's sequencer"), b, &node.scope);
+            let lead = async |b: crate::write::ChangeBody| crate::change::run_sent(&app.lake, app.seq.as_ref().expect("the leader's sequencer"), &b, &node.scope).await;
             let b = sent("UPDATE t SET local = at::TIMESTAMP", "zone-job", None).await;
             assert!(crate::temp::current().is_none(), "the leader's request has no session");
             lead(b).await.unwrap();
