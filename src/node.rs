@@ -21731,7 +21731,7 @@ mod tests {
         crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT i AS n FROM generate_series(1, 1000) g(i)) TO '{}'", file.display()))).await.unwrap();
         let bytes = bytes::Bytes::from(std::fs::read(&file).unwrap());
         std::fs::remove_file(&file).unwrap();
-        let (both, turn) = (Arc::new(tokio::sync::Barrier::new(2)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let (both, turn) = (std::sync::Arc::new(tokio::sync::Barrier::new(2)), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let bucket = move |req: axum::extract::Request| {
             let (bytes, both, turn) = (bytes.clone(), both.clone(), turn.clone());
             async move {
