@@ -25,9 +25,10 @@ Three things beside it:
 - **DECIMAL plus or minus a constant** (`checked.rs`), as `1 - l_discount`: a batch's sums are written in one loop, checked at its end.
 
 - **Sums of one DECIMAL column and constants** (`checked.rs`, and `linear_aggregates.rs` in our copy of DataFusion's optimizer): `sum(x + 5)` beside `sum(x)`
-  is `sum(x) + 5 * count(x)`, and `sum(x * 1.2)` is `sum(x) * 1.2`. DataFusion did so for whole numbers where no constant had been rewritten first, and for a
+  is `sum(x) + 5 * count(x)`, and `sum(x * 1.2)` is `sum(x) * 1.2`. DataFusion does so for two and more sums with constants, of any type, and for a
   DECIMAL counted the rows in the constant's own type, so that `sum(x + 0.5), sum(x + 1.5)` was refused. Only where the column's own sum can't pass 38
   digits however many its rows (its digits and the places the constant adds, 20 at most); each sum keeps the type it had.
+  A plain `sum(x)` counts beside them for a DECIMAL alone: a DOUBLE's last digit, or a BIGINT past its range on the way, would depend on the sums beside it.
 
 ## Measured
 
