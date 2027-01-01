@@ -24,6 +24,8 @@ And in the engine:
 5. **A file whose footer has been read is cut where its row groups start** (`morsels::by_groups`), into pieces of 4 MB and more, sixteen a core at most. A piece
    is then whole row groups and none is empty: cut by its bytes, a file of row groups of 30 MB would be mostly pieces with nothing in them, each opened. A
    file of ours whose entry doesn't say where they start is cut by its bytes, as before, and so is one of fewer such pieces than cores.
+   So is one whose rows leave the plan as they are read: a table made of it, most of all. Its rows are written in the order the cores hand them
+   over, and of ClickBench's `hits`, which is sorted, a table made of finer pieces read 3% more rows for one counter (q37, 14.4 ms to 15.0).
 
 ## Measured
 
