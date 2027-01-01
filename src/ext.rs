@@ -849,7 +849,7 @@ impl Stores {
     }
 }
 
-/// What a store was made with, as the word it goes by where its files' columns are held (`hot::key`): no secret's own text.
+/// What a store was made with, as the word it goes by where what its files hold is kept (`hot::key`, `seen_files.rs`): no secret's own text.
 fn word(made_with: &str) -> String { crate::users::sha256(made_with)[..16].to_string() }
 
 /// The store that `url` is read through, if it is still the one that goes by `opened` (`register`'s word). Each caller's statements
