@@ -19991,6 +19991,26 @@ mod tests {
                 assert_eq!(blooms_in(&lake, &f.path).await, ["id"]);
                 assert!(f.deletes_added.iter().all(|(at, ..)| *at > 0), "no mark left of its coming out of a manifest");
             }
+
+            // (a big table whose replaced files are kept for a day: no round waits for them to go, and it ends)
+            let (a, retain_ms) = (app.clone(), 86_400_000);
+            let app = crate::app::App::new(crate::app::Parts {
+                lake: a.lake.clone(), members: a.members.clone(), log: a.log.clone(), seq: a.seq.clone(), lock: a.lock.clone(), retain_ms,
+                results: a.results.clone(), replica: a.replica.clone(), auth: a.auth.clone(), tables: a.tables.clone(), log_pass: a.log_pass.clone(),
+                merging: a.merging.clone(), folding: a.folding.clone(), turns: a.turns.clone(),
+            });
+            let mut meta = entry_of(&lake, "t").await;
+            let (now, one) = (crate::log::now_ms(), crate::store::DataFile { gone: meta.at, stats: Default::default(), sketch: Default::default(), nulls: None, ..files[0].clone() }); // (as `replaced` keeps one)
+            for i in 0..4200 {
+                let path = format!("t/let-go-{i}.parquet");
+                meta.garbage.push((path.clone(), now));
+                meta.replaced.push(crate::store::DataFile { path, ..one.clone() });
+            }
+            lake.cat.commit(vec![(crate::store::table_key("t"), crate::store::json(&meta))], &[]).await.unwrap();
+            run("CREATE INDEX t_c ON t (c)".into()).await;
+            let out = tokio::time::timeout(std::time::Duration::from_secs(300), app.reindex("t", false)).await.expect("it waits for no file kept longer");
+            assert_eq!(out.unwrap()["rewritten"], 180);
+            assert!(entry_of(&lake, "t").await.replaced.len() >= 4380, "each is named until it goes");
         }
         .await
     }
