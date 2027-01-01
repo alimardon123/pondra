@@ -166,10 +166,14 @@ pub fn split_offsets(md: &ParquetMetaData) -> Vec<u64> {
     if short { starts(md, 32) } else { vec![] }
 }
 
-/// Where a file's row groups start: of more than `most` every second or third and so on, a cut between any two being as good.
+/// Where a file's row groups start, in the order they lie in it (another writer's footer may list them in any): of more than
+/// `most` every second or third and so on, a cut between any two being as good.
 pub fn starts(md: &ParquetMetaData, most: usize) -> Vec<u64> {
-    let groups = md.row_groups();
-    groups.iter().step_by(groups.len().div_ceil(most).max(1)).filter_map(|g| Some(g.columns().first()?.byte_range().0)).collect()
+    let mut at: Vec<u64> = md.row_groups().iter().filter(|g| g.num_columns() > 0).map(crate::file_formats::parquet::start).collect();
+    at.sort_unstable();
+    at.dedup();
+    let every = at.len().div_ceil(most).max(1);
+    at.into_iter().step_by(every).collect()
 }
 
 /// A type whose files keep a range (floats too, from their rows: Parquet leaves NaN out of its own).

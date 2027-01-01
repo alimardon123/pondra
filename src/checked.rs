@@ -999,6 +999,7 @@ impl AggregateUDFImpl for CheckedSum {
             (Some(_), _) => Ok(None),
             (None, Expr::Literal(ScalarValue::Decimal128(Some(v), ..), _)) if v.unsigned_abs() < 10u128.pow(18) => Ok(of_its_sum(agg, arg, op, lit, arg_is_left)),
             (None, Expr::Literal(ScalarValue::Decimal128(..), _)) => Ok(None),
+            (None, Expr::Literal(l, _)) if matches!(l.data_type(), DataType::Interval(_) | DataType::Duration(_)) => Ok(None), // (a count times it has no type)
             _ => self.sum.inner().simplify_expr_op_literal(agg, arg, op, lit, arg_is_left),
         }
     }
@@ -1470,6 +1471,11 @@ pub(crate) mod tests {
             (format!("SELECT x - 1, i - 1, k * 3 FROM {big}"), "9223372036854775806,2147483646,3"),
             ("SELECT CASE WHEN k > 1 THEN 9223372036854775807 + 1 ELSE 0 END FROM (VALUES (1)) v(k)".to_string(), "0"),
             ("SELECT 1 + 2, sum(x), sum(x + 1) FROM (VALUES (1), (2)) v(x)".to_string(), "3,3,5"),
+            // (a sum is what it is by itself, whatever sums are beside it: not one made of theirs that passes a BIGINT on its way, adds
+            // up to another last digit or multiplies an interval by an interval)
+            ("SELECT sum(x), sum(x + 6000000000000000000) FROM (VALUES (-4500000000000000000), (-4500000000000000000)) v(x)".to_string(), "-9000000000000000000,3000000000000000000"),
+            ("SELECT sum(d) > 0, sum(d + CAST(0.1 AS DOUBLE)) FROM (VALUES (CAST(0.1 AS DOUBLE)), (0.2), (0.3)) v(d)".to_string(), "true,0.9000000000000001"),
+            ("SELECT sum(i) = INTERVAL '3 hours', sum(i + INTERVAL '1 day') = INTERVAL '2 days 3 hours', sum(i + INTERVAL '2 days') = INTERVAL '4 days 3 hours' FROM (VALUES (INTERVAL '1 hour'), (INTERVAL '2 hours')) v(i)".to_string(), "true,true,true"),
             ("SELECT sum(d + 0.5), sum(d + 1.5) FROM (VALUES (CAST(10.50 AS DECIMAL(15, 2))), (2.25)) v(d)".to_string(), "13.75,15.75"),
             ("SELECT sum(DISTINCT x), count(DISTINCT k) FROM (VALUES (1, 1), (1, 2), (2, 2)) v(x, k)".to_string(), "3,2"),
             // (a sum past BIGINT's range on its way that ends in it answers, in any order: only the answer is checked)
