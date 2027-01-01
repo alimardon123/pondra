@@ -330,8 +330,11 @@ mod tests {
         assert_eq!(read(&[file("a", 1 << 20, 1_000)]).map(|r| (r.len(), r[0])), Some((63, 16)), "sixteen a core at most");
         assert_eq!(read(&[file("a", 1 << 20, 4)]), None, "one piece");
         // (where its rows leave the plan as they are read: as few pieces as of a file that says nothing)
-        let all = scan(vec![vec![file("a", 20 << 20, 36).0]]);
-        let four = scan(all.file_source.repartitioned(4, 0, None, &all).unwrap().unwrap().file_groups.into_iter().map(FileGroup::into_inner).collect());
+        let leaf = |file: PartitionedFile| {
+            let all = scan(vec![vec![file]]);
+            super::scan(&all, all.file_source.repartitioned(4, 0, None, &all).unwrap().unwrap().file_groups)
+        };
+        let (says, silent) = (leaf(file("a", 20 << 20, 36).0), leaf(PartitionedFile { extensions: Default::default(), ..file("a", 20 << 20, 36).0 }));
         let pieces = |plan: Arc<dyn ExecutionPlan>| {
             let mut config = ConfigOptions::default();
             config.execution.enable_file_stream_work_stealing = true;
@@ -341,10 +344,11 @@ mod tests {
             }
             files(&plan).unwrap().file_groups.iter().map(FileGroup::len).sum::<usize>()
         };
-        let leaf = super::scan(&four, four.file_groups.clone());
         let limited = |p| Arc::new(datafusion::physical_plan::limit::LocalLimitExec::new(p, 9)) as Arc<dyn ExecutionPlan>;
         let gathered = |p| Arc::new(datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec::new(p)) as Arc<dyn ExecutionPlan>;
-        assert_eq!([pieces(leaf.clone()), pieces(limited(leaf.clone())), pieces(gathered(limited(leaf)))], [16, 16, 36]);
+        let few = pieces(gathered(silent));
+        assert!(few < 20, "{few}");
+        assert_eq!([pieces(says.clone()), pieces(limited(says.clone())), pieces(gathered(limited(says)))], [few, few, 36]);
         // (a group for each core, whose quarters by their bytes are a little longer than the groups: one of those held two, and one none)
         assert_eq!(read(&[file("a", 40 << 20, 4)]), Some(vec![1; 4]), "one each");
         let starts = vec![4, 10 << 20, 20 << 20];
