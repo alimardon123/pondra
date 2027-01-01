@@ -36,6 +36,7 @@ These were wrong in 0.90.6 and are right in 0.91.1:
 - **A condition could fail on a row that was deleted** or changed since: `WHERE a::INT = 5` on a text that is gone.
 - **A statement nested thousands of levels deep** is refused, where it could stop the node.
 - **`pondra sql --dir lake "…"` beside a server** now and then waited for ever before it sent its statement.
+- **PySpark's `df.write.mode("overwrite").insertInto("t")`** added to the table's rows. It replaces them now. An overwrite by partition (`partitionOverwriteMode` set to `dynamic`) took every partition away, and is refused.
 - **What `pondra apply` keeps of a project** can no longer be read by any signed-in user.
 
 ### Faults we know of
