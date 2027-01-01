@@ -512,7 +512,75 @@ def writes(con):
         pass
     checks["insertInto(overwrite=True) of a frame that reads the table keeps the rows it read, and in a transaction rolls back with it"] = \
         self_read == [2, 3] and inside == [3] and ids() == [2, 3]
+    checks.update(overwrites(con))
     return checks
+
+
+def overwrites(con):
+    """What an overwrite from PySpark leaves of a table of two days: PySpark 4.0.1's rows, or a refusal that leaves every row, never
+    other rows in silence (the 2027-01-01 audit's H1: `mode("overwrite").insertInto` added, and `dynamic` emptied the other days)."""
+    from pondra.spark import SparkSession, functions as F
+    spark, by = SparkSession(con), "spark.sql.sources.partitionOverwriteMode"
+    days = spark.createDataFrame([(1, "a"), (2, "a"), (3, "b")], "id int, day string")
+    new = spark.createDataFrame([(9, "b")], "id int, day string")
+    added, replaced, kept = [1, 2, 3, 9], [9], [1, 2, 9]
+
+    def left(write, parts=("day",), setting=None):
+        """The ids after a write over the three rows; with "refused" before them where it was."""
+        days.write.mode("overwrite").partitionBy(*parts).saveAsTable("w_days")
+        if setting:
+            spark.conf.set(by, setting)
+        try:
+            write(new.write)
+            said = []
+        except NotImplementedError:
+            said = ["refused"]
+        finally:
+            spark.conf.unset(by)
+        return said + sorted(r.id for r in spark.table("w_days").collect())
+
+    refused = ["refused", 1, 2, 3]
+    into = lambda w: w.mode("overwrite").insertInto("w_days")
+    folder = tempfile.mkdtemp(prefix="pondra-overwrites-")
+
+    def files(**setting):
+        """The ids in a folder of two days after one day is written over it."""
+        days.write.mode("overwrite").partitionBy("day").parquet(folder + "/f")
+        for value in setting.values():
+            spark.conf.set(by, value)
+        try:
+            new.write.mode("overwrite").partitionBy("day").parquet(folder + "/f")
+            said = []
+        except NotImplementedError:
+            said = ["refused"]
+        finally:
+            spark.conf.unset(by)
+        return said + sorted(r.id for r in spark.read.parquet(folder + "/f").collect())
+
+    try:
+        return {
+            'insertInto goes by the mode: overwrite replaces, the others add, and its own overwrite= wins': [
+                left(into), left(lambda w: w.insertInto("w_days")), left(lambda w: w.mode("ignore").insertInto("w_days")),
+                left(lambda w: w.insertInto("w_days", True)), left(lambda w: w.mode("overwrite").insertInto("w_days", overwrite=False))]
+                == [replaced, added, added, replaced, added],
+            "an overwrite by partition is refused with every row left, as a setting and as an option; static, an append and a table of no partitions go on": [
+                left(into, setting="dynamic"), left(lambda w: into(w.option("partitionOverwriteMode", "dynamic"))),
+                left(lambda w: w.format("delta").mode("overwrite").saveAsTable("w_days"), setting="dynamic"),
+                left(lambda w: into(w.option("partitionOverwriteMode", "static")), setting="dynamic"),
+                left(lambda w: w.insertInto("w_days"), setting="dynamic"), left(into, parts=(), setting="dynamic"),
+                left(lambda w: w.mode("overwrite").saveAsTable("w_days"), setting="dynamic")]
+                == [refused, refused, refused, replaced, added, replaced, replaced],
+            "files by partition too": [files(), files(setting="dynamic")] == [replaced, refused],
+            "replaceWhere replaces the rows it holds for; an insertInto with it, and Delta's txnAppId, are refused": [
+                left(lambda w: w.mode("overwrite").option("replaceWhere", "day = 'b'").saveAsTable("w_days")),
+                left(lambda w: into(w.option("replaceWhere", "day = 'b'"))),
+                left(lambda w: w.mode("append").option("txnAppId", "nightly").option("txnVersion", 1).saveAsTable("w_days"))]
+                == [kept, refused, refused],
+            "writeTo(…).overwrite(condition) is the way round it names": left(lambda w: new.writeTo("w_days").overwrite(F.col("day") == "b"), setting="dynamic") == kept,
+        }
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+        con.sql("DROP TABLE IF EXISTS w_days")
 
 
 # ---------------------------------------------------------------- 5. one name, one meaning

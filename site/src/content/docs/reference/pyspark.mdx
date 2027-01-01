@@ -973,7 +973,9 @@ print(o.select("id", "qty").orderBy(F.asc("qty"), F.desc("id")).collect())
 | `df.writeTo(name).create()`, `.replace()`, `.createOrReplace()` | a table made, or made anew. Before it: `partitionedBy(cols)`, `clusterBy(cols)` and `tableProperty(name, value)`, a table option |
 | `df.writeTo(name).append()` | adds the rows, by column name in any letter case |
 | `df.writeTo(name).overwrite(condition)` | puts the rows in place of those the condition holds for, in one commit. A row outside the condition is refused. `overwritePartitions()` raises `NotImplementedError` |
-| `insertInto(name, overwrite=False)` | adds the rows to a lake table. `overwrite=True` replaces them in one commit, the table kept: one that fails leaves the rows as they were. Into a keyed table a key it holds is refused (`23505`), as `INSERT` is |
+| `insertInto(name, overwrite=None)` | adds the rows to a lake table, by place. `overwrite=True`, or `mode("overwrite")` before it, replaces the table's rows in one commit, the table kept: one that fails leaves the rows as they were. Into a keyed table a key it holds is refused (`23505`), as `INSERT` is |
+| `option("replaceWhere", condition)` | with `mode("overwrite").saveAsTable(name)`, as Delta's: only the rows the condition holds for are replaced, as `writeTo(name).overwrite(condition)` does |
+| `spark.sql.sources.partitionOverwriteMode` | `static`, the default, replaces every row. With `dynamic` an overwrite of a partitioned table raises `NotImplementedError`, and so do files written with `partitionBy`: say which rows go with `writeTo(name).overwrite(condition)` |
 | `save(path)` | the files, or a Delta table, in a folder, in the format set |
 | `parquet(path)`, `csv(path)`, `json(path)`, `delta(path)` | the same, by format |
 

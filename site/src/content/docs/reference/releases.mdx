@@ -20,6 +20,10 @@ What follows is what you may have to change when you come from 0.90.
   ([Let old rows expire](/pondra/guides/expire/#what-happens-to-views)).
 - **`format()` counts on from a named argument.** After `%2$s`, a plain `%s` takes the third value, as in Postgres. It took
   the next one that no plain mark had taken.
+- **PySpark's `df.write.mode("overwrite").insertInto("t")` replaces the table's rows**, as in PySpark. It added to them.
+  With `spark.sql.sources.partitionOverwriteMode` set to `dynamic`, an overwrite by partition is refused, where it took
+  every partition away. `option("replaceWhere", …)` with `saveAsTable` replaces only the rows it names, where it replaced
+  them all ([Writers](/pondra/reference/pyspark/#writers)).
 - **Rows appended with a name the table lacks are refused** (`42703`), and nothing of the batch is written. 0.90 left
   the value out in silence. A feed that sends more than its table keeps says so with `ignore_unknown=true`, as
   [Append rows](/pondra/guides/append/#rows-with-more-names-than-the-table-has) shows.
