@@ -28237,6 +28237,7 @@ mod tests {
                 ("CREATE OR REPLACE VIEW w AS SELECT id + 10 AS id FROM a", "SELECT id FROM x", Some("1"), Some("11")),
                 ("DROP VIEW x", "SELECT id FROM x", Some("1"), None),
                 ("DROP VIEW x, w", "SELECT id FROM w", Some("1"), None),
+                ("DROP VIEW w, x", "SELECT id FROM x", Some("1"), None), // (the one that reads the other goes first)
                 ("ALTER VIEW w RENAME TO w2", "SELECT id FROM w2", None, Some("1")),
                 ("CREATE TYPE size AS ENUM ('s', 'm')", "SELECT 'm'::size", None, Some("m")),
                 ("ALTER TYPE mood ADD VALUE 'ok'", "SELECT 'ok'::mood", None, Some("ok")),

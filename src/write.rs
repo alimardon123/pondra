@@ -5809,11 +5809,11 @@ pub(crate) async fn ddl_door(lake: &Lake, d: &mut crate::ddl::Ddl, by: &crate::a
     crate::constraints::named_here(lake, d).await // (a plain CHECK given no name: an AddCheck any leader reads)
 }
 
-/// The views of a `DROP VIEW a, b` in the order they go, and its refusal before the first goes: each is a commit of its own, where
-/// Postgres drops all of a list or none. Refused: one that isn't there, and one that something outside the list reads. (Not of a
+/// The views of a `DROP VIEW a, b` in the order they go (`txn::drafted` carries them out as one, where all are plain views), and its
+/// refusal before the first goes: a materialized view's drop is a commit of its own, where Postgres drops all of a list or none. Refused: one that isn't there, and one that something outside the list reads. (Not of a
 /// job its client named: sent again, the views it dropped the first time are gone, as its marks say.) A node that follows its
 /// leader looks again once it has what the leader committed.
-async fn views_together(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>) -> Result<Vec<crate::ddl::Ddl>> {
+pub(crate) async fn views_together(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>) -> Result<Vec<crate::ddl::Ddl>> {
     if ddls.len() < 2 || !ddls.iter().all(|d| matches!(d, crate::ddl::Ddl::DropView { .. })) {
         return Ok(ddls);
     }
