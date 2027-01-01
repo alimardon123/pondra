@@ -22,7 +22,7 @@ pub(crate) fn version(o: &ObjectMeta, asked: i64) -> Option<&str> {
 }
 
 /// What the last statements' tables of files were found to be, by the table's name (`ext_names::name`: its paths, format and
-/// options) and the stores it is read through (`ext::Stores::opened`), each with the listing it was found from. Charged to the lake.
+/// options) and the stores it is read through (`ext::register`), each with the listing it was found from. Charged to the lake.
 pub struct Kept(Mutex<ByteLru<String, (Vec<ObjectMeta>, Arc<Table>)>>);
 
 impl Kept {
