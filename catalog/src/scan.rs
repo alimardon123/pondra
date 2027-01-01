@@ -357,10 +357,11 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
 }
 
 /// `read`'s files as a table that a plan scans itself, with no query of their own; None: their rows take more than a scan
-/// (deleted rows, row ids). The scan has `schema`'s columns, its partition's last.
+/// (deleted rows, row ids), or its columns go by their ids, which the scan's then carry and `schema`'s don't (Iceberg's). The scan
+/// has `schema`'s columns, its partition's last.
 pub fn plain(files: &[&crate::data_file::DataFile], schema: &SchemaRef, table: Option<&Table>, cuts: Option<&Ranges>) -> Result<Option<Files>> {
     let deletes = files.iter().any(|f| f.outside.as_ref().is_some_and(|o| !o.deletes.is_empty()));
-    if deletes || schema.fields().iter().any(|f| lineage(f, table).is_some()) {
+    if deletes || table.is_some_and(|t| schema.fields().iter().any(|f| t.field_ids.contains_key(f.name()))) {
         return Ok(None);
     }
     laid(files, schema, table, vec![(None, None); files.len()], cuts).map(Some)

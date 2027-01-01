@@ -16,11 +16,12 @@ of it named three things done for each statement, whatever it asks:
 ## Decision
 
 1. **Files with no deleted rows are scanned in the statement's own plan** (`scan::plain`, `query::Pruned::outside`), as a table's own files are. A table with rows
-   deleted by position or by value, or with Iceberg's row ids asked for, is still a query of its own: its rows take more than a scan.
+   deleted by position or by value is still a query of its own, since its rows take more than a scan, and so is one whose columns go by their ids (Iceberg's).
 2. **What a table of files was found to be is kept while its files are the same** (`seen_files.rs`): by the table's name (its paths, format and options) with the
    listing it was found from. The next statement lists the files as before, and takes what is kept only where each file's name, size, time and e-tag are
-   as they were. A file with no e-tag, or one changed less than two seconds before, isn't kept: a file system's clock goes by steps, so another write could leave
-   the same time. 32 MB at most, charged to the lake's memory and given back when the node needs it.
+   as they were. A file with no e-tag, or one changed less than two seconds before it was listed, isn't kept: a file system's clock goes by steps, so another
+   write could leave the same time. Nor is a table whose statement writes types out (`columns`, `hive_types`, `types`) in a session with settings of its own: a
+   TIMESTAMPTZ is in its time zone. 32 MB at most, charged to the lake's memory and given back when the node needs it.
 3. **A session's clones share its functions** (our copy of the `datafusion` crate, `session_state.rs`): a map is copied when a clone adds or drops a function.
 
 ## Measured

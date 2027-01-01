@@ -1887,6 +1887,14 @@ mod tests {
         // (a table over files, its columns declared; a caller's own types of the same file are another table)
         let typed = |t: &str| run(format!("SELECT arrow_typeof(a) FROM read_csv('{at}/c.csv', types => {{'a': '{t}'}})"));
         assert_eq!((typed("DOUBLE").await, typed("VARCHAR").await, typed("DOUBLE").await), ("Float64".to_string(), "Utf8View".to_string(), "Float64".to_string()));
+        // (and a type is read by its caller's settings: midnight in one session isn't midnight in another, whichever asks first)
+        std::fs::write(dir.join("d.csv"), "t\n2024-01-01 00:00:00\n").unwrap();
+        settle("d.csv");
+        in_session(&app, "east", "SET TIME ZONE 'Asia/Karachi'").await.unwrap();
+        let midnight = format!("SELECT extract(epoch FROM t)::BIGINT FROM read_csv('{at}/d.csv', columns => {{'t': 'TIMESTAMPTZ'}})");
+        for (session, second) in [("east", "1704049200"), ("plain", "1704067200"), ("east", "1704049200"), ("plain", "1704067200")] {
+            assert_eq!(crate::ext::scope(true, in_session_rows(&app, session, &midnight)).await.unwrap(), second, "{session}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

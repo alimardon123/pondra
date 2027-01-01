@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex};
 /// web server's by whole seconds.
 const STILL_MS: i64 = 2_000;
 
+/// The bytes kept at most, of all tables together.
+const MOST: usize = 32 << 20;
+
 /// What the last statements' tables of files were found to be, by the table's name (`ext_names::name`: its paths, format and
 /// options), each with the listing it was found from. Charged to the lake.
 pub struct Kept(Mutex<ByteLru<String, (Vec<ObjectMeta>, Arc<Table>)>>);
@@ -23,21 +26,25 @@ impl Kept {
         kept.map(|t| (*t).clone()) // (copied past the lock)
     }
 
-    /// Keeps `table`, found from the files `listed` just before, unless one of them may change with nothing to tell it by.
-    pub(crate) fn put(&self, name: String, listed: Vec<ObjectMeta>, table: &Table) {
-        let still = crate::clock::wall_ms() as i64 - STILL_MS;
-        if listed.is_empty() || listed.iter().any(|o| o.e_tag.is_none() || o.last_modified.timestamp_millis() > still) {
+    /// Keeps `table`, found from the files `listed` at `asked` (`wall_ms`), unless one of them may have changed since with nothing
+    /// to tell it by, or it is past the bound: a folder of some thousands of files is found anew by each statement.
+    pub(crate) fn put(&self, name: String, listed: Vec<ObjectMeta>, asked: i64, table: &Table) {
+        let bytes = 2 * name.len() + 100 * table.0.len() + listed.iter().zip(&table.1).map(|(o, f)| size_of::<ObjectMeta>() + o.location.as_ref().len() + bytes(f)).sum::<usize>();
+        let unsure = |o: &ObjectMeta| o.e_tag.is_none() || o.last_modified.timestamp_millis() > asked - STILL_MS;
+        if listed.is_empty() || bytes > MOST || listed.iter().any(unsure) {
             return;
         }
-        let bytes = 2 * name.len() + 100 * table.0.len() + listed.iter().zip(&table.1).map(|(o, f)| size_of::<ObjectMeta>() + o.location.as_ref().len() + bytes(f)).sum::<usize>();
-        let gone = self.0.lock().unwrap().put(name, (listed, Arc::new(table.clone())), bytes);
-        drop(gone); // (past the lock)
+        let value = (listed, Arc::new(table.clone()));
+        let gone = self.0.lock().unwrap().put(name, value, bytes);
+        drop(gone); // (copied and let go past the lock)
     }
 }
 
 /// What a file's entry holds, about: a few hundred bytes, and a hundred or two a column of it.
 fn bytes(f: &DataFile) -> usize {
-    let texts: usize = f.stats.values().map(|(a, b)| a.len() + b.len()).sum();
+    let stats: usize = f.stats.values().map(|(a, b)| a.len() + b.len()).sum();
+    let outside = f.outside.iter().map(|o| o.values.iter().map(|(k, v)| 48 + k.len() + v.as_ref().map_or(0, String::len)).sum::<usize>() + o.columns.iter().map(|c| 24 + c.len()).sum::<usize>());
+    let texts = stats + outside.sum::<usize>();
     size_of::<DataFile>() + f.path.len() + f.part.len() + 8 * f.split_offsets.len() + texts + 160 * (f.stats.len() + f.sizes.len() + f.bounds.len())
 }
 
@@ -45,7 +52,7 @@ impl crate::lake_state::LakeState for Kept {
     const NAME: &'static str = "seen_files";
     const ABOUT: &'static str = "what its statements found the files they name to be: columns, rows and ranges, by path";
 
-    fn make() -> Self { Kept(Mutex::new(ByteLru::new(32 << 20))) }
+    fn make() -> Self { Kept(Mutex::new(ByteLru::new(MOST))) }
 
     fn cache(self: Arc<Self>) -> Option<Arc<dyn Charged>> { Some(self) }
 }
@@ -80,7 +87,8 @@ mod tests {
         };
         let table = |n: usize| -> Table { (vec![("a".into(), "BIGINT".into())], vec![DataFile::default(); n], crate::ext_spec::Spec { urls: vec!["mem://m/".into()], format: "parquet".into(), options: Default::default() }) };
         let (kept, a, b) = (Kept::make(), object("a", 1, 9, Some("x")), object("b", 1, 9, Some("y")));
-        kept.put("t".into(), vec![a.clone(), b.clone()], &table(2));
+        let now = crate::clock::wall_ms() as i64;
+        kept.put("t".into(), vec![a.clone(), b.clone()], now, &table(2));
         assert_eq!(kept.of("t", &found(&[a.clone(), b.clone()])).map(|t| t.1.len()), Some(2));
         assert!(kept.held() > 0);
         let other = [ObjectMeta { size: 2, ..b.clone() }, ObjectMeta { e_tag: Some("z".into()), ..b.clone() }, ObjectMeta { e_tag: None, ..b.clone() }, object("b", 1, 8, Some("y")), object("c", 1, 9, Some("y"))];
@@ -91,9 +99,15 @@ mod tests {
             assert!(kept.of("t", &found(&listing)).is_none(), "{listing:?}");
         }
         assert!(kept.of("u", &found(&[a.clone(), b.clone()])).is_none(), "another name");
-        for (name, unsure) in [("untagged", object("a", 1, 9, None)), ("new", object("a", 1, 0, Some("x")))] {
-            kept.put(name.into(), vec![unsure.clone()], &table(1));
+        // (listed a second after it was written, and read for eight: it may have changed meanwhile)
+        for (name, unsure, asked) in [("untagged", object("a", 1, 9, None), now), ("new", object("a", 1, 0, Some("x")), now), ("slow", a.clone(), now - 8_000)] {
+            kept.put(name.into(), vec![unsure.clone()], asked, &table(1));
             assert!(kept.of(name, &found(&[unsure])).is_none(), "{name}");
         }
+        // (past the bound: nothing of it is kept, and what was stays)
+        let wide = DataFile { path: "x".repeat(MOST), ..Default::default() };
+        let (columns, _, spec) = table(1);
+        kept.put("big".into(), vec![a.clone()], now, &(columns, vec![wide], spec));
+        assert!(kept.of("big", &found(&[a.clone()])).is_none() && kept.of("t", &found(&[a, b])).is_some());
     }
 }

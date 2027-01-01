@@ -689,17 +689,19 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
     for u in &spec.urls {
         register(lake, u, scope).await?;
     }
-    let undeclared = !spec.options.contains_key("columns");
+    let (undeclared, asked) = (!spec.options.contains_key("columns"), crate::clock::wall_ms() as i64);
     let found = crate::ext_names::listed(&state, spec, &lake_places(lake), |u| undeclared.then(|| crate::codes::coded("42P01", format!("no file matches {}", shown(lake, u))))).await?;
-    // (an extension's format may read the same bytes another way from its next version on)
-    let kept = (state.config().get_extension::<crate::ext_names::Formats>().is_none()).then(|| lake.state::<crate::seen_files::Kept>()).transpose()?;
+    // (an extension's format may read the same bytes another way from its next version on; and a type written out is read by the
+    // caller's settings: a TIMESTAMPTZ is in its time zone)
+    let typed = ["columns", "hive_types", "types"].iter().any(|o| spec.options.contains_key(*o)) && (crate::set::any() || crate::set::zone().is_some());
+    let kept = (!typed && state.config().get_extension::<crate::ext_names::Formats>().is_none()).then(|| lake.state::<crate::seen_files::Kept>()).transpose()?;
     let name = crate::ext_names::name(spec);
     let (columns, files, settled) = match kept.as_ref().and_then(|k| k.of(&name, &found)) {
         Some(table) => table,
         None => {
             let listed = found.iter().map(|f| f.object.clone()).collect();
             let table = found_to_be(&state, spec, found).await?;
-            kept.inspect(|k| k.put(name, listed, &table));
+            kept.inspect(|k| k.put(name, listed, asked, &table));
             table
         }
     };
