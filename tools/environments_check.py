@@ -1194,8 +1194,10 @@ def sealed_later_check(bin, work, port, root):
         dev.stop()
         prod.q("DROP DATABASE kdev PURGE")
         released = until(lambda: rows(prod, "SELECT branches FROM pondra.databases WHERE name = 'kprod'") == [(0,)], 30)
-        checks["a branch whose key was kept in the clear (no shared master key) has it sealed when its own leader starts with one, and REFRESH and DROP still go by it"] = \
-            clear and sealed is True and refreshed and released is True
+        checks["a branch made with no shared master key keeps its key in the clear"] = clear
+        checks["…it is sealed when the branch's own leader starts with one"] = sealed is True
+        checks["…REFRESH still goes by it"] = refreshed
+        checks["…and so does DROP"] = released is True
         return checks
     finally:
         dev.stop()
