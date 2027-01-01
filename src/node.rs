@@ -5191,7 +5191,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| run_sql(&app, &node, sql);
             run("CREATE TABLE p (id INT PRIMARY KEY, code TEXT UNIQUE)").await.unwrap();
-            run("CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p (id), code TEXT REFERENCES p (code))").await.unwrap();
+            run("CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p (id), code TEXT REFERENCES p (code), n INT UNIQUE)").await.unwrap();
             run("INSERT INTO p SELECT n, 'c' || n FROM generate_series(1, 9) g(n)").await.unwrap();
             for (n, takes) in [
                 "DELETE FROM p WHERE id = 1",
@@ -5201,8 +5201,14 @@ mod tests {
                 "BEGIN; DELETE FROM p WHERE id = 5; COMMIT",
             ].into_iter().enumerate() {
                 let i = n + 1;
-                let (names, more) = (format!("INSERT INTO c VALUES ({i}, {i}, 'c{i}')"), format!("INSERT INTO c VALUES ({}, 9, 'c9')", 100 + i));
-                let said = sent_together(&app, &node, 2, &[&names, takes, &more]).await;
+                let (names, more) = (format!("INSERT INTO c VALUES ({i}, {i}, 'c{i}', {i})"), format!("INSERT INTO c VALUES ({0}, 9, 'c9', {0})", 100 + i));
+                let one = app.lock.lock().await;
+                let let_go = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await; // (each waits for the lock by then, or for the other's row)
+                    drop(one);
+                };
+                let sqls = [names.as_str(), takes, more.as_str()];
+                let said = futures::join!(let_go, futures::future::join_all(sqls.iter().map(|sql| run_sql(&app, &node, sql)))).1;
                 let codes: Vec<&str> = said.iter().map(|o| o.as_ref().map_or_else(|e| crate::codes::of(e), |_| "in")).collect();
                 assert!(codes == ["in", "23503", "in"] || codes == ["23503", "in", "in"], "{takes}: {codes:?}");
                 let orphans = run("SELECT count(*) FROM c LEFT JOIN p ON p.id = c.p AND p.code = c.code WHERE p.id IS NULL").await.unwrap();

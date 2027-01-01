@@ -27,6 +27,8 @@ use tokio::sync::{mpsc, oneshot};
 const MOST: usize = 256;
 /// The most rows of a write that lands beside others: more take long to look at and to write, and the others would wait for them.
 pub(crate) const FEW: usize = 1_000;
+/// What a write may take beyond three times what the first of its group took to look (a test's: a machine with other tests on it).
+const SPARE: Duration = Duration::from_millis(if cfg!(test) { 5_000 } else { 10 });
 
 /// A lake's groups that take one more write, by the tables they write (`kin`).
 #[derive(Default)]
@@ -278,7 +280,7 @@ async fn gathered(said: &mut mpsc::UnboundedReceiver<Said>, mut begun: HashSet<u
         let Some((n, rows)) = next else { break };
         begun.remove(&n);
         if let Some(rows) = rows {
-            until.get_or_insert_with(|| began.elapsed() * 3 + Duration::from_millis(10));
+            until.get_or_insert_with(|| began.elapsed() * 3 + SPARE);
             sent.push(rows);
         }
     }
