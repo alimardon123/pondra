@@ -19,10 +19,10 @@
 //!    (`--ack durable`) or is held by the followers (`--ack replicated`), so nothing waits on the
 //!    bucket here;
 //! 5. then the HTTP and Flight doors close (`close_door`, from `Held::stop`): an answer still being written goes
-//!    out whole, for at most what is left of `PONDRA_DRAIN_SECS` (and at least 250 ms, for the last
-//!    bytes hyper holds, once it took a connection), and the streams that never end by themselves (a
+//!    out whole, for at most what is left of `PONDRA_DRAIN_SECS`, and the streams that never end by themselves (a
 //!    commit feed, a watch, a live query) end there, their clients reconnecting to another node.
-//!    Last, a leader gives up its term, so the next leader takes over at once.
+//!    Then a leader gives up its term, so the next leader takes over at once, and last the node waits until 250 ms
+//!    after the doors began to close, for the last bytes hyper holds, once it took a connection (`last_bytes`).
 //!
 //! A restart in place to rejoin the cluster (`Node::rejoining`) answers its requests in flight first (`rejoin`), then closes
 //! the HTTP door too (`close_door`, at most 1 s): the connections the node's halted tasks left open (a client's kept-alive
@@ -111,15 +111,17 @@ pub fn shut_door(node: &NodeState) -> bool {
 
 /// Closes the HTTP door (`Held::stop`, once the leader has checkpointed): the streams that never end by themselves end
 /// (`Drain::endless`), and the answers being written go out whole. Returns once the door has closed or `door_bound` has
-/// passed, and at least 250 ms after it began, which lets the last bytes hyper holds reach the client, when the door took
-/// a connection (a library's, asked in its process, mostly takes none: its close took 0.26 s for this wait alone).
-pub async fn close_door(node: &NodeState) {
+/// passed, with the moment the process may end, at the soonest: 250 ms after it began, which lets the last bytes hyper holds
+/// reach the client, when the door took a connection (a library's, asked in its process, mostly takes none: its close took
+/// 0.26 s for this wait alone). The caller waits that out last (`last_bytes`): a leader gives up its term first, as its
+/// followers' writers wait for the next one from the moment the door is shut.
+pub async fn close_door(node: &NodeState) -> Option<tokio::time::Instant> {
     let d = &node.drain;
     let started = tokio::time::Instant::now();
     let unopened = *d.door.borrow() == Door::Unopened;
     shut_door(node); // (its accept loops end whether or not its HTTP door opened)
     if unopened {
-        return; // (no door was opened: a node that failed to start, or a program with no HTTP door)
+        return None; // (no door was opened: a node that failed to start, or a program with no HTTP door)
     }
     let bound = door_bound(node);
     let mut door = d.door.subscribe();
@@ -132,11 +134,16 @@ pub async fn close_door(node: &NodeState) {
     })
     .await
     .is_ok();
-    if !d.hurried.load(SeqCst) && d.took.load(SeqCst) {
-        tokio::time::sleep_until(started + Duration::from_millis(250)).await;
-    }
     if !shut {
         eprintln!("stopping with a door still open after {:?}", started.elapsed());
+    }
+    d.took.load(SeqCst).then(|| started + Duration::from_millis(250))
+}
+
+/// Waits until the moment `close_door` gave, unless a second signal came.
+pub async fn last_bytes(node: &NodeState, until: Option<tokio::time::Instant>) {
+    if let Some(until) = until.filter(|_| !node.drain.hurried.load(SeqCst)) {
+        tokio::time::sleep_until(until).await;
     }
 }
 

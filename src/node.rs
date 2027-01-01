@@ -13344,9 +13344,11 @@ mod tests {
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            run_sql(&app, &node, "CREATE TABLE notes (id BIGINT)").await.unwrap();
+            // (each below the doors, where no audit log is kept: its rows come 50 ms later, and took a number between the two looks below)
+            let run = async |sql: &str| crate::write::on_node_as(&app, crate::write::parse(sql).unwrap(), None, false, &node).await.unwrap();
+            run("CREATE TABLE notes (id BIGINT)").await;
             chores_on(&app).await;
-            run_sql(&app, &node, "GRANT SELECT ON notes TO chores").await.unwrap();
+            run("GRANT SELECT ON notes TO chores").await;
             let verifier = crate::users::Verifier::of("ann-password-1");
             let make_ann = crate::ddl::Ddl::Users(crate::users::Change::Create { name: "ann".into(), login: true, if_not_exists: false, verifier: Some(verifier), superuser: false, limits: Default::default() });
             crate::ddl::apply(&app.lake, make_ann, &node).await.unwrap();
