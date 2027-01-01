@@ -58,7 +58,7 @@ pub fn fractional(t: &DataType) -> bool {
 }
 
 /// The values rounded to whole numbers, as a cast to an integer rounds them: a decimal half away
-/// from zero, a float half to even. A decimal keeps its scale and gains a digit (99.5 is 100.0).
+/// from zero, a float half to even. A decimal has no places left and gains a digit (99.5 is 100).
 /// Any other type is returned as it is.
 pub fn whole(c: &ArrayRef) -> Result<ArrayRef> {
     Ok(match c.data_type() {
@@ -70,7 +70,7 @@ pub fn whole(c: &ArrayRef) -> Result<ArrayRef> {
         DataType::Decimal128(_, s @ 1..=18) => {
             let (a, one) = (c.as_primitive(), 10i64.pow(*s as u32)); // (its places fit in 64 bits, and nearly always its values: `rounds`)
             let wide = i128::from(one);
-            Arc::new(by_64_bits(a, |v| i128::from(nearest(v, one, one / 2)) * wide, |v| nearest(v, wide, wide / 2) * wide).with_data_type(whole_type(c.data_type())))
+            Arc::new(by_64_bits(a, |v| nearest(v, one, one / 2).into(), |v| nearest(v, wide, wide / 2)).with_data_type(whole_type(c.data_type())))
         }
         DataType::Decimal128(..) => Arc::new(decimal::<Decimal128Type>(c.as_primitive(), true)?),
         DataType::Decimal256(..) => Arc::new(decimal::<Decimal256Type>(c.as_primitive(), true)?),
@@ -312,20 +312,21 @@ fn overflows<T: std::str::FromStr<Err = std::num::ParseIntError>>(text: &str) ->
     matches!(text.trim().parse::<T>(), Err(e) if matches!(e.kind(), PosOverflow | NegOverflow))
 }
 
-/// `whole`'s type for values of type `t`.
+/// `whole`'s type for values of type `t`: a DECIMAL's has no places left, and a digit more than it had before the point, which
+/// rounding may carry into.
 fn whole_type(t: &DataType) -> DataType {
-    let wider = |p: &u8, max: u8| (*p + 1).min(max);
+    let units = |p: &u8, s: &i8| (i16::from(*p) - i16::from(*s)).max(0) as u8 + 1;
     match t {
-        DataType::Decimal32(p, s) if *s > 0 => DataType::Decimal32(wider(p, Decimal32Type::MAX_PRECISION), *s),
-        DataType::Decimal64(p, s) if *s > 0 => DataType::Decimal64(wider(p, Decimal64Type::MAX_PRECISION), *s),
-        DataType::Decimal128(p, s) if *s > 0 => DataType::Decimal128(wider(p, Decimal128Type::MAX_PRECISION), *s),
-        DataType::Decimal256(p, s) if *s > 0 => DataType::Decimal256(wider(p, Decimal256Type::MAX_PRECISION), *s),
+        DataType::Decimal32(p, s) if *s > 0 => DataType::Decimal32(units(p, s), 0),
+        DataType::Decimal64(p, s) if *s > 0 => DataType::Decimal64(units(p, s), 0),
+        DataType::Decimal128(p, s) if *s > 0 => DataType::Decimal128(units(p, s), 0),
+        DataType::Decimal256(p, s) if *s > 0 => DataType::Decimal256(units(p, s), 0),
         t => t.clone(),
     }
 }
 
-/// A decimal column's values at the decimal point, in their own scale: rounded half away from zero
-/// (`rounds`), or cut toward zero.
+/// A decimal column's values at the decimal point: rounded half away from zero, as whole numbers (`rounds`), or cut toward zero,
+/// in their own scale.
 fn decimal<T: DecimalType>(a: &PrimitiveArray<T>, rounds: bool) -> Result<PrimitiveArray<T>> {
     let s = match a.data_type() {
         DataType::Decimal32(_, s) | DataType::Decimal64(_, s) | DataType::Decimal128(_, s) | DataType::Decimal256(_, s) => *s,
@@ -336,9 +337,10 @@ fn decimal<T: DecimalType>(a: &PrimitiveArray<T>, rounds: bool) -> Result<Primit
     }
     let one = T::Native::usize_as(10).pow_wrapping(s as u32); // (1 in the column's scale)
     let half = one.div_wrapping(T::Native::usize_as(2));
-    let dropped = a.unary::<_, T>(|v| if rounds { nearest(v, one, half) } else { v.div_wrapping(one) }.mul_wrapping(one));
-    let t = if rounds { whole_type(a.data_type()) } else { a.data_type().clone() }; // (a cut keeps the type; a rounding can need a digit more)
-    Ok(dropped.with_data_type(t))
+    if rounds {
+        return Ok(a.unary::<_, T>(|v| nearest(v, one, half)).with_data_type(whole_type(a.data_type())));
+    }
+    Ok(a.unary::<_, T>(|v| v.div_wrapping(one).mul_wrapping(one)).with_data_type(a.data_type().clone()))
 }
 
 /// `pondra_whole(x)` (`whole`: rounds, at `[0]`) and `pondra_truncate(x)` (`truncated`: cuts toward zero, at
@@ -1530,9 +1532,9 @@ mod tests {
     fn decimals_round_half_away_from_zero_and_floats_half_to_even() {
         let d: ArrayRef = Arc::new(Decimal128Array::from(vec![Some(25), Some(-25), Some(24), Some(-26), Some(995), None]).with_precision_and_scale(3, 1).unwrap());
         let w = whole(&d).unwrap();
-        assert_eq!(w.data_type(), &DataType::Decimal128(4, 1));
+        assert_eq!(w.data_type(), &DataType::Decimal128(3, 0));
         let w: Vec<Option<i128>> = w.as_primitive::<Decimal128Type>().iter().collect();
-        assert_eq!(w, vec![Some(30), Some(-30), Some(20), Some(-30), Some(1000), None]);
+        assert_eq!(w, vec![Some(3), Some(-3), Some(2), Some(-3), Some(100), None]);
         let f: ArrayRef = Arc::new(Float64Array::from(vec![2.5, 3.5, -2.5, -3.5, 2.4, 1e300, f64::NAN]));
         let w: Vec<f64> = whole(&f).unwrap().as_primitive::<Float64Type>().values().to_vec();
         assert_eq!(&w[..6], &[2.0, 4.0, -2.0, -4.0, 2.0, 1e300]);
@@ -1557,7 +1559,8 @@ mod tests {
         assert!(!fractional(&DataType::Decimal128(10, 0)));
         assert!(!fractional(&DataType::Int64));
         assert!(fractional(&DataType::Decimal256(40, 2)));
-        assert_eq!(whole_type(&DataType::Decimal128(38, 2)), DataType::Decimal128(38, 2));
+        let of = |p, s| whole_type(&DataType::Decimal128(p, s));
+        assert_eq!([of(38, 2), of(5, 5), of(2, 5), of(9, 0), of(5, -2)], [(37, 0), (1, 0), (1, 0), (9, 0), (5, -2)].map(|(p, s)| DataType::Decimal128(p, s)));
     }
 
     /// A cast of a value that is already `pondra_truncate`d (what `spark_sql('…')` writes) gets no call of its own:
