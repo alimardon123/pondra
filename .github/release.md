@@ -17,6 +17,7 @@ The first 0.91 to come out: 0.91.0 was tagged and never published.
 - **Extensions** can require others, run jobs on a schedule and add clauses of their own to SQL.
 - **The docs are new**: a page for each job, and every answer shown in them is checked against the program.
 - **A cluster shares more.** A join or a `GROUP BY` by a text key runs where the rows lie, as one by a number does.
+- **A new cluster is ready at once.** Three nodes started together on a new lake choose their leader in 0.2 s. It took about a second, and two could lead in turn, so that the first client heard an error.
 
 ### Answers that were wrong
 
