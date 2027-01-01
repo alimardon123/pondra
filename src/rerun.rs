@@ -2377,6 +2377,9 @@ async fn step(lake: &Lake, view: &str, v: &View, most: u64) -> Result<Option<u64
     let Some(to) = to.filter(|_| more) else {
         return Ok(None); // (nothing after it: all there is, so that no step finds nothing to do)
     };
+    if timings(lake, view, r, |t| t.unweighed > 0) == Some(true) {
+        return Ok(None); // (`added` takes nothing from the next run's change either, after late rows: the whole query, once)
+    }
     if !others.is_empty() {
         if !whole(lake, &others, to, true).await? {
             return Ok(None); // (one can't be read as of the step: a GROUP BY view's table, which keeps no past)

@@ -3501,6 +3501,29 @@ pub(crate) fn view_label(r: &str) -> Option<(&'static str, &str)> {
     }
 }
 
+/// The drops `left`, each with what it drops and what reads that, in the order they go: each after every one of them that reads it, so
+/// none is refused for a reader that goes too. A cycle keeps the order it had.
+pub(crate) fn readers_first<T>(mut left: Vec<(T, String, Vec<String>)>) -> Vec<T> {
+    let mut out = vec![];
+    while !left.is_empty() {
+        let at = left.iter().position(|(_, _, readers)| !readers.iter().any(|r| left.iter().any(|(_, name, _)| name == r))).unwrap_or(0);
+        out.push(left.remove(at).0);
+    }
+    out
+}
+
+/// The views among `with`, which one DROP names, that read view `name`; refused, in `drop_view`'s words, while anything else does.
+pub(crate) async fn view_readers(lake: &Lake, name: &str, with: &[String]) -> Result<Vec<String>> {
+    let (what, how, readers) = match materialized_entry(lake, name).await? {
+        Some((entry, view)) => ("MATERIALIZED VIEW", "followed", view_followers(lake, &entry, name, crate::views::kept_table(&entry, &view).as_deref()).await?),
+        None => ("VIEW", "read", refusing_readers(lake, name).await?),
+    };
+    let goes = |r: &String| view_label(r).map(|(_, v)| v.to_string()).filter(|v| with.contains(v));
+    let (own, others): (Vec<String>, Vec<String>) = readers.into_iter().partition(|r| goes(r).is_some());
+    ensure!(others.is_empty(), still_used(name, how, &others, Some(format!("DROP {what} {name} CASCADE"))));
+    Ok(own.iter().filter_map(goes).collect())
+}
+
 /// `still_used` for the constraint `name` of `table`, which FOREIGN KEYs (`keys`) rest on.
 pub(crate) fn constraint_used(name: &str, table: &str, keys: &[String]) -> anyhow::Error {
     still_used(&link_label(name, table), "read", keys, Some(format!("ALTER TABLE {table} DROP CONSTRAINT {name} CASCADE")))

@@ -25,6 +25,8 @@ What follows is what you may have to change when you come from 0.91.
   ([Let old rows expire](/pondra/guides/expire/#what-happens-to-views)).
 - **`format()` counts on from a named argument.** After `%2$s`, a plain `%s` takes the third value, as in Postgres. It took
   the next one that no plain mark had taken.
+- **`json_contains(b.doc, 'k')` is `false`, not `NULL`, in a row that an outer join found no match for**, as it is for any
+  document that is `NULL`. `WHERE NOT json_contains(b.doc, 'k')` over `a LEFT JOIN b` left those rows out.
 
 ## 0.91
 
