@@ -66,6 +66,8 @@ pub fn names(sql: &str) -> Vec<String> {
 
 #[cfg(feature = "lake")]
 pub use node::table;
+#[cfg(feature = "lake")]
+pub(crate) use node::changes;
 
 #[cfg(feature = "lake")]
 mod node {
@@ -107,12 +109,24 @@ mod node {
         if let Some(f) = meta.kept_by() {
             return Err(TableMeta::kept_elsewhere(t, f, "its changes aren't in Pondra's log, so changes() can't read them"));
         }
-        crate::follow::refuse_grouped(lake, &local, &meta).await?; // (a GROUP BY view's partial rows: no changes of them to read)
-        Ok(Arc::new(Feed { lake: Arc::downgrade(&lake.arc()), table: local, upto, schema: shape(&meta)? }))
+        let schema = match crate::follow::grouped(lake, &local, &meta).await? {
+            true => {
+                crate::view_changes::shown(t, &meta)?; // (refused here, before anything runs)
+                crate::view_changes::schema(&meta)?
+            }
+            false => crate::change::feed_schema(&meta)?,
+        };
+        Ok(Arc::new(Feed { lake: Arc::downgrade(&lake.arc()), table: local, upto, schema }))
     }
 
-    /// The feed's columns: the table's, its system columns, `_change_type` and `_changed_by`, under the names SQL knows (`change::feed`).
-    fn shape(meta: &TableMeta) -> Result<SchemaRef> { crate::change::feed_schema(meta) }
+    /// The changes of `table` committed in (after, upto], as of commit `at` (None: now): a live view of totals' groups that
+    /// changed (`view_changes`), any other table's rows (`change::feed`). One door for `changes(t)` and every follow.
+    pub(crate) async fn changes(lake: &Lake, table: &str, after: u64, upto: Option<u64>, at: Option<u64>) -> Result<Vec<RecordBatch>> {
+        match lake.cat.meta(&table_key(table)).await? {
+            Some(meta) if crate::follow::grouped(lake, table, &meta).await? => crate::view_changes::feed(lake, table, &meta, after, upto, at).await,
+            _ => crate::change::feed(lake, table, after, upto).await,
+        }
+    }
 
     /// A table's changes, read when the query runs. It holds its lake weakly: a plan kept for later holds no lake.
     #[derive(Debug)]
@@ -174,7 +188,7 @@ mod node {
                 (a, b) => a.or(b),
             };
             let props = PlanProperties::new(datafusion::physical_expr::EquivalenceProperties::new(projected.clone()), Partitioning::UnknownPartitioning(1), EmissionType::Final, Boundedness::Bounded);
-            Ok(Arc::new(FeedExec { lake: self.lake.clone(), table: self.table.clone(), after, upto, schema: self.schema.clone(), projection: projection.cloned(), projected, props: Arc::new(props) }))
+            Ok(Arc::new(FeedExec { lake: self.lake.clone(), table: self.table.clone(), after, upto, at: self.upto, schema: self.schema.clone(), projection: projection.cloned(), projected, props: Arc::new(props) }))
         }
     }
 
@@ -184,6 +198,7 @@ mod node {
         table: String,
         after: u64,
         upto: Option<u64>,
+        at: Option<u64>, // (the statement's own commit: `upto` may be a bound in its WHERE)
         schema: SchemaRef,
         projection: Option<Vec<usize>>,
         projected: SchemaRef,
@@ -206,7 +221,7 @@ mod node {
             let me = self.clone();
             let read = async move {
                 let lake = Lake::of(&me.lake)?;
-                let rows = crate::change::feed(&lake, &me.table, me.after, me.upto).await.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
+                let rows = changes(&lake, &me.table, me.after, me.upto, me.at).await.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
                 let out: datafusion::error::Result<Vec<RecordBatch>> = rows.iter().map(|b| {
                     let b = RecordBatch::try_new(me.schema.clone(), b.columns().to_vec())?; // (its columns are the table's now: `shape`)
                     Ok(match &me.projection {
@@ -241,7 +256,7 @@ mod node {
         #[test]
         fn the_feed_ends_with_its_change_type_and_who_made_it() {
             use datafusion::arrow::datatypes::DataType;
-            let s = shape(&TableMeta::with_columns(vec![("id".into(), "Int64".into())])).unwrap();
+            let s = crate::change::feed_schema(&TableMeta::with_columns(vec![("id".into(), "Int64".into())])).unwrap();
             let n = s.fields().len();
             let (kind, by) = (s.field(n - 2), s.field(n - 1));
             assert_eq!((kind.name().as_str(), kind.is_nullable()), ("_change_type", false));

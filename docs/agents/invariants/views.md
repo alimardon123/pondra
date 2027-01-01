@@ -278,3 +278,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    padded side. All are read as of one commit (680), and the plan kept over them is for the tables' shapes then (`looked_up::found`), holds no row of any
    write (200), and is told no row count.
    `a_joined_tables_rows_are_looked_up_by_a_kept_plan`.
+684. **The changes of a live view of totals are read from which groups its log says a commit touched, and each group's row from the view at one commit**
+   (`view_changes`, ADR-213): a group whose newest touch is past that commit is left for the next read, never given with a row it doesn't have yet, and a
+   fold that passes meanwhile has it read again. So whoever applies each row by its key, an `upsert` or a `delete`, and goes on from the last commit it read has the
+   view's answer. Refused where one group's touch doesn't say which rows change: a LIMIT, a window over the groups, an answer without its keys.
+   `a_reader_of_a_live_views_changes_has_its_answer`.
