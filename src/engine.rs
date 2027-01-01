@@ -348,6 +348,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::runs::Kept>();
             states.add::<crate::tasks::Kept>();
             states.add::<crate::fresh::Plans>();
+            states.add::<crate::together::Waiting>(); // (the writes that wait for its lock: together.rs)
             states.add::<crate::once::Buckets>();
             states.add::<crate::routines::Kept>();
             states.add::<crate::path::Said>();

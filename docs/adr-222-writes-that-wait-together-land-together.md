@@ -26,7 +26,7 @@ Thirty-two clients got what one got, as each waited for the others' round trips 
    each runs by itself. An answer that was lost is told as lost to every write of that flush.
 4. **Which writes share a group:** those of the same tables where a live view follows one of them, as a view takes the change of one table by its difference and works its groups out again where two it reads
    change at once; and all the others together.
-5. **By itself, as before:** a write of more than 1,000 rows; one that takes, releases or removes the key of a foreign key; one of a merge table; one that commits something else than rows under
+5. **By itself, as before:** a write of more than 1,000 rows; one that may take or change a row of a table that foreign keys name, as it looks for the rows that name it; one of a merge table; one that commits something else than rows under
    the lock (a table made, a rule changed); a write in a page, which has one thread. One that takes three times as long as the first of its group was to look is left behind, and runs by itself.
 6. **Nothing waits for company.** A write that finds the lock free has it at once, in a group of one.
 

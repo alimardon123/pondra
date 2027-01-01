@@ -5160,7 +5160,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| run_sql(&app, &node, sql);
             run("CREATE TABLE sales (id INT PRIMARY KEY, code TEXT UNIQUE, shop TEXT, n INT)").await.unwrap();
-            run("CREATE MATERIALIZED VIEW small (EXPECT (n < 100) ON VIOLATION FAIL) AS SELECT id, shop, n FROM sales").await.unwrap();
+            run("CREATE MATERIALIZED VIEW small (CHECK (n < 100)) AS SELECT id, shop, n FROM sales").await.unwrap();
             run("INSERT INTO sales VALUES (1, 'a', 'x', 1), (2, 'b', 'y', 2)").await.unwrap();
             let said = sent_together(&app, &node, 4, &["INSERT INTO sales VALUES (3, 'c', 'x', 3)", "INSERT INTO sales VALUES (4, 'd', 'x', 400)", "UPDATE sales SET n = 7, code = 'e' WHERE id = 1", "INSERT INTO sales VALUES (5, 'f', 'y', 5)"]).await;
             let codes: Vec<&str> = said.iter().map(|o| o.as_ref().map_or_else(|e| crate::codes::of(e), |_| "in")).collect();
