@@ -192,35 +192,37 @@ fn finer(files: &FileScanConfig) -> Option<Vec<FileGroup>> {
         return None;
     }
     let bytes: u64 = all.iter().map(|f| f.effective_size()).sum();
-    let cut = match by_groups(&all, LEAST_GROUPS.max(bytes / (parts * PER_PARTITION_GROUPS) as u64) as i64) {
-        Some(cut) => cut,
+    let pieces = by_groups(&all, LEAST_GROUPS.max(bytes / (parts * PER_PARTITION_GROUPS) as u64)).filter(|cut| cut.len() >= parts);
+    let cut = match pieces {
+        // (as many as there were, yet each whole row groups: DataFusion's ranges of a file with a row group for each core are a little
+        // longer than those, so one of them held two and another none)
+        Some(cut) if cut.len() > all.len() || all.iter().any(|f| f.range.is_some()) => cut,
+        Some(_) => return None,
         None => {
             let morsels = usize::try_from(bytes / least(files)).unwrap_or(usize::MAX).min(parts * PER_PARTITION);
             if morsels <= all.len() {
                 return None;
             }
-            files.file_source.repartitioned(morsels, 0, None, files).ok()??.file_groups.into_iter().flat_map(FileGroup::into_inner).collect()
+            let cut = files.file_source.repartitioned(morsels, 0, None, files).ok()??.file_groups.into_iter().flat_map(FileGroup::into_inner).collect::<Vec<_>>();
+            if cut.len() < parts.max(all.len() + 1) {
+                return None;
+            }
+            cut
         }
     };
-    (cut.len() >= parts && cut.len() > all.len()).then(|| (0..parts).map(|i| FileGroup::new(cut[i * cut.len() / parts..(i + 1) * cut.len() / parts].to_vec())).collect())
+    Some((0..parts).map(|i| FileGroup::new(cut[i * cut.len() / parts..(i + 1) * cut.len() / parts].to_vec())).collect())
 }
 
 /// `files` cut where row groups of theirs start, each piece of `least` bytes or more but a file's last; `None` where one doesn't say where.
-fn by_groups(files: &[&PartitionedFile], least: i64) -> Option<Vec<PartitionedFile>> {
+fn by_groups(files: &[&PartitionedFile], least: u64) -> Option<Vec<PartitionedFile>> {
     let mut pieces = vec![];
     for file in joined(files.iter().map(|f| (*f).clone()).collect()) {
         let starts = &file.extension::<crate::scan::RangesOfRows>()?.starts;
         if starts.is_empty() {
             return None;
         }
-        let (mut from, end) = file.range.as_ref().map_or((0, file.object_meta.size as i64), |r| (r.start, r.end));
-        for at in starts.iter().map(|at| *at as i64).filter(|at| *at < end) {
-            if at - from >= least {
-                pieces.push(file.clone().with_range(from, at));
-                from = at;
-            }
-        }
-        pieces.push(file.clone().with_range(from, end));
+        let (from, end) = file.range.as_ref().map_or((0, file.object_meta.size), |r| (r.start as u64, r.end as u64));
+        pieces.extend(crate::scan::at_groups(starts, from, end, least).into_iter().map(|(from, to)| file.clone().with_range(from as i64, to as i64)));
     }
     Some(pieces)
 }
@@ -308,6 +310,12 @@ mod tests {
         assert_eq!(read(&[file("a", 3 << 20, 9), file("b", 9 << 20, 5)]), Some(vec![2, 2, 2, 2, 1, 1, 1, 1, 1, 1]));
         assert_eq!(read(&[file("a", 1 << 20, 1_000)]).map(|r| (r.len(), r[0])), Some((63, 16)), "sixteen a core at most");
         assert_eq!(read(&[file("a", 1 << 20, 4)]), None, "one piece");
+        // (a group for each core, whose quarters by their bytes are a little longer than the groups: one of those held two, and one none)
+        assert_eq!(read(&[file("a", 40 << 20, 4)]), Some(vec![1; 4]), "one each");
+        let starts = vec![4, 10 << 20, 20 << 20];
+        let uneven = PartitionedFile::new("a", 300 << 20).with_extension(crate::scan::RangesOfRows { starts: starts.clone(), words: vec![] });
+        let most = read(&[(uneven, starts)]).unwrap();
+        assert!(most.len() > 4 && most.iter().all(|n| *n <= 2), "fewer groups than cores: by their bytes, as the rest {most:?}");
         let (whole, (plain, _)) = (file("a", 5 << 19, 90), file("b", 1, 0));
         let cut = finer(&scan(vec![vec![whole.0], vec![PartitionedFile { object_meta: PartitionedFile::new("b", 300 << 20).object_meta, ..plain }]])).unwrap();
         assert!(ranges(&cut).len() <= 2 * PER_PARTITION + 2, "by their bytes: {:?}", ranges(&cut));

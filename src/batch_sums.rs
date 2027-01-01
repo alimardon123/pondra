@@ -134,8 +134,10 @@ impl BatchSums {
             return Ok(None);
         }
         let columns: Vec<ArrayRef> = self.columns.iter().map(|c| c.evaluate(batch)?.into_array(rows)).collect::<Result<_>>()?;
-        let whole: Vec<Option<&Takes>> = self.aggregates.iter().map(|t| t.as_ref().filter(|t| t.column().is_none_or(|c| t.whole(&columns[c])))).collect();
-        let Some((summed, _)) = summed(whole.iter().flatten().copied()).filter(|(_, least)| rows >= total * least) else {
+        let worth = |sums: Option<(BTreeSet<usize>, usize)>| sums.filter(|(_, least)| rows >= total * least);
+        let any = worth(summed(self.aggregates.iter().flatten())).is_some(); // (asked before each value is looked at)
+        let whole: Vec<Option<&Takes>> = self.aggregates.iter().map(|t| t.as_ref().filter(|t| any && t.column().is_none_or(|c| t.whole(&columns[c])))).collect();
+        let Some((summed, _)) = worth(summed(whole.iter().flatten().copied())) else {
             let rows = |t: &Option<Takes>| t.as_ref()?.column().map(|c| Gives::Rows(columns[c].clone()));
             return Ok(Some((vec![], self.aggregates.iter().map(rows).collect())));
         };
