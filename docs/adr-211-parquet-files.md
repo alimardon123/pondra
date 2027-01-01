@@ -23,7 +23,7 @@ And in the engine:
 
 5. **A file whose footer has been read is cut where its row groups start** (`morsels::by_groups`), into pieces of 4 MB and more, sixteen a core at most. A piece
    is then whole row groups and none is empty: cut by its bytes, a file of row groups of 30 MB would be mostly pieces with nothing in them, each opened. A
-   file of ours whose entry doesn't say where they start is cut by its bytes, as before.
+   file of ours whose entry doesn't say where they start is cut by its bytes, as before, and so is one of fewer such pieces than cores.
 
 ## Measured
 

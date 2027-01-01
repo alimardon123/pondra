@@ -22,7 +22,7 @@ pub(crate) fn version(o: &ObjectMeta, asked: i64) -> Option<&str> {
 }
 
 /// What the last statements' tables of files were found to be, by the table's name (`ext_names::name`: its paths, format and
-/// options), each with the listing it was found from. Charged to the lake.
+/// options) and the stores it is read through (`ext::Stores::opened`), each with the listing it was found from. Charged to the lake.
 pub struct Kept(Mutex<ByteLru<String, (Vec<ObjectMeta>, Arc<Table>)>>);
 
 impl Kept {
@@ -105,7 +105,7 @@ mod tests {
         }
         assert!(kept.of("u", &found(&[a.clone(), b.clone()])).is_none(), "another name");
         // (listed a second after it was written, and read for eight: it may have changed meanwhile)
-        for (name, unsure, asked) in [("untagged", object("a", 1, 9, None), now), ("new", object("a", 1, 0, Some("x")), now), ("slow", a.clone(), now - 8_000)] {
+        for (name, unsure, asked) in [("untagged", object("a", 1, 9, None), now), ("weakly", object("a", 1, 9, Some("W/x")), now), ("new", object("a", 1, 0, Some("x")), now), ("slow", a.clone(), now - 8_000)] {
             kept.put(name.into(), vec![unsure.clone()], asked, &table(1));
             assert!(kept.of(name, &found(&[unsure])).is_none(), "{name}");
         }
