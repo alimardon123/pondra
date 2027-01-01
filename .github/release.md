@@ -1,4 +1,6 @@
-## What's new in 0.91.0 (since 0.90.6)
+## What's new in 0.91.1 (since 0.90.6)
+
+The first 0.91 to come out: 0.91.0 was tagged and never published.
 
 - **A statement an application sends again isn't planned again.** Its plan is kept by its form, whatever its values, whichever door or driver it came through: a page of an application's list takes about three quarters of the time it took. A lookup by key that a frame or a BI tool writes in steps (`WITH _1 AS (SELECT * FROM t WHERE id = 5) SELECT …`) is answered with no plan, in 0.15 ms where it took 3.8.
 - **A table with a primary key reads about as fast as a plain one, right after it is written.** Rows with newer versions are left out in the same scan. A sum over 4 million rows of which 1,000 were just replaced: 19 ms before, 6 now. The total of a kept view of a million groups: 36 ms before, 4 now. A table with no key is read 3 to 7 times faster after an `UPDATE` or a `DELETE`.
@@ -18,7 +20,7 @@
 
 ### Answers that were wrong
 
-These were wrong in 0.90.6 and are right in 0.91.0:
+These were wrong in 0.90.6 and are right in 0.91.1:
 
 - **An `END` too many ended a statement where it stood.** `DELETE FROM t END WHERE id = 1` deleted every row of `t`. It is refused now, as in Postgres.
 - **A materialized view could hold a row too many** where it joined a table with a primary key and one load gave a key of that table twice, or where it read a view of rows over a view of rows over a join. Make such a view again (`CREATE OR REPLACE MATERIALIZED VIEW`) if it was made by 0.90.
@@ -26,6 +28,8 @@ These were wrong in 0.90.6 and are right in 0.91.0:
 - **A query of two tables could see one of them a write ahead of the other.** All it reads is of one commit now.
 - **Two `UPDATE`s of one row could both be told they were done** where the bucket took longer than a minute to answer one commit.
 - **`COPY INTO` left out files** older than 64 days, and those a table made again by `CREATE OR REPLACE TABLE` had loaded before.
+- **A materialized view of a table with a `TTL` went on counting rows that had expired.** It drops them within about a minute now. Make such a view again, and one that joins such a table.
+- **`format('%2$s %1$s %s', 'a', 'b', 'c')`** gave `b a a`; it gives `b a b` now, as in Postgres.
 - **`regexp_extract` and its like**: a `.` stops at the end of a line, as in DuckDB.
 - **`generate_series` by days** goes on past the day the clocks change, in every time zone.
 - **`SELECT … FOR UPDATE SKIP LOCKED`** over a `BYTEA` key gave one job to two workers.
@@ -43,7 +47,6 @@ Mended next, in 0.92.0. Each is rare, and nothing stored is lost by any of them.
 - A `UNION` of two STRUCTs with different fields keeps the fields of one of them. Give both the same fields.
 - A length inside a list's type isn't kept: `ARRAY['abc']::VARCHAR(2)[]` holds `abc`.
 - JSON inside a list, a struct or a map is written as a text by `to_json`.
-- `format('%2$s %1$s %s', 'a', 'b', 'c')` gives `b a a`, where Postgres gives `b a b`.
 - After an HTTP client goes away in the middle of an `UPDATE`, other writes of those rows can answer 40001 (try again) for up to a minute.
 - Totals over a join that meets a row several times count it once for each, as in every SQL database. A warning says so where a foreign key tells it.
 
