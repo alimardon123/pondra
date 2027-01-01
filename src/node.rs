@@ -1951,7 +1951,7 @@ mod tests {
         // (declared as another type: read by the reader that makes it so)
         let typed = format!("SELECT sum(n) FROM read_parquet('{at}/a.parquet', columns => {{'n': 'DOUBLE'}})");
         for _ in 0..3 {
-            assert_eq!(run(typed.clone()).await, "200030000");
+            assert_eq!(run(typed.clone()).await, "200030000.0");
         }
         assert_eq!(held().await.len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
