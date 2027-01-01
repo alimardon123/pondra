@@ -253,9 +253,10 @@ impl Held {
         }
         // (after the checkpoint, as a leader's followers may still call the door until then; before the tasks end, so
         // the answers the door is writing go out whole first)
-        if let Some(node) = self.node.get() {
-            crate::drain::close_door(node).await;
-        }
+        let written = match self.node.get() {
+            Some(node) => crate::drain::close_door(node).await,
+            None => None,
+        };
         tr("door");
         self.abort_tasks();
         tr("tasks");
@@ -273,6 +274,9 @@ impl Held {
             terms::step_down(store, *n, &node.claims, None).await; // (the node's claims: `Claims`)
         }
         tr("term"); // (the catalog closed and the term given back: `resilience_check.py` reads this line)
+        if let Some(node) = self.node.get() {
+            crate::drain::last_bytes(node, written).await;
+        }
     }
 }
 
@@ -802,7 +806,8 @@ impl Node {
     /// coming back (`node::coming_back`).
     pub(crate) async fn rejoining(&self) {
         crate::drain::rejoin(self.here(), 0).await;
-        crate::drain::close_door(self.here()).await;
+        let written = crate::drain::close_door(self.here()).await;
+        crate::drain::last_bytes(self.here(), written).await;
         let _ = self.held.led().await; // (a claim under way is known first: a late node's, which this start then keeps)
         super::coming_back(&self.here().claims);
     }

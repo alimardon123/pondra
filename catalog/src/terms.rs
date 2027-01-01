@@ -490,10 +490,18 @@ pub async fn deaf(store: &Store, t: &Term, node: Option<At<'_>>) -> bool {
 /// A writer that would wait for holder `t` (a one-off writer recording, or a leader it can't reach): a second, then it
 /// looks again. A holder that doesn't answer its bell (`deaf`) is gone, and `alive` says so from then on, so the wait is
 /// over at once and the next look claims the lake. Each writer that waits for a one-off writer waits this way
-/// (`Cluster::join`, `Cluster::guest`, `write::deliver`, `claim_one_off`), so a killed one is passed in about 5 s.
+/// (`Cluster::join`, `Cluster::guest`, `write::deliver`, `claim_one_off`), so a killed one is passed in about 5 s. One on
+/// this machine is waited for by its lock file, which costs the bucket nothing: the wait is over as soon as it lets go.
 pub async fn wait_for(store: &Store, t: &Term, node: Option<At<'_>>) {
-    if !deaf(store, t, node).await {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+    if deaf(store, t, node).await {
+        return;
+    }
+    let (asked, step) = (tokio::time::Instant::now(), Duration::from_millis(if held_here(t) { 10 } else { 1000 }));
+    loop {
+        tokio::time::sleep(step).await;
+        if asked.elapsed() >= Duration::from_secs(1) || !held_here(t) {
+            return;
+        }
     }
 }
 
@@ -620,6 +628,9 @@ pub fn say(f: &std::fs::File, what: &str) {
     let mut f = f;
     let _ = f.set_len(0).and_then(|_| f.seek(std::io::SeekFrom::Start(0))).and_then(|_| f.write_all(what.as_bytes()));
 }
+
+/// Does a process on this machine hold term `t`'s lock file?
+fn held_here(t: &Term) -> bool { lock_path(t).and_then(|p| open_lock(&p).ok()).is_some_and(|f| f.try_lock().is_err()) }
 
 /// Has the process that claimed term `t` on this machine ended? Its lock file is here, nobody holds
 /// it, and it didn't say it was restarting in the last 30 s (an exec lets go of the lock, and so does
@@ -877,6 +888,24 @@ mod tests {
         assert!(!b.claims.0.lock().unwrap().contains_key(&1), "b's is gone");
         assert!(!gone_here(&ta, None), "lake a's claimer still holds its lock file");
         release(&lake_a, 1, &a.claims).await;
+    }
+
+    #[tokio::test]
+    async fn a_wait_on_this_machine_ends_as_the_term_is_let_go() {
+        if lock_dir().is_none() {
+            return; // (no folder for lock files here: a wait is a second)
+        }
+        let (a, b) = (crate::node_state::NodeState::unhosted(), crate::node_state::NodeState::unhosted());
+        let lake = crate::store::open_store(&std::env::temp_dir().join(format!("pondra-wait-{}", uuid::Uuid::new_v4().simple())).to_string_lossy(), None).unwrap().1;
+        let t = claim(&lake, 1, "", a.at("memory://a")).await.unwrap().expect("the lake's first term");
+        let asked = tokio::time::Instant::now();
+        let recording = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            release(&lake, 1, &a.claims).await;
+        };
+        tokio::join!(wait_for(&lake, &t, Some(b.at("memory://a"))), recording);
+        assert!((Duration::from_millis(200)..Duration::from_millis(600)).contains(&asked.elapsed()), "{:?}", asked.elapsed());
+        assert!(matches!(holder(&lake, Some(b.at("memory://a"))).await.unwrap(), Holder::Free(Some(t)) if t.n == 1));
     }
 
     #[tokio::test]
