@@ -20,6 +20,7 @@ import math
 import os
 import re
 import sys
+import threading
 import warnings
 import weakref
 
@@ -677,6 +678,9 @@ def _made(con):
               'and so does a session opened with .config("spark.sql.warehouse.dir", "lake").', file=sys.stderr)
 
 
+_OPENING = threading.RLock()
+
+
 class _Builder:
     """`SparkSession.builder`. With no place given the session's lake is in memory, as `pondra.connect()`'s is. `remote(url)`,
     `spark.pondra.lake` or Spark's own `spark.sql.warehouse.dir` names one that lasts."""
@@ -694,7 +698,7 @@ class _Builder:
         return self.config("spark.app.name", name)
 
     def enableHiveSupport(self):
-        return self  # (the lake is its own metastore)
+        return self.config("spark.sql.catalogImplementation", "hive")  # (the lake is its own metastore; one in memory says so, `create`)
 
     def config(self, key=None, value=None, conf=None, *, map=None):
         """One setting, or those of a dict (`map=`) or of a `SparkConf` (`conf=`)."""
@@ -708,13 +712,17 @@ class _Builder:
 
     def getOrCreate(self):
         """The session in use, given these settings too, or a new one."""
-        active = SparkSession._active
-        if active is None:
-            return self.create()
-        settings, place = self._settings(), _where(self.options)
+        with _OPENING:  # (two threads that ask at once get one session, not a lake in memory each)
+            active = SparkSession._active
+            if active is None:
+                return self.create()
+        settings, place, token = self._settings(), _where(self.options), self.options.get("spark.pondra.token")
         if place is not None and not _same_place(place, active._place):
             warnings.warn(f"a Spark session is open already, on {active._place or 'a lake in memory'}: getOrCreate() gives that one, not {place}. "
                           "Stop it first (spark.stop()) to open another", stacklevel=2)
+        if token is not None and token != active.con.token:
+            warnings.warn("a Spark session is open already, signed in with another token: getOrCreate() gives that one, with its rights. "
+                          "Stop it first (spark.stop()), or open another beside it (builder.create())", stacklevel=2)
         active._conf.update(settings)
         return active
 
@@ -722,6 +730,8 @@ class _Builder:
         """A new session, which becomes the one in use."""
         settings = self._settings()  # (one that is refused is refused before a node starts)
         SparkSession._active = SparkSession._opened(_where(self.options), self.options.get("spark.pondra.token"), settings)
+        if settings.get("spark.sql.catalogImplementation") == "hive":  # (a job that asks for Hive's tables expects them to last)
+            _made(SparkSession._active.con)
         return SparkSession._active
 
     def _settings(self):
@@ -890,6 +900,7 @@ class SparkSession:
             SparkSession._active = None
         for made in list(self._made):
             made.stop()
+            made.con.retry_secs = 0  # (said at once, not waited for)
         if self._of is not None and self in self._of._made:
             self._of._made.remove(self)
         self.con.close()
@@ -2960,7 +2971,7 @@ class _Writer:
     (`parquet`, `csv`, `json`, `save`: SQL's `COPY … TO`, a folder of files as Spark writes, by
     `partitionBy` in `k=v` folders; `format("delta")` and `format("iceberg")` a table in the folder).
     Modes are Spark's: `error` (the default: a folder holding files is refused), `overwrite`,
-    `append`, `ignore`."""
+    `append`, `ignore`. What Spark would keep and we can't is refused, never replaced (`_replaces`)."""
 
     OPTIONS = {"parquet": {"compression": "compression"}, "json": {}, "csv": {"header": "header", "sep": "delimiter", "delimiter": "delimiter"}}
 
@@ -2991,8 +3002,31 @@ class _Writer:
         self.parts = [c for cs in cols for c in ([cs] if isinstance(cs, str) else cs)]
         return self
 
+    def _replaces(self, to, parts, instead="say which rows do, with df.writeTo(table).overwrite(F.col('day') == '2026-01-01')"):
+        """Whether the write takes the place of what `to` holds. Refused where Spark would keep a part of it: the partitions that get
+        no row, when it overwrites by partition (`parts()`: whether `to` has any), and a batch Delta knows it has written."""
+        if given := [k for k in ("txnappid", "txnversion") if k in self.opts]:
+            raise NotImplementedError(f"df.write.option({given[0]!r}): a batch written again would be added again here. Merge it by a key instead "
+                                      "(DeltaTable.forName(spark, name).merge(…))")
+        if self.how != "overwrite":
+            return False
+        key = "spark.sql.sources.partitionOverwriteMode"
+        by = str(self.opts.get("partitionoverwritemode", self.df.spark._conf.get(key, "static"))).lower()
+        if by not in ("static", "dynamic"):
+            raise ValueError(f"{key}={by}: static or dynamic")
+        if by == "dynamic" and parts():
+            raise NotImplementedError(f"overwrite of {to} by partition ({key}=dynamic) isn't here, and every partition would go: {instead}, "
+                                      "or set it to static to replace them all")
+        return True
+
     def saveAsTable(self, name):
         self.df._gather()
+        # (by partition only where Delta would: Spark's own tables are made anew by saveAsTable, whatever the setting)
+        there = lambda: bool(self.df.spark.catalog._found(name))
+        replaces = self._replaces(name, lambda: (self.fmt == "delta" or "partitionoverwritemode" in self.opts) and there() and self._partitioned(name))
+        if replaces and self.opts.get("replacewhere") and there():  # (Delta's: the rows it holds for make way, and the rest stay)
+            from . import functions as F
+            return self.df.writeTo(name).overwrite(F.expr(self.opts["replacewhere"]))
         f, con, parts = _written(self.df._f), self.df.spark.con, list(map(_plainly, self.parts))
         if self.how == "append":
             try:
@@ -3004,10 +3038,19 @@ class _Writer:
             return None
         return _create_as(con, self.df._f, name, self.how == "overwrite", parts)  # (a new table: the frame's own types)
 
-    def insertInto(self, name, overwrite=False):
+    def _partitioned(self, name):
+        return bool(self.df.spark.catalog._laid_out(name)[0])
+
+    def insertInto(self, name, overwrite=None):
+        """Its rows by place, added, or in place of the table's: as `overwrite` says, and with none given as the mode does."""
         self.df._gather()
+        if overwrite is not None:
+            self.mode("overwrite" if overwrite else "append")
+        replaces = self._replaces(name, lambda: self._partitioned(name))
+        if "replacewhere" in self.opts:
+            raise NotImplementedError("insertInto with replaceWhere: df.writeTo(table).overwrite(condition) replaces the rows a condition holds for")
         f = self.df.spark.con._settled(_written(self.df._f))
-        if not overwrite:  # (by place, as PySpark's: saveAsTable's append goes by name)
+        if not replaces:  # (by place, as PySpark's: saveAsTable's append goes by name)
             return self.df.spark.con._run(f"INSERT INTO {_table_name(name)} {f.sql}", f._params, f._sent)
         # The table kept, its rows replaced by the frame's in one statement, as PySpark's overwrite is: a MERGE that inserts
         # every row of the frame and deletes every row it had. One statement reads the frame as of its start, so a frame
@@ -3028,14 +3071,17 @@ class _Writer:
             self.partitionBy(partitionBy)
         if path is None:
             raise ValueError("df.write.save(path): where to? (saveAsTable(name) for a table)")
+        self.options(**{k: v for k, v in options.items() if v is not None})
+        # (a Delta or Iceberg table in a folder may have partitions: it isn't read to ask)
+        self._replaces(path, lambda: bool(self.parts) or self.fmt in ("delta", "iceberg"), "write into the partition's own folder (path/day=2026-01-01)")
+        self.opts.pop("partitionoverwritemode", None)
         if self.fmt in ("delta", "iceberg"):
-            if self.parts or self.opts or options:
+            if self.parts or self.opts:
                 raise ValueError(f"df.write.format('{self.fmt}').save(path): a table as it is (partitionBy and options: not yet)")
             return self.df._f._table_to(path, self.fmt, self.how)  # (COPY … TO … (FORMAT delta): made, appended to, or replaced)
         known = self.OPTIONS.get(self.fmt)
         if known is None:
             raise ValueError(f"df.write.format('{self.fmt}'): parquet, csv, json, delta or iceberg")
-        self.options(**{k: v for k, v in options.items() if v is not None})
         for k in self.opts:
             if k not in known:
                 raise ValueError(f"df.write.option('{k}') isn't taken for {self.fmt}: {', '.join(sorted(known)) or 'none'}")
