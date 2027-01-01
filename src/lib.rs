@@ -365,6 +365,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] use pondra_catalog::format;
 #[cfg(feature = "doors")] mod flight;
 #[cfg(feature = "lake")] mod fresh;
+#[cfg(feature = "lake")] mod looked_up; // (the rows of other tables a change meets, found by their keys: ADR-214)
 #[cfg(feature = "lake")] mod kept_plans; // (a statement's optimised plan, kept for the next with other values)
 #[cfg(feature = "lake")] mod frugal;
 #[cfg(feature = "lake")] mod describe;

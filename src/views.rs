@@ -3258,7 +3258,7 @@ pub(crate) fn own_work(lake: &Lake) -> (u64, crate::rights::Scope) { (lake.visib
 /// the version it has (a version is never guessed from the source's: a row worked out again has its own).
 async fn rework_rows(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], joined: Vec<(String, Vec<RecordBatch>, Vec<RecordBatch>)>) -> Result<(RecordBatch, RecordBatch)> {
     use crate::text::{CREATED, ROW_ID};
-    use datafusion::arrow::array::{AsArray, Int64Array};
+    use datafusion::arrow::array::AsArray;
     use datafusion::arrow::datatypes::Int64Type;
     let (at, node) = own_work(lake);
     let (touched, rows) = match joined.is_empty() {
@@ -3289,11 +3289,7 @@ async fn rework_rows(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old:
         return Ok((now, RecordBatch::new_empty(was_schema)));
     }
     // (the rows it holds of those source rows, with their system columns: `_version` as `_old_version`)
-    let ctx = crate::query::session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(target)), "", Some(at), &node).await?;
-    let held = ctx.table(crate::query::table_ref(target)).await?;
-    let s = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![datafusion::arrow::datatypes::Field::new("__id", datafusion::arrow::datatypes::DataType::Int64, false)]));
-    let of = ctx.read_batch(RecordBatch::try_new(s, vec![Arc::new(Int64Array::from(ids))])?)?;
-    let held = held.join(of, datafusion::logical_expr::JoinType::LeftSemi, &[ROW_ID], &["__id"], None)?.collect().await?;
+    let held = crate::query::rows_by_id(lake, target, ids, at, &node).await?;
     let was = held.iter().map(|b| crate::query::conform(&crate::change::as_deleted(b)?, &was_schema)).collect::<Result<Vec<_>>>()?;
     Ok((now, datafusion::arrow::compute::concat_batches(&was_schema, &was)?))
 }

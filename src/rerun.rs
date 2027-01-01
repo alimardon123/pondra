@@ -489,7 +489,7 @@ fn joined(input: &LogicalPlan, by: &[Column]) -> Option<Vec<(LogicalPlan, Vec<Co
 
 /// A key column's type as keys compare: strings of any kind alike (a table read from files has string views, one from
 /// the log plain strings), and binaries alike.
-fn key_kind(t: &DataType) -> DataType {
+pub(crate) fn key_kind(t: &DataType) -> DataType {
     match t {
         DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
         DataType::BinaryView | DataType::LargeBinary => DataType::Binary,
@@ -944,7 +944,7 @@ async fn joined_reads(lake: &Lake, c: &Cuts, names: &[String], held: &[Held], sp
 /// fails it comes out padded) nor `IS NOT DISTINCT FROM` (NULL equals NULL); an outer join's ON goes to `outer`, the
 /// columns it holds equal, a column of each side, where its sides meet (`Cuts::links`). Each node is a plain join's
 /// (`rules_of_change::plain_join_node`).
-fn under_joins<'a>(p: &'a LogicalPlan, leaves: &mut Vec<&'a LogicalPlan>, pairs: &mut Vec<(Column, Column)>, outer: &mut Vec<(Column, Column)>) -> Result<()> {
+pub(crate) fn under_joins<'a>(p: &'a LogicalPlan, leaves: &mut Vec<&'a LogicalPlan>, pairs: &mut Vec<(Column, Column)>, outer: &mut Vec<(Column, Column)>) -> Result<()> {
     ensure!(crate::rules_of_change::plain_join_node(p, None), "under its join it works rows out (a GROUP BY, a window, a DISTINCT, a UNION, a subquery): only a plain join's tables are cut to a key's rows");
     match p {
         LogicalPlan::TableScan(_) => leaves.push(p),
@@ -1024,7 +1024,7 @@ fn on_leaf(p: &LogicalPlan, e: &Expr) -> Option<Expr> {
 /// How many joins under `p` pad `leaf`, a node of `p`, with NULLs: each where `leaf` is on a side that comes out padded (a
 /// LEFT JOIN's right, a RIGHT JOIN's left, either side of a FULL JOIN: `rules_of_change::null_side`'s rule). By the node,
 /// not its name: an alias may name another table.
-fn nulled(p: &LogicalPlan, leaf: &LogicalPlan) -> u32 {
+pub(crate) fn nulled(p: &LogicalPlan, leaf: &LogicalPlan) -> u32 {
     let holds = |side: &LogicalPlan| crate::optimize::any_own_step(side, &mut |n| std::ptr::eq(n, leaf));
     let here = match p {
         LogicalPlan::Join(j) => match j.join_type {
@@ -1087,7 +1087,7 @@ fn group_keys(plan: &LogicalPlan) -> Vec<String> {
 }
 
 /// The query's own `GROUP BY`, under its projection and `HAVING`.
-fn aggregate(plan: &LogicalPlan) -> Option<&Aggregate> {
+pub(crate) fn aggregate(plan: &LogicalPlan) -> Option<&Aggregate> {
     match plan {
         LogicalPlan::Aggregate(a) => Some(a),
         LogicalPlan::Projection(p) => aggregate(&p.input),
