@@ -5,7 +5,7 @@ where the lake is, what is said of it, and the shortcuts.
 
   /path/with/pyspark/bin/python tools/spark_openings.py      (PySpark's own answers against WANT; needs Java)
 """
-import contextlib, io, json, os, shutil, sys, tempfile, warnings
+import contextlib, io, json, os, shutil, sys, tempfile, threading, warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -74,6 +74,13 @@ def places(Session, tmp):
             call()
         return err.getvalue().count("in memory only"), [str(w.message) for w in warned if "Spark session is open" in str(w.message)]
 
+    def said_of(call):
+        """What a call warns."""
+        with warnings.catch_warnings(record=True) as warned:
+            warnings.simplefilter("always")
+            call()
+        return [str(w.message) for w in warned if "Spark session is open" in str(w.message)]
+
     def tables(spark):
         spark.range(3).write.saveAsTable("a")
         spark.sql("CREATE TABLE b (n INT)")
@@ -99,6 +106,19 @@ def places(Session, tmp):
             all(refused(lambda: Session.builder.config(k, v).getOrCreate()) == "refused" for k, v in
                 [("spark.sql.warehouse.dir", "hdfs://nn/warehouse"), ("spark.sql.warehouse.dir", "dbfs:/warehouse"), ("spark.sql.ansi.enabled", "false")]) \
             and Session.getActiveSession() is None
+        both = []
+        asking = [threading.Thread(target=lambda: both.append(Session.builder.getOrCreate())) for _ in range(4)]
+        for t in asking:
+            t.start()
+        for t in asking:
+            t.join()
+        out["four threads that ask at once get one session"] = len(both) == 4 and len(set(map(id, both))) == 1
+        as_another = said_of(lambda: Session.builder.config("spark.pondra.token", "another's").getOrCreate())
+        out["another token while a session is open is said"] = len(as_another) == 1 and "another token" in as_another[0]
+        both[0].stop()
+        hive = said(lambda: Session.builder.enableHiveSupport().getOrCreate())
+        out["enableHiveSupport() with no place says at once that the lake is in memory"] = hive == (1, [])
+        Session.getActiveSession().stop()
         with Session.builder.create() as one, Session.builder.create() as two:
             tables(one)
             out["create() makes a session of its own"] = not two.catalog.tableExists("a")
