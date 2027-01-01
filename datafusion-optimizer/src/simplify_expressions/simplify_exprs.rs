@@ -21,7 +21,9 @@
 use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Column, DFSchema, DFSchemaRef, DataFusionError, Result};
+use datafusion_common::{
+    Column, DFSchema, DFSchemaRef, DataFusionError, HashMap, HashSet, Result,
+};
 use datafusion_expr::logical_plan::{Aggregate, LogicalPlan, Projection};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::utils::{
@@ -222,7 +224,9 @@ fn rewrite_aggregate_non_aggregate_aggr_expr(
     // Otherwise we need to add a Projection above Aggregate to calculate
     // the final output expressions.
 
-    let inner_aggr_expr = find_aggregate_exprs(aggr_expr.iter());
+    let mut projection_exprs = aggregate_output_exprs(&group_expr)?;
+    let (inner_aggr_expr, renamed) =
+        each_by_its_own_name(find_aggregate_exprs(aggr_expr.iter()), &projection_exprs);
     let inner_aggregate = LogicalPlan::Aggregate(Aggregate::try_new(
         Arc::clone(&input),
         group_expr.clone(),
@@ -230,16 +234,53 @@ fn rewrite_aggregate_non_aggregate_aggr_expr(
     )?);
     let inner_aggregate = Arc::new(inner_aggregate);
 
-    let mut projection_exprs = aggregate_output_exprs(&group_expr)?;
     projection_exprs.extend(aggr_expr);
     let projection_exprs = projection_exprs
         .into_iter()
-        .map(|expr| columnize_expr(expr, inner_aggregate.as_ref()))
+        .map(|expr| {
+            if renamed.is_empty() {
+                return columnize_expr(expr, inner_aggregate.as_ref());
+            }
+            let name = expr.name_for_alias()?;
+            let expr = expr.transform_down(|e| {
+                Ok(match renamed.get(&e) {
+                    Some(column) => Transformed::yes(Expr::Column(column.clone())),
+                    None => Transformed::no(e),
+                })
+            })?;
+            columnize_expr(expr.data, inner_aggregate.as_ref())?.alias_if_changed(name)
+        })
         .collect::<Result<Vec<_>>>()?;
 
     Ok(Transformed::yes(LogicalPlan::Projection(
         Projection::try_new(projection_exprs, inner_aggregate)?,
     )))
+}
+
+/// The aggregates `of`, each by a name of its own beside `groups`, and the column of each
+/// that had another's: two that differ by a cast alone are named alike (`sum(a)`,
+/// `sum(CAST(a AS BIGINT))`), and no plan has two columns of one name.
+fn each_by_its_own_name(
+    of: Vec<Expr>,
+    groups: &[Expr],
+) -> (Vec<Expr>, HashMap<Expr, Column>) {
+    let mut names: HashSet<String> =
+        groups.iter().map(|e| e.schema_name().to_string()).collect();
+    let mut renamed = HashMap::new();
+    let aggregates = of
+        .into_iter()
+        .enumerate()
+        .map(|(n, e)| {
+            let name = e.schema_name().to_string();
+            if names.insert(name.clone()) {
+                return e;
+            }
+            let own = format!("{name}:{n}");
+            renamed.insert(e.clone(), Column::from_name(&own));
+            e.alias(own)
+        })
+        .collect();
+    (aggregates, renamed)
 }
 
 fn is_top_level_aggregate_expr(expr: &Expr) -> bool {
@@ -415,6 +456,35 @@ mod tests {
             @r"
         Projection: sum(test.a) + Int64(2) * CAST(count(test.a) AS Int64) AS sum(test.a + Int64(2)), sum(test.a) + Int64(3) * CAST(count(test.a) AS Int64) AS sum(test.a + Int64(3))
           Aggregate: groupBy=[[]], aggr=[[sum(test.a), count(test.a)]]
+            TableScan: test
+        "
+        )?;
+        Ok(())
+    }
+
+    /// Two sums that differ by a cast alone have one name: the plan below gives the second
+    /// another, and the answers keep theirs.
+    #[test]
+    fn test_simplify_common_sum_arg_named_alike() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let wide = || cast(col("a"), DataType::Int64);
+        let plan =
+            LogicalPlanBuilder::from(table_scan(Some("test"), &schema, None)?.build()?)
+                .aggregate(
+                    Vec::<Expr>::new(),
+                    vec![
+                        sum(wide() + lit(2i64)),
+                        sum(wide() + lit(3i64)),
+                        sum(col("a")),
+                    ],
+                )?
+                .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: sum(test.a) + Int64(2) * CAST(count(test.a) AS Int64) AS sum(test.a + Int64(2)), sum(test.a) + Int64(3) * CAST(count(test.a) AS Int64) AS sum(test.a + Int64(3)), sum(test.a):2 AS sum(test.a)
+          Aggregate: groupBy=[[]], aggr=[[sum(CAST(test.a AS Int64)), count(CAST(test.a AS Int64)), sum(test.a) AS sum(test.a):2]]
             TableScan: test
         "
         )?;
