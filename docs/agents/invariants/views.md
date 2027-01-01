@@ -241,7 +241,32 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A query planned before the swap and scanned after it reads the old views whole (invariant 639).
    A write that asks what follows its table takes the list of views and each one's table in two reads: where a table is gone by the
    second, the list is read again (`views::tabled`), and the write isn't refused.
+611. **Counts of distinct values are kept from a change only on rows that are exactly their table's as of the last run** (`counted`,
+   `rerun::exact_mark`, ADR-145). Such a view's every run, by key and whole too, reads its table as of its commit (`session_as_of`) and
+   marks that commit with its own; a run whose last mark isn't its last run's works its groups out from the table. What came and what went
+   are read a commit at a time where any row went, so one that came and went between two runs is in both. One row's coming must change
+   nothing of another's: no window, GROUP BY or LIMIT under the view's own, no `_version`. A branch's REFRESH takes the mark with the rows.
+   `counts_of_distinct_values_are_kept_from_what_came`, `a_refreshed_branchs_distinct_counts_are_worked_out`.
 616. **First rows are worked out exactly as of their run's commit** (`rerun::work_plan`): the next run adds to them the rows of the
    commits since (`rerun::added`), so a row of a later commit read already, from a file a load or a tier round put there between the
    run's number and its read, stood there twice (12-26: 21 looks of 251 beside loads and updates).
    `cargo test --lib a_first_rows_view_never_holds_a_row_twice`
+617. **A window's new rows go on from their key's last row only when every one comes past it** (`goes_on`, ADR-169): a row before it, or beside it
+   where a place, a `lag` or a ROWS frame reads one row at a time and the view shows no `row_number()` to tell which came first, has its keys worked
+   out from the table. Never a running total of a FLOAT or a DOUBLE: added in another order, its last digits differ from the query's.
+   `windows_go_on_from_each_keys_last_row`, `a_tie_at_a_keys_last_rows`.
+618. **A window kept once is changed by the joined tables' writes until it is kept, and never after** (`once`, `View::looks_up` on `{v}$open`, ADR-170):
+   each group a write came too late for counts one late row (`late_groups`). Only the first table's time says when a group is over; another
+   table's is refused by name. A window is cut in a commit of its own, then read as of it: a write sequenced before it is in the window, one
+   packed before it and sequenced after goes back (`log::Owes::marked`) and is late. `windows_kept_once_take_the_writes_to_the_tables_they_join`,
+   `a_write_beside_a_windows_cut_is_in_it_or_late`, `a_cut_window_has_its_rows_of_the_log`.
+682. **A change is taken by its difference only where the change or the view's own rows show what stays** (`by_difference`, ADR-208): a sum of
+   what may be NULL needs a value left in its group, a min or a max one at least as low or as high, and a view with no `count(*)` a row; a group with
+   no row left gets a marker, so that nothing of it comes back with the next row of its key. Else the groups are worked out from the table
+   (`rework`). Never a sum of DOUBLEs, nor a view that another follows. `a_change_is_taken_by_its_difference_where_it_shows_what_stays`,
+   `views_taken_by_their_difference_are_their_queries`.
+683. **A view over joined tables is kept from each change with keys or without, and a joined table's change is a difference only where its rows
+   say all of it** (`views::looked`, `rules_of_change::plain_joins`, `appends_alone`, ADR-210): that table on one side of each join only, never on one
+   that comes out NULL, and nothing else written with it. Its old rows are whole: a keyed table's are read by its written keys as of the commit
+   before (`rerun::Written::rows`), under the lake's lock, the first table's appends held (`views::holding`). Else the groups or rows it touches are
+   worked out again. `views_that_join_keyed_tables_take_each_change`, `views_of_joined_tables_are_their_queries`.

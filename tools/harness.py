@@ -147,8 +147,9 @@ subprocess.Popen = Popen  # (`subprocess.run` starts its program with it too)
 
 
 def where_it_waits(pid, e):
-    """What program `pid`, which didn't end in time (`e`), printed so far, what each of its threads does, its connections, and whether the
-    nodes of this run still answer a query and a change: enough to tell whether it waits for a node, for a file or for itself."""
+    """What program `pid`, which didn't end in time (`e`), printed so far, what each of its threads does, its connections, whether the
+    nodes of this run still answer a query and a change, and how they stand: enough to tell whether it waits for a node, for a file or for
+    itself."""
     def read(path):
         try:
             with open(path) as f:
@@ -160,18 +161,22 @@ def where_it_waits(pid, e):
             return os.readlink(path)
         except OSError:
             return ""
+    def stands(pid):
+        """Each thread of process `pid`, what it has open, and its connections: what waits to be sent, and what came that it hasn't read."""
+        out = []
+        for t in sorted(os.listdir(f"/proc/{pid}/task"), key=int):
+            at = f"/proc/{pid}/task/{t}"
+            out.append(f"thread {t} {read(at + '/comm')}: {read(at + '/stat').rpartition(')')[2].split()[:1]} {read(at + '/wchan')} syscall {read(at + '/syscall')}")
+        open_ = {link(f"/proc/{pid}/fd/{f}"): f for f in os.listdir(f"/proc/{pid}/fd")}
+        out += [f"open: {f} {name}" for name, f in open_.items() if not name.startswith("socket:")]
+        for row in (read(f"/proc/{pid}/net/tcp") + "\n" + read(f"/proc/{pid}/net/tcp6")).splitlines():
+            c = row.split()
+            if len(c) > 9 and f"socket:[{c[9]}]" in open_:
+                # (each address as its port alone: all are this machine's. State 01: connected, 08: the other side closed, 0A: it listens)
+                out.append(f"connection {open_[f'socket:[{c[9]}]']}: :{int(c[1].rpartition(':')[2], 16)} to :{int(c[2].rpartition(':')[2], 16)}, state {c[3]}, waiting to send and to be read {c[4]}")
+        return out
     said = lambda b: (b.decode(errors="replace") if isinstance(b, bytes) else b or "")[-2000:]
-    out = [f"{e}\nit printed: {said(e.output)!r}\non stderr: {said(e.stderr)}"]
-    for t in sorted(os.listdir(f"/proc/{pid}/task"), key=int):
-        at = f"/proc/{pid}/task/{t}"
-        out.append(f"thread {t} {read(at + '/comm')}: {read(at + '/stat').rpartition(')')[2].split()[:1]} {read(at + '/wchan')} syscall {read(at + '/syscall')}")
-    open_ = {link(f"/proc/{pid}/fd/{f}"): f for f in os.listdir(f"/proc/{pid}/fd")}
-    out += [f"open: {f} {name}" for name, f in open_.items()]
-    for row in read(f"/proc/{pid}/net/tcp").splitlines()[1:]:
-        c = row.split()
-        if f"socket:[{c[9]}]" in open_:
-            # (each address as its port alone: all are this machine's. State 01: connected, 08: the other side closed)
-            out.append(f"connection {open_[f'socket:[{c[9]}]']}: :{int(c[1].rpartition(':')[2], 16)} to :{int(c[2].rpartition(':')[2], 16)}, state {c[3]}, waiting to send and to be read {c[4]}")
+    out = [f"{e}\nit printed: {said(e.output)!r}\non stderr: {said(e.stderr)}", *stands(pid)]
     for n in NODES:
         if n.p.poll() is None:
             # (a query, and a change that needs the lake's lock at its leader: which of the two still go through)
@@ -183,6 +188,15 @@ def where_it_waits(pid, e):
                     answer = f"no answer: {why}"
                 out.append(f"node :{n.port}, asked {ask}: {str(answer)[:1000]}")
             out.append(f"node :{n.port}'s stderr: {read(n.log)[-1000:]}")
+            out += [f"node :{n.port}, {line}" for line in stands(n.p.pid)]  # (a write sent to it that it never answered: did it read it, and does a thread of its hold the others up?)
+    # (and the same again, as the same program: one write that was lost, or all of them? Its class is the library's, which doesn't come back here)
+    env = dict(v.split("=", 1) for v in read(f"/proc/{pid}/environ").split("\0") if "=" in v)
+    again = Popen.__base__(e.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+    try:
+        out.append(f"the same again: {said(again.communicate(timeout=20)[0])!r}, exit {again.returncode}")
+    except subprocess.TimeoutExpired:
+        again.kill()
+        out.append(f"the same again: no end in 20 s either: {said(again.communicate()[0])!r}")
     return "\n".join(out)
 
 
@@ -11935,6 +11949,17 @@ def plans():
         q("INSERT INTO orders SELECT -id - 2, id, 0 FROM customers WHERE id < 3 -- p-copied")
         q("UPDATE orders SET total = 1 WHERE id = -1 -- p-update")
         w, copied, updated = until_rows("p-write"), until_rows("p-copied"), until_rows("p-update")
+        # ... and a statement that changes a table, not its rows: the table it changed, as one that wrote it
+        q("CREATE TABLE p_was (x BIGINT) -- p-made")
+        q("ALTER TABLE p_was ADD COLUMN y TEXT -- p-altered")
+        q("ALTER TABLE p_was RENAME TO p_now -- p-renamed")
+        q("CREATE TABLE p_twin CLONE p_now -- p-cloned")
+        q("TRUNCATE p_now, p_twin -- p-emptied")
+        q("DROP TABLE p_now -- p-dropped")
+        changed = [r for word in ("p-made", "p-altered", "p-renamed", "p-cloned", "p-emptied", "p-dropped") for r in until_rows(word)]
+        seen["changed"] = [(r.get("reads") or [], r.get("writes")) for r in changed]
+        checks["a statement that changes a table names it among its writes"] = seen["changed"] == [
+            ([], ["p_was"]), ([], ["p_was"]), ([], ["p_was", "p_now"]), (["p_now"], ["p_twin"]), ([], ["p_now", "p_twin"]), ([], ["p_now"])]
         seen["writes"] = [(r.get("reads"), r.get("writes")) for r in w + copied + updated]
         checks["a write: the table it changed, and what it read"] = [(r.get("reads") or [], r.get("writes")) for r in w + copied + updated] == [([], ["orders"]), (["customers"], ["orders"]), (["orders"], ["orders"])] \
             and all(r.get("fingerprint") is not None for r in w + copied + updated)
@@ -21836,7 +21861,7 @@ def begin():
             c.execute("BEGIN")
             c.execute(f"DROP TABLE {t('ao')}")
             c.execute(f"CREATE TABLE {t('ao')} AS SELECT 7 AS z")  # (the transaction's own too, T8)
-            c.execute(f"CREATE VIEW {t('ao')}_v AS SELECT 1 AS one")  # (DDL that runs at once: the drop and the table at once first)
+            c.execute(f"CREATE SEQUENCE {t('ao')}_v")  # (DDL that runs at once: the drop and the table at once first)
             c.execute("ROLLBACK")
             r["at once"] = ([x[0] for x in o.execute(f"SELECT z FROM {t('ao')}").fetchall()], any(f"So did the DROP TABLE of {t('ao')}" in m for m in notes))
         t2[door] = r
@@ -21939,9 +21964,9 @@ def begin():
             c.execute("BEGIN")
             c.execute(f"ALTER TABLE {t('ao')} ADD COLUMN k INT")
             c.execute(f"INSERT INTO {t('ao')} VALUES (3, 30)")
-            c.execute(f"CREATE VIEW {t('ao')}_x AS SELECT 1 AS z")  # (runs at once: the ALTER first)
+            c.execute(f"CREATE SEQUENCE {t('ao')}_x")  # (runs at once: the ALTER first)
             c.execute("COMMIT")
-            r["at once"] = (cols(o, t("ao")), rows(o, t("ao")), len(rows(o, f"{t('ao')}_x", "z")), any(f"So did the ALTER TABLE of {t('ao')}" in m for m in notes))
+            r["at once"] = (cols(o, t("ao")), rows(o, t("ao")), o.execute(f"SELECT nextval('{t('ao')}_x')").fetchone()[0], any(f"So did the ALTER TABLE of {t('ao')}" in m for m in notes))
         t3[door] = r
     # ... and its statements read the table as it is now (READ COMMITTED): rows another session adds after the ALTER, tiered and
     # their log let go meanwhile, read from where they are, with the ALTER's column. Its own node, which keeps no log once tiered.
@@ -22154,7 +22179,7 @@ def begin():
             o.execute(f"ALTER TABLE {t('ra')} RENAME TO {t('ra')}3")
             r["raced"] = (err(c, "COMMIT"), rows(o, f"{t('ra')}2"), rows(o, f"{t('ra')}3"))
             c.execute("ROLLBACK")
-            for one, two, after in (("p", "q", None), ("pc", "qc", f"COMMENT ON TABLE {t('pc')} IS 'swapped'")):
+            for one, two, after in (("p", "q", None), ("pc", "qc", f"CREATE SEQUENCE {t('pc')}_seq")):
                 c.execute("BEGIN")
                 c.execute(f"ALTER TABLE {t(one)} RENAME TO {t(one)}_tmp")
                 c.execute(f"ALTER TABLE {t(two)} RENAME TO {t(one)}")
@@ -23082,9 +23107,9 @@ def round7():
     checks["N2: an UPDATE of a materialized view's table, and an UPDATE or DELETE of a merge table: refused by name (0A000), in a transaction and outside one"] = \
         all(v == ["0A000", "0A000"] for v in refused.values())
 
-    # N7: two transactions insert id 5 into an append table with ON CONFLICT (id) DO NOTHING. The second waits for the
+    # N7: two transactions insert id 5 into a table with a UNIQUE (id) and no key, ON CONFLICT (id) DO NOTHING. The second waits for the
     # first's lock (its conflict target), and after the first COMMITs it reads that row and does nothing: one row.
-    q("CREATE TABLE onc (id BIGINT, v VARCHAR)")
+    q("CREATE TABLE onc (id BIGINT UNIQUE, v VARCHAR)")
     t1, t2 = "round7-n7-first", "round7-n7-second"
     http(A.port, "BEGIN", t1)
     first = http(A.port, "INSERT INTO onc (id, v) VALUES (5, 'a') ON CONFLICT (id) DO NOTHING", t1)
@@ -23099,7 +23124,7 @@ def round7():
     committed2 = http(A.port, "COMMIT", t2)
     onc_rows = q("SELECT count(*) AS n FROM onc WHERE id = 5")[0]["n"]
     info["n7"] = {"first": first[:2], "second_waited": waited, "second": second.get("r", ("none",))[:2], "commit1": committed1[:2], "commit2": committed2[:2], "rows": onc_rows}
-    checks["N7: two transactions insert id 5 into an append table with ON CONFLICT (id) DO NOTHING: the second waits for the first's lock, and one row is there after both COMMIT"] = \
+    checks["N7: two transactions insert id 5 into a table with a UNIQUE (id) and no key, ON CONFLICT (id) DO NOTHING: the second waits for the first's lock, and one row is there after both COMMIT"] = \
         first[0] == 200 and waited and second.get("r", (0,))[0] == 200 and committed1[0] == 200 and committed2[0] == 200 and onc_rows == 1
 
     # N3: a locking read in REPEATABLE READ keeps the snapshot BEGIN saw: a row another transaction changed after it is still
@@ -25009,12 +25034,12 @@ def constraints():
     q('CREATE UNIQUE INDEX "User_email_key" ON "User"("email")')
     q('CREATE UNIQUE INDEX IF NOT EXISTS "User_email_key" ON "User"("email")')
     q('INSERT INTO "User" VALUES (1, \'p@x\')')
-    by_index = [err('INSERT INTO "User" VALUES (2, \'p@x\')'), err('CREATE UNIQUE INDEX ON "User" (lower(email))'), err('CREATE UNIQUE INDEX ON "User" (id) WHERE id > 0')]
-    q('DROP INDEX "User_email_key"')
+    by_index = [err('INSERT INTO "User" VALUES (2, \'p@x\')'), q('CREATE UNIQUE INDEX ON "User" (lower(email))'), q('CREATE UNIQUE INDEX ON "User" (id) WHERE id > 0'), err('INSERT INTO "User" VALUES (2, \'P@X\')'), err('INSERT INTO "User" VALUES (1, \'other\')')]
+    q('DROP INDEX "User_email_key", "User_lower_idx", "User_id_idx"')
     q('INSERT INTO "User" VALUES (2, \'p@x\')')
     info["index"] = by_index
-    checks["CREATE UNIQUE INDEX [IF NOT EXISTS] on columns is a UNIQUE (23505), DROP INDEX drops it; on an expression or with WHERE refused"] = \
-        by_index[0][1] == "23505" and "User_email_key" in by_index[0][2] and by_index[1][0] == by_index[2][0] == 400 and \
+    checks["CREATE UNIQUE INDEX [IF NOT EXISTS] on columns, on an expression and with WHERE is a UNIQUE (23505); DROP INDEX drops each"] = \
+        all(r[1] == "23505" and name in r[2] for r, name in zip(by_index[:1] + by_index[3:], ("User_email_key", "User_lower_idx", "User_id_idx"))) and \
         q('SELECT count(*) AS n FROM "User"')[0]["n"] == 2
     q("ALTER TABLE users RENAME COLUMN email TO mail")
     renamed = err("INSERT INTO users VALUES (600, 'a@x', 'renamed')")
@@ -27302,6 +27327,7 @@ def formats():
             q(f"SELECT * FROM read_csvw('{d}/semi.csvw', delim => ';', header => 'false') WHERE column_2 = 'y'") == [{"column_1": 2, "column_2": "y"}]
         # The CSV corpus (step 15-6c): the same bytes as .csv and as .csvw, read by both readers with the same options. Per case:
         # the rows and column types are the built-in reader's; where the built-in reader refuses, read_csvw refuses too.
+        LATE = "2,000 ints, the 1,500th a float"
         CORPUS = [
             ("plain", b"id,name,amount\n1,ann,10.5\n2,bo,3.25\n3,cy,7\n", {}),
             ("no trailing newline", b"id,name,amount\n1,ann,10.5\n2,bo,3.25\n3,cy,7", {}),
@@ -27324,7 +27350,7 @@ def formats():
             ("fifty columns", (",".join(f"c{c}" for c in range(50)) + "\n" +
                                "\n".join(",".join(str(r * 50 + c) for c in range(50)) for r in range(5)) + "\n").encode(), {}),
             ("int column, last row a word", b"n\n1\n2\n3\n4\n5\nx\n", {}),
-            ("2,000 ints, the 1,500th a float", ("n\n" + "\n".join("1.5" if k == 1500 else str(k) for k in range(1, 2001)) + "\n").encode(), {}),
+            (LATE, ("n\n" + "\n".join("1.5" if k == 1500 else str(k) for k in range(1, 2001)) + "\n").encode(), {}),
             ("a long field", b"id,text\n1," + b"x" * 100_000 + b"\n", {}),
             ("decimals with trailing zeros", b"id,price\n1,1.50\n2,2.00\n", {}),
         ]
@@ -27346,7 +27372,15 @@ def formats():
                 opts = opts_of(options)
                 csv_sql, csvw_sql = f"read_csv('{path}.csv'{opts})", f"read_csvw('{path}.csvw'{opts})"
                 built = refused(f"SELECT * FROM {csv_sql}")
-                if built:
+                if name == LATE:
+                    # (a cell that its column's guessed type can't hold: ours reads the column again as a wider one, ADR-188;
+                    # the extension guesses by itself, and names the row)
+                    check = f"CSV corpus: {name}: read_csv reads all as DOUBLE, and read_csvw refuses the row by its line"
+                    types, said = q(f"DESCRIBE SELECT * FROM {csv_sql}"), str(refused(f"SELECT * FROM {csvw_sql}"))
+                    checks[check] = not built and [c["column_type"] for c in types] == ["double precision"] and "at line 1500" in said
+                    if not checks[check]:
+                        print(f"formats corpus {name}: built-in {built or types} csvw {said}")
+                elif built:
                     csvw_refusal = refused(f"SELECT * FROM {csvw_sql}")
                     checks[check] = bool(built) and bool(csvw_refusal)
                     if not checks[check]:
@@ -30476,7 +30510,7 @@ def registry():
     indexes = lambda: [r["name"] for r in q("SELECT name FROM pondra.objects WHERE kind = 'index' ORDER BY name")]
     renamed = indexes()
     refused_ix = [http(s) for s in ("CREATE INDEX v_idx ON eu_orders (id)", "CREATE INDEX ON visits (nothing)", "CREATE INDEX ON visits USING hnsw (path)",
-                                    "CREATE UNIQUE INDEX ON visits (lower(path))", "CREATE TABLE visits_path (x INT)", "CREATE INDEX visits ON totals (region)")]
+                                    "CREATE UNIQUE INDEX ON visits ((path || now()::text))", "CREATE TABLE visits_path (x INT)", "CREATE INDEX visits ON totals (region)")]
     q("ALTER TABLE visits DROP COLUMN path")
     after_column = indexes()
     q("CREATE INDEX ON totals (region)")
@@ -36439,11 +36473,11 @@ def variables():
         got["listed"] == [{"name": "day", "value": "2026-09-29", "type": "Date32", "declared": "DATE"}] \
         and got["listed again"] == [{"name": "day", "value": "2026-09-30", "type": "Date32", "declared": "DATE"}]
     # A struct variable's field is `$s.a` (1.1 reads a pipeline's `$daily.rows` so); a field of a value that is no struct is
-    # refused by DataFusion's words, so the form is kept free for 1.1 and means nothing else in the meantime (R5).
+    # refused in Postgres's words, so the form is kept free for 1.1 and means nothing else in the meantime (R5).
     got["field"] = q("DECLARE $s = named_struct('a', 1); SELECT $s.a AS v", {})
     got["field of a date"] = _raises_text(lambda: q("DECLARE $d = DATE '2026-09-30'; SELECT $d.from AS v", {}))
     checks["$s.a reads a struct variable's field; a field of a DATE is refused (not a struct): the form stays free for 1.1"] = \
-        got["field"] == [{"v": 1}] and "is not Struct" in got["field of a date"]
+        got["field"] == [{"v": 1}] and "not a composite type" in got["field of a date"]
     # A file's parameters, and runs.
     daily = ("-- The day to load\nDECLARE PARAMETER $day DATE = DATE '2026-09-29';\n-- $region: where the orders come from\nDECLARE PARAMETER $min DOUBLE DEFAULT 0;\n"
              "SELECT count(*) AS n, sum(amount) AS total, $region AS region FROM orders WHERE day = $day AND amount >= $min;\n")
@@ -38417,7 +38451,7 @@ finally {{ await db.close?.(); }}"""
         return out
     # The shell prints its errors without a SQLSTATE (the header `x-pondra-sqlstate` carries it), so the
     # codes this matrix checks are named by the words of their messages.
-    shell_words = [("violates check constraint", "23514"), ("not found", "42P01"), ("no table", "42P01"), ("is a backup, so it is read-only", "25006"), ("SET LOCATION moves a lake held in memory", "0A000"), ("come in 1.1", "0A000")]
+    shell_words = [("violates check constraint", "23514"), ("not found", "42P01"), ("no table ", "42P01"), ("is a backup, so it is read-only", "25006"), ("SET LOCATION moves a lake held in memory", "0A000"), ("come in 1.1", "0A000")]
     def via_cli(stmts):
         # The shell on the lake, one process for the feature's statements: one session (`shell.rs`). It has no
         # `--url`, so it starts a node on the lake, which joins this one as a follower; its own address is an

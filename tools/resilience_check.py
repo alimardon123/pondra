@@ -1095,8 +1095,19 @@ def doors(a):
         check("…each of them in the table exactly once", rows == {"n": sent[0], "d": sent[0], "lo": 0, "hi": sent[0] - 1}, rows)
         info["Kafka records of a producer that gave up on some: sent, delivered, given up"] = (h_sent[0], len(h_ok), len(h_failed))
         rows = {r["k"]: r["n"] for r in call(base, "POST", "/sql", b"SELECT k, count(*) AS n FROM kev2 GROUP BY k", timeout=60)}
-        wrong = [(k, rows.get(k)) for k in h_ok if rows.get(k) != 1] + [(k, rows[k]) for k in h_failed if rows.get(k, 0) > 1]
-        check("a producer that gave up on records and began a new epoch: each delivered one there once, none twice", h_failed and not wrong and len(rows) <= h_sent[0], (len(h_failed), wrong[:5]))
+        # (but the rest of a batch whose answer was lost and whose first records then timed out: librdkafka takes those out of its queue
+        # and sends the others again under the new epoch, so they can be there twice, whatever the broker: rd_kafka_broker_toppar_msgq_scan.
+        # Such a run of records starts right after one it gave up on)
+        gave_up, twice = set(h_failed), {k for k, n in rows.items() if n == 2}
+
+        def sent_again(k):
+            while k in twice:
+                k -= 1
+            return k in gave_up
+
+        wrong = [(k, rows.get(k)) for k in h_ok if rows.get(k) != 1 and not sent_again(k)] + [(k, rows[k]) for k in h_failed if rows.get(k, 0) > 1 and not (k in twice and sent_again(k))]
+        info["…of those, there twice: sent again under the new epoch, behind one given up"] = len(twice)
+        check("a producer that gave up on records and began a new epoch: each delivered one there, none twice but what it sent again behind one it gave up on", h_failed and not wrong and len(rows) <= h_sent[0], (len(h_failed), wrong[:5]))
         consumer = ck.Consumer({"bootstrap.servers": ",".join(f"127.0.0.1:{k}" for k in kafkas), "group.id": "resilience", "auto.offset.reset": "earliest", "enable.auto.commit": False})
         consumer.subscribe(["kev"])
         seen, deadline = set(), time.time() + 60

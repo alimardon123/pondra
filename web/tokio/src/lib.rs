@@ -448,6 +448,16 @@ pub mod runtime {
         pub fn enter(&self) -> EnterGuard<'_> {
             EnterGuard(std::marker::PhantomData)
         }
+
+        /// How the runtime runs its tasks: on one thread, a page's (no handle is ever given on a page, so this is for the core to name).
+        pub fn runtime_flavor(&self) -> RuntimeFlavor { RuntimeFlavor::CurrentThread }
+    }
+
+    /// The threads a runtime runs its tasks on, by tokio's names.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RuntimeFlavor {
+        CurrentThread,
+        MultiThread,
     }
 
     /// What `Handle::enter` gives: on a page, nothing to leave.

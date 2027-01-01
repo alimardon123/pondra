@@ -463,12 +463,18 @@ pub fn local(lake: &Lake, name: &str) -> Option<String> { local_in(&lake_name(la
 /// A name for something new in this lake: its schema exists and its parts are fine. `public.t`
 /// is `t`.
 pub async fn new_name(lake: &Lake, name: &str) -> Result<String> {
+    let (s, t) = fine(name)?;
+    ensure!(has_schema(lake, s).await?, "{}", no_schema(s));
+    Ok(join(s, t))
+}
+
+/// The schema and the name in it that `name` says, each one a name may be.
+pub(crate) fn fine(name: &str) -> Result<(&str, &str)> {
     let (s, t) = split(name);
     check(s)?;
     check(t)?;
     ensure!(!t.contains('.'), crate::codes::coded("42602", format!("{name}: a name is table, schema.table or lake.schema.table")));
-    ensure!(has_schema(lake, s).await?, "{}", no_schema(s));
-    Ok(join(s, t))
+    Ok((s, t))
 }
 
 /// What a `DROP … IF EXISTS` says of each of `names` that isn't there, in the words of Postgres's notice.
@@ -567,6 +573,7 @@ pub enum Ddl {
     HistoryLog, // the query history's (`pondra.history`, `history.rs`)
     MonitorsLog, // the monitors' sweep's (`pondra$monitors`, `monitors.rs`)
     Fed { table: String, columns: std::collections::BTreeMap<String, crate::column_lineage::Sources> }, // what a write's columns come from (`column_lineage.rs`)
+    UsersEach(Vec<crate::users::Change>), // one statement's several, `GRANT SELECT ON a, b TO r`, `DROP ROLE a, b`
     Users(crate::users::Change), // CREATE USER and ROLE, GRANT, REVOKE, CREATE TOKEN (ADR-035: `users.rs`)
     Shares(crate::shares::Change), // CREATE SHARE and RECIPIENT, GRANT SELECT ON SHARE (ADR-046: `shares.rs`)
     Unless { name: String, kind: String, then: Box<Ddl> }, // CREATE … IF NOT EXISTS: nothing if a `kind` ("relation", "routine", "task") of that name is there
@@ -592,6 +599,21 @@ pub enum Ddl {
     Constraint { table: String, change: crate::constraints::Change }, // ALTER TABLE … ADD | DROP CONSTRAINT (`constraints.rs`)
 }
 pondra_base::kind_inside!(Ddl, "op");
+
+impl Ddl {
+    /// The tables it makes, changes or drops, by the names it gives them (`write::Stmt::wrote`): none for what isn't a table's, a
+    /// view's definition, a routine, a grant or a comment.
+    pub(crate) fn tables(&self) -> Vec<String> {
+        match self {
+            Ddl::DropTable { name, .. } | Ddl::Undrop { name } | Ddl::Clone { name, .. } | Ddl::GiveOut { name, .. } | Ddl::Object(crate::objects::Op::OrAlterTable { name, .. }) => vec![name.clone()],
+            Ddl::AlterColumn { table, .. } | Ddl::Constraint { table, .. } | Ddl::Index(crate::index::Change::Create { table, .. }) => vec![table.clone()],
+            Ddl::RenameTable { name, to, .. } => vec![name.clone(), crate::protect::beside(name, to)],
+            Ddl::Swap { name, with } => vec![name.clone(), with.clone()],
+            Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => then.tables(),
+            _ => vec![],
+        }
+    }
+}
 
 /// One step of a staged replace (`Ddl::Staged`, audit 12-10 M1): `Make` holds the statement's `Ddl::Replacing` as sent; `Swap` takes
 /// the staged view's place in one commit; `Drop` lets the staged view go. `Unmake` lets go of the view of this id that a plain CREATE made and
@@ -1099,6 +1121,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::MonitorsLog => crate::monitors::create_log(lake).await,
         Ddl::Fed { table, columns } => crate::column_lineage::keep(lake, &table, columns).await,
         Ddl::Users(c) => crate::users::apply(lake, c).await,
+        Ddl::UsersEach(all) => crate::users::apply_each(lake, all).await,
         Ddl::Shares(c) => crate::shares::apply(lake, c).await,
         Ddl::AttachOutside { name, url, kind, options, connection } => {
             not_system(&name, "attach it under another name")?;
@@ -2101,9 +2124,10 @@ impl Reads {
         self.sql(sql, "reads");
     }
 
-    /// The table a statement writes, as `writes`. (`write::parse` runs the write front: only here, never for a view's SQL)
+    /// The tables a statement writes, as `writes`. (`write::parse` runs the write front: only here, never for a view's SQL)
     fn wrote(&mut self, sql: &str) {
-        self.names.extend(crate::write::parse(sql).and_then(|s| s.wrote()).and_then(|(t, _)| stored_name(&t)).map(|t| (t, "writes")));
+        let (tables, _) = crate::write::parse(sql).and_then(|s| s.wrote()).unwrap_or_default();
+        self.names.extend(tables.iter().filter_map(|t| stored_name(t)).map(|t| (t, "writes")));
     }
 
     /// What an extension's object says it reads and writes (`Kind::lineage`): what it writes first, as `run` keeps it, so a
@@ -2785,8 +2809,17 @@ async fn given_refused(lake: &Lake, name: &str, meta: &TableMeta, format: &str) 
 /// the rename (`carried_readers`, `tables_renamed`), except where `stays` (`readers_follow`); a share
 /// hands out the renamed table, under the name it had there. A materialized view's rename is `rename_view`.
 async fn rename(lake: &Lake, name: &str, to: &str, stays: bool, binding: Option<Binding>) -> Result<Value> {
-    let (name, to) = rename_names(lake, name, to).await?;
-    ensure!(!taken(lake, &to).await?, "{to} exists already");
+    let said = to;
+    let (name, to) = rename_names(lake, name, said).await?;
+    if taken(lake, &to).await? {
+        if in_place(&name, said, &to) {
+            return Ok(j!({"table": name, "renamed": to}));
+        }
+        if !taken(lake, &name).await? {
+            renamable_alone(lake, &name).await?; // (what isn't there is told first)
+        }
+        bail!("{to} exists already");
+    }
     unclaimed(lake, &to).await?;
     let staying: Vec<&str> = if stays { vec![name.as_str()] } else { vec![] };
     let said: Vec<(&str, Binding)> = binding.map(|b| (name.as_str(), b)).into_iter().collect();
@@ -3000,6 +3033,12 @@ pub(crate) async fn rename_names(lake: &Lake, name: &str, to: &str) -> Result<(S
     Ok((name, to))
 }
 
+/// Is a rename to `said`, read as `to`, `name`'s own whole name? A SET SCHEMA to the schema it is in, which is done as it is
+/// (Postgres's; Rails and Alembic write one for every table). A bare name of its own is refused as taken.
+pub(crate) fn in_place(name: &str, said: &str, to: &str) -> bool {
+    said.contains('.') && name == to
+}
+
 /// Does the lake have a table or view called `name`? (A sequence's or an index's name: `unclaimed`.)
 pub(crate) async fn taken(lake: &Lake, name: &str) -> Result<bool> {
     Ok(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_some() || lake.cat.get::<StoredView>(&query_key(name)).await?.is_some()
@@ -3193,7 +3232,7 @@ async fn alike(lake: &Lake, a: &str, b: &str) -> Result<()> {
     let ma = lake.cat.get::<TableMeta>(&table_key(a)).await?.ok_or_else(|| anyhow::anyhow!("no table {a}"))?;
     let mb = lake.cat.get::<TableMeta>(&table_key(b)).await?.ok_or_else(|| anyhow::anyhow!("no table {b}"))?;
     fn stored(m: &TableMeta) -> Vec<(u32, &str, &str, &str, bool)> { m.list().columns.iter().map(|c| (c.id, c.stored_name(), c.name.as_str(), c.dtype.as_str(), c.dropped)).collect() }
-    let same = crate::objects::table_sql("t", &ma) == crate::objects::table_sql("t", &mb) && stored(&ma) == stored(&mb);
+    let same = crate::objects::definition("t", &ma) == crate::objects::definition("t", &mb) && stored(&ma) == stored(&mb);
     ensure!(same, crate::codes::coded("42809", format!("{a} and {b} differ in more than their rows: a swap exchanges two tables alike (CREATE TABLE {b} CLONE {a} makes one)")));
     Ok(())
 }
@@ -3460,6 +3499,11 @@ pub(crate) fn view_label(r: &str) -> Option<(&'static str, &str)> {
         (None, Some(v)) => Some(("VIEW", v)),
         _ => None,
     }
+}
+
+/// `still_used` for the constraint `name` of `table`, which FOREIGN KEYs (`keys`) rest on.
+pub(crate) fn constraint_used(name: &str, table: &str, keys: &[String]) -> anyhow::Error {
+    still_used(&link_label(name, table), "read", keys, Some(format!("ALTER TABLE {table} DROP CONSTRAINT {name} CASCADE")))
 }
 
 /// The 2BP01 refusal (dependent_objects_still_exist) for a drop that `readers` (`how`: read, followed, called) stand in the way
@@ -3949,7 +3993,7 @@ pub(crate) async fn readers_refuse(lake: &Lake, name: &str, m: &TableMeta, colum
 /// where the stored type is the column's own or widens (`widens`), and no other check of the rows is needed: false for an enum;
 /// a type the lake checks as it is written (uuid, JSON, JSONB, one `column_types::stored` knows) when the column doesn't hold
 /// that very type; a moment that loses digits past the second (`Narrowed::Places`: rounded, so the rows are written again); a
-/// column a partition, a spec or a whole-table rule reads; and a REAL a CHECK reads (`c::text` and `c * c` are others of the same
+/// column a partition, a spec or a whole-table rule reads; and a REAL a CHECK or a UNIQUE's expression reads (`c::text` and `c * c` are others of the same
 /// value as a DOUBLE).
 pub(crate) async fn reads_as(lake: &Lake, m: &TableMeta, column: &str, sql_type: &str) -> Result<bool> {
     let Some(stored) = m.stored(column).map(str::to_string) else { return Ok(false) };
@@ -3966,7 +4010,7 @@ pub(crate) async fn reads_as(lake: &Lake, m: &TableMeta, column: &str, sql_type:
     let (old, new) = (crate::answer::dtype(&m.col(&stored).expect("a live column").dtype)?, crate::answer::dtype(&planned)?);
     let real = old != new && matches!(old, datafusion::arrow::datatypes::DataType::Float32);
     let reads = |check: &str| crate::rules::alter::check_reads(check, column);
-    let checked = m.expect.iter().any(|e| reads(&e.check) && crate::rules::whole::is_whole(e)) || real && m.checks.iter().any(|(_, check)| reads(check));
+    let checked = m.expect.iter().any(|e| reads(&e.check) && crate::rules::whole::is_whole(e)) || real && (m.checks.iter().any(|(_, check)| reads(check)) || m.constraints.iter().any(|c| c.over.is_some() && crate::over::reads(c).iter().any(|r| r == column)));
     if partition || checked {
         return Ok(false);
     }
@@ -4042,6 +4086,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             }
             m.rename_column(&stored, &to);
             rename_link_key(m, name, column, &to); // (its own links to its own column, a self-reference, follow it in a transaction too)
+            m.constraints.iter_mut().for_each(|c| crate::over::renamed(c, column, &to));
             for condition in m.checks.iter_mut().map(|(_, c)| c).chain(m.expect.iter_mut().map(|e| &mut e.check)) {
                 *condition = crate::rules::alter::check_renamed(condition, column, &to); // (its checks are in SQL's names: they follow it)
             }
@@ -4133,6 +4178,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                     return Err(crate::codes::coded("0A000", format!("{column} is read by whole-table rule {}, whose running totals keep its type: drop the rule, change the type, then add it again", e.name)));
                 }
                 m.retype_column(&stored, crate::answer::type_name(&new));
+                m.constraints.iter().filter(|c| crate::over::reads(c).iter().any(|r| r == column)).try_for_each(|c| crate::over::planned(m, c))?;
                 j!({"column": column, "type": m.col(&stored).map(|c| c.dtype.as_str())})
             }
         }
@@ -5013,7 +5059,7 @@ async fn keep_readers_body(lake: &Lake, name: &str, column: &str, was: Vec<(Stri
                 }
                 v.sql = f;
                 if let Some(r) = v.rerun.as_mut() {
-                    r.top = None; // (what CREATE found of its old query)
+                    (r.top, r.counted) = (None, None); // (what CREATE found of its old query)
                 }
             }
             let follows = v.sessions.is_none() && v.once.is_none() && m.history.is_none() && m.finish.is_none() && crate::views::shown(v.query()) == v.query();
@@ -5163,7 +5209,7 @@ pub(crate) async fn view_there(lake: &Lake, name: &str) -> Result<bool> {
     Ok(lake.cat.get::<StoredView>(&query_key(name)).await?.is_some() || feed_of(lake, name).await?.is_some() || materialized_entry(lake, name).await?.is_some())
 }
 
-/// A topic's view `name`: its table and feed, as CREATE makes it and a replace's trial (`explain_view::plans`, under `DRY`).
+/// A topic's view `name`: its table and feed, as CREATE makes it and a replace's trial (`explain_view::plans`, in a `Draft`).
 pub(crate) async fn feed_made(lake: &Lake, name: &str, sql: &str, topic: &str, options: &std::collections::BTreeMap<String, String>) -> Result<()> {
     (crate::views::feeder()?.create)(lake, name, sql, topic, options).await
 }

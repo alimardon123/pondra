@@ -229,11 +229,15 @@ impl Table {
         self.leave_all(owner);
     }
 
-    /// `owner`'s next locks are of `part` of its transaction (`Req::part`).
-    fn in_part(&mut self, owner: &str, part: u32) {
+    /// `owner`'s next locks are of `part` of its transaction (`Req::part`). Its lease begins with it, as a `sweep` before its first lock
+    /// is asked for forgets the part of one that has none.
+    fn in_part(&mut self, owner: &str, part: u32, now: Instant) {
         match part {
             0 => self.parts.remove(owner),
-            n => self.parts.insert(owner.to_string(), n),
+            n => {
+                self.renew(owner, now);
+                self.parts.insert(owner.to_string(), n)
+            }
         };
     }
 
@@ -822,7 +826,7 @@ pub async fn serve(lake: &Lake, r: Req) -> Result<Taken> {
     } else if let Some(part) = r.back_to {
         table(lake)?.lock().unwrap().back_to(&r.owner, part, Instant::now());
     } else {
-        table(lake)?.lock().unwrap().in_part(&r.owner, r.part);
+        table(lake)?.lock().unwrap().in_part(&r.owner, r.part, Instant::now());
         if let Some(want) = r.want {
             return take_free(lake, &r.owner, &r.keys, want);
         }
@@ -1492,9 +1496,9 @@ mod tests {
     fn what_was_taken_since_a_savepoint_is_let_go_of() {
         let (mut t, now) = (lease_table(), Instant::now());
         assert!(granted(t.ask("a", "before", now)));
-        t.in_part("a", 1);
+        t.in_part("a", 1, now);
         assert!(granted(t.ask("a", "before", now)) && granted(t.ask("a", "one", now)));
-        t.in_part("a", 2);
+        t.in_part("a", 2, now);
         assert!(granted(t.ask("a", "two", now)));
         let (mut b, _) = waiting(t.ask("b", "two", now)).expect("held");
         t.back_to("a", 2, now);
@@ -1507,6 +1511,12 @@ mod tests {
         assert!(granted(t.ask("d", "one", now)) && granted(t.ask("d", "two", now)) && waiting(t.ask("d", "before", now)).is_some());
         t.release("a", now);
         assert!(t.parts.is_empty() && !t.held.contains_key("a"));
+        // (its first lock is of a savepoint's part, and another's ask sweeps the table before it is asked for)
+        t.in_part("e", 1, now);
+        t.sweep(now);
+        assert!(granted(t.ask("e", "first", now)));
+        t.back_to("e", 1, now);
+        assert!(granted(t.ask("f", "first", now)));
     }
 
     /// `SKIP LOCKED`'s asking (ADR-166): the first keys no one else holds, in the order asked, and never a place in a queue.

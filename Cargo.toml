@@ -10,8 +10,8 @@ publish = false # (not on crates.io yet: pip and npm carry the binary)
 [features]
 default = ["server", "wasm-host", "spark"]
 # A node: the lake and its doors. Without it the library is the parts a browser build shares (`src/lib.rs`).
-# DataFusion's decoders and encoders for compressed CSV and JSON (gzip, zstd, bzip2, xz) are a node's: a page has none,
-# and refuses a compressed file by name (`ext_names::compression`).
+# DataFusion's encoders and decoders for compressed CSV and JSON are a node's: a page reads gzip and zstd (`unpacked`), and refuses
+# bzip2 and xz by name (`ext_names::compression`).
 server = ["lake", "doors", "datafusion/compression"]
 # What answers a statement: the store, catalog, log, writes, DDL, transactions, queries, views and the rest
 # (designs/page-same-core.md §1). A page is to build it too: the deps here that a page can't build (SlateDB, moka,
@@ -75,6 +75,7 @@ chrono = { version = "0.4", default-features = false } # (already built for obje
 url = "2"
 http = { version = "1" } # (an AWS catalog's requests signed by object_store's signer, which takes http's; already built for reqwest)
 regex = "1" # (COPY FROM: its NULL string; already built for arrow-csv)
+regex-syntax = "0.8" # (a pattern's parts, `pg_steps`; already built for regex)
 aho-corasick = "1" # (the front's one matcher over every pass's trigger, `passes.rs`; already built for regex)
 base64 = "0.22" # (Flight's basic-auth handshake; already built for object_store)
 object_store_df = { package = "object_store", version = "0.13", default-features = false }
@@ -122,6 +123,7 @@ bytes.workspace = true
 uuid.workspace = true
 clap = { version = "4", features = ["derive", "string"], optional = true } # (`string`: flags named at run time, from the settings table)
 futures.workspace = true
+parking_lot = "0.12" # (the lock around rows made as they are read, as datafusion has it: `series.rs`; already built for it)
 hashbrown = { version = "0.17", default-features = false } # (a hash table whose entries a set updates in place: `one_set.rs`; already built for datafusion)
 async-trait.workspace = true
 lru.workspace = true

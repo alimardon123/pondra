@@ -22,6 +22,8 @@
     and Spark SQL's own function examples through spark.sql (spark_golden/check_sql.py), then the methods for SQL's
     statements, Python's and JavaScript's (statements_check.py).
 
+11. The usual ways to open a Spark session answer as PySpark's own, and where its lake is (spark_openings.py, ADR-225).
+
   frames_check.py [--only name,…] [--port 8830]      (pondra.spark vs PySpark: spark_check.py)
 """
 import argparse, contextlib, datetime as dt, decimal, io, ipaddress, json, math, os, random, shutil, subprocess, sys, tempfile, time, uuid
@@ -36,6 +38,7 @@ import polars as pl
 import pyarrow as pa
 
 import pondra
+import spark_openings
 from pondra import col, lit, when
 
 
@@ -1009,6 +1012,13 @@ def main():
         made = values()
         print(json.dumps({"values": made}), flush=True)
         kept.update(made)
+        from pondra.spark import SparkSession
+        os.makedirs(os.path.join(tmp, "openings"))
+        opens = spark_openings.openings(SparkSession, os.path.join(tmp, "opened"))
+        opened = {name: opens.get(name) == want or [opens.get(name), want] for name, want in spark_openings.WANT.items()}
+        opened.update(spark_openings.places(SparkSession, os.path.join(tmp, "openings")))
+        print(json.dumps({"openings": opened}, ensure_ascii=False), flush=True)
+        kept.update((name, right is True) for name, right in opened.items())
         given = streams(con)
         print(json.dumps({"streams": given}), flush=True)
         kept.update(given)

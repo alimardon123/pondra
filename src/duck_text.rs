@@ -10,7 +10,7 @@ use datafusion::common::Result;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
-use pondra_base::columnar;
+use pondra_base::{columnar, pg_matches};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -71,7 +71,7 @@ impl ScalarUDFImpl for RegexpExtractAll {
                 let options = flags.map_or("", |f| f.value(i));
                 let re = match compiled.take() {
                     Some((key, re)) if key == (pattern, options) => re,
-                    _ => compile(pattern, options)?,
+                    _ => pg_matches::regex(pattern, &pg_matches::duck_flags(options)?)?,
                 };
                 let group = groups.map_or(0, |g| g.value(i));
                 for caps in all_matches(&re, text) {
@@ -91,20 +91,6 @@ impl ScalarUDFImpl for RegexpExtractAll {
             Ok(array)
         })
     }
-}
-
-/// `pattern` with DuckDB's options, in Postgres's letters: its `l` (a literal text) is Postgres's `q`, and its `m`, `n` and `p`
-/// each keep `.` from a newline, Postgres's `p`. `g` is refused as DuckDB refuses it outside regexp_replace (12-06 audit
-/// L15), and so is any other letter.
-fn compile(pattern: &str, options: &str) -> Result<regex::Regex> {
-    let flags = options.chars().map(|o| match o {
-        'i' | 'c' | 's' => Ok(o),
-        'l' => Ok('q'),
-        'm' | 'n' | 'p' => Ok('p'),
-        'g' => Err(bad("Option 'g' (global replace) is only valid for regexp_replace")),
-        other => Err(bad(format!("Unrecognized Regex option {other}"))),
-    });
-    pondra_base::pg_matches::regex(pattern, &flags.collect::<Result<String>>()?)
 }
 
 /// The matches of `re` in `s` as RE2 gives them: an empty match right after a match that isn't empty is kept (`a*` in
@@ -326,6 +312,7 @@ mod tests {
             ("SELECT regexp_extract_all('ABC', 'b', 0, 'ci')", "[B]"),
             ("SELECT regexp_extract_all('ABC', 'b', 0, 'ic')", "[]"),
             ("SELECT regexp_extract_all('xyz', '\\d')", "[]"),
+            ("SELECT regexp_extract_all('a1\na2', 'a.*')", "[a1, a2]"),
             ("SELECT regexp_extract_all('xyz', '\\d', 5)", "[]"),
             ("SELECT regexp_extract_all('a.c', '.', 0, 'l')", "[.]"),
             ("SELECT regexp_extract_all('héllo', '.')", "[h, é, l, l, o]"),

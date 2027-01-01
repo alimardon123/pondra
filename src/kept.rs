@@ -115,8 +115,8 @@ static REFUSED: &[Refused] = &[
     kept(&["SHOW", "CREATE", "DASHBOARD"], DASHBOARD),
     kept(&["SHOW", "DASHBOARDS"], DASHBOARD),
     kept(&["COMMENT", "ON", "DASHBOARD"], DASHBOARD),
-    kept(&["GRANT", "EXECUTE", "ON"], GRANT_EXECUTE), // (a bare `GRANT execute TO u` grants a role, as it did)
-    kept(&["REVOKE", "EXECUTE", "ON"], GRANT_EXECUTE),
+    kept(&["GRANT", "EXECUTE", "ON", "PIPELINE"], GRANT_EXECUTE), // (a function is every user's to call: `pg_roles.rs`)
+    kept(&["REVOKE", "EXECUTE", "ON", "PIPELINE"], GRANT_EXECUTE),
     Refused { words: &["GRANT"], says: Says::Read(grant_on, "GRANT SELECT ON PIPELINE nightly TO analyst"), code: "0A000", extension: EXTENSION },
     Refused { words: &["REVOKE"], says: Says::Read(grant_on, "REVOKE SELECT ON DASHBOARD sales FROM analyst"), code: "0A000", extension: EXTENSION },
     Refused { words: &["EXECUTE", "PIPELINE"], says: Says::Read(execute_pipeline, "EXECUTE PIPELINE nightly"), code: "0A000", extension: EXTENSION },
@@ -469,7 +469,7 @@ mod tests {
         assert!(refusal("GRANT SELECT, INSERT ON DASHBOARD d TO r").unwrap().starts_with("GRANT ON DASHBOARD: dashboards come in 1.1"));
         assert!(refusal("REVOKE SELECT ON DASHBOARD d FROM r").unwrap().starts_with("REVOKE ON DASHBOARD: dashboards come in 1.1"));
         assert!(refusal("GRANT EXECUTE ON PIPELINE p TO r").unwrap().starts_with("GRANT EXECUTE comes in 1.1"));
-        assert!(refusal("REVOKE EXECUTE ON FUNCTION f FROM r").unwrap().starts_with("GRANT EXECUTE comes in 1.1"));
+        assert_eq!(refusal("GRANT EXECUTE ON FUNCTION f TO r"), None); // (`pg_roles.rs`)
         assert!(refusal("EXECUTE PIPELINE sales.orders (day => 1)").unwrap().starts_with("EXECUTE PIPELINE: pipelines come in 1.1"));
         assert!(refusal("EXECUTE PIPELINE nightly").unwrap().starts_with("EXECUTE PIPELINE: pipelines come in 1.1"));
         assert_eq!(refusal("CREATE CONNECTION crm TYPE s3"), None); // (the `connections` extension's: `connect.rs`)

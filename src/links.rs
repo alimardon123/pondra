@@ -471,7 +471,7 @@ pub(crate) async fn acts(lake: &Lake, stmt: &Stmt) -> Result<bool> {
     let deletes = matches!(stmt, Stmt::Delete(..)) || matches!(stmt, Stmt::Merge(m) if m.upsert().is_none());
     // (an UPDATE of columns no key can name asks no child's entry)
     let logical = p.logical_ref();
-    let nameable = logical.key.iter().chain(logical.constraints.iter().filter(|c| c.is_checked_unique()).flat_map(|c| &c.columns)).cloned().collect::<Vec<_>>();
+    let nameable = logical.key.iter().chain(logical.constraints.iter().filter(|c| c.is_plain_unique()).flat_map(|c| &c.columns)).cloned().collect::<Vec<_>>();
     if !deletes && !crate::txn::sets_one(stmt, &nameable) {
         return Ok(false);
     }
@@ -963,7 +963,7 @@ pub(crate) fn enforces(stmt: &Stmt) -> bool {
 
 /// `enforces`, of a CREATE TABLE's own words (one whose constraints don't read is left to its own refusal, later).
 pub(crate) fn enforced_in(c: &datafusion::sql::sqlparser::ast::CreateTable) -> bool {
-    let read = crate::rules::create::carried(c).and_then(|(_, links)| crate::rules::create::constraints_of(c, &crate::text::object(&c.name), &links));
+    let read = crate::rules::create::carried(c).and_then(|what| crate::rules::create::constraints_of(c, &crate::text::object(&c.name), &what.links));
     read.is_ok_and(|all| all.iter().any(|k| k.is_held_link()))
 }
 
@@ -1049,17 +1049,34 @@ pub(crate) async fn in_no_key(lake: &Lake, name: &str, m: &TableMeta, what: &str
     Err(coded("0A000", format!("{name} can't be {what} while {} is enforced: ALTER TABLE {table} DROP CONSTRAINT {constraint}, and ADD it again after", crate::ddl::link_label(&constraint, &table))))
 }
 
-/// The enforced keys that name table `name` (its entry `m`) by what its UNIQUE constraint `unique` alone keeps, as a refusal names
+/// The enforced keys that name table `name` (its entry `m`) by what its UNIQUE or PRIMARY KEY `unique` alone keeps, as a refusal names
 /// them: it can't go while there are any.
 pub(crate) async fn rest_on(lake: &Lake, name: &str, m: &TableMeta, unique: &str) -> Result<Vec<String>> {
-    if m.kept_for.is_none() {
-        return Ok(vec![]);
+    let mut less = m.logical();
+    match crate::constraints::is_key(name, m, unique) {
+        true => less.key.clear(),
+        false => less.constraints.retain(|c| c.name != unique),
     }
-    let kept = children(lake, name, &Arc::new(m.clone())).await?;
-    let l = m.logical_ref();
+    let left = left_by(lake, name, m, &less).await?;
+    Ok(left.iter().flat_map(|(child, keys)| keys.iter().map(move |k| crate::ddl::link_label(k, child))).collect())
+}
+
+/// The enforced keys that name table `name` (its entry `m`) by columns that `then`, its entry to be, keeps unique no more: each table
+/// that has some, and their names.
+pub(crate) async fn left_by(lake: &Lake, name: &str, m: &TableMeta, then: &TableMeta) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut left: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if m.kept_for.is_none() && crate::txn::links_to(name).is_empty() {
+        return Ok(left);
+    }
+    let l = then.logical_ref();
     let same = |a: &[String], keys: &[String]| a.len() == keys.len() && a.iter().all(|c| keys.contains(c));
-    let others = |keys: &[String]| same(&l.key, keys) || l.constraints.iter().any(|c| c.name != unique && c.is_checked_unique() && same(&c.columns, keys));
-    Ok(kept.iter().filter(|k| !others(k.link.keys.as_slice())).map(|k| crate::ddl::link_label(&k.link.rule.name, &k.child)).collect())
+    let kept = |keys: &[String]| same(&l.key, keys) || l.constraints.iter().any(|c| c.is_plain_unique() && same(&c.columns, keys));
+    for k in children(lake, name, &Arc::new(m.clone())).await? {
+        if !kept(&k.link.keys) {
+            left.entry(k.child).or_default().push(k.link.rule.name.clone());
+        }
+    }
+    Ok(left)
 }
 
 /// Is `column` (SQL's name) one that an enforced key of table `name` (its entry `m`) has, or names in the table itself?

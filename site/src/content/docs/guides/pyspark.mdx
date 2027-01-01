@@ -47,11 +47,51 @@ SELECT * FROM orders ORDER BY id;
 +----+------+--------+-----+-------+
 ```
 
+## Open a session
+
+A job opens its session as it does with Spark. Only where the lake is may need a line:
+
+| You write | The session's lake |
+|---|---|
+| `SparkSession.builder.getOrCreate()`, with `.master("local[*]")` or not | in memory: gone when the session ends |
+| `.config("spark.sql.warehouse.dir", "lake")` | a folder, kept. A bucket's URL (`s3://…`, `gs://…`, `az://…`) works too |
+| `.remote("pondra://host:8080")` | the one that node serves. A token goes in as `.config("spark.pondra.token", "…")` |
+
+The first table you save in memory prints a line that says so. `spark.con.save("lake")` then moves the lake into a folder.
+
+```python
+# As with Spark: a name, a master, settings
+spark = (
+    SparkSession.builder.appName("nightly")
+    .master("local[*]")
+    .config("spark.sql.shuffle.partitions", "8")
+    .getOrCreate()
+)
+spark.sparkContext.setLogLevel("WARN")
+print(spark.conf.get("spark.sql.shuffle.partitions"), spark.range(3).count())
+spark.stop()
+
+# A lake that is kept: the next session finds its tables
+kept = SparkSession.builder.config("spark.sql.warehouse.dir", "nightly_lake")
+with kept.getOrCreate() as spark:
+    spark.range(3).write.mode("overwrite").saveAsTable("numbers")
+
+# The same lake again, by Pondra's own shortcut
+with SparkSession("nightly_lake") as spark:
+    print(spark.table("numbers").count())
+```
+
+```text
+8 3
+3
+```
+
+A setting that would change answers in a way the node doesn't follow, such as `spark.sql.ansi.enabled=false`, is refused.
+The others are kept, and `spark.conf.get` gives them back.
+
 ## Connect and query a table
 
-`.remote()` takes a node's address. `.master("local[*]")` starts a node on a lake here instead, in the
-folder that `.config("spark.pondra.lake", …)` names (`./lake` by default). A token goes in as
-`.config("spark.pondra.token", "…")`.
+`.remote()` takes a node's address.
 
 ```python
 # Connect Spark to the node on this machine
@@ -245,7 +285,7 @@ meets first:
   the data. It needs the source of the function, so write it in a file, and the node needs Python.
   [Write functions and procedures](/pondra/guides/functions-and-procedures/) covers the lake's own
   Python functions.
-- There is no Scala or Java client, no `SparkContext`, and no Spark Connect server.
+- There is no Scala or Java client, there are no RDDs under `spark.sparkContext`, and no Spark Connect server.
 
 ## Related
 

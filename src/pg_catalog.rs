@@ -361,6 +361,7 @@ struct PgIndex {
     keys: Vec<String>, // each key as its definition says it, without its order: `pg_get_indexdef(index, n, …)`
     options: Vec<i16>, // each key's order, as `indoption` says it (`key_option`)
     def: String,
+    rows: Option<String>, // a partial index's WHERE, as `indpred` says it
     unique: bool, // an enforced UNIQUE constraint's
 }
 
@@ -372,9 +373,9 @@ fn key_option(rest: &str) -> i16 {
 }
 
 /// The index Postgres makes for a key or a UNIQUE of `r`'s `columns`, as `pg_get_indexdef` says it.
-fn unique_def(index: &str, r: &Rel, columns: &[String]) -> String {
+fn unique_def(index: &str, r: &Rel, columns: &[String], over: Option<&crate::table_record::Over>) -> String {
     let name = |n: &str| crate::objects::ident(n);
-    format!("CREATE UNIQUE INDEX {} ON {}.{} USING btree ({})", name(index), name(&r.schema), name(&r.name), idents(columns).join(", "))
+    crate::over::create_sql(&name(index), &format!("{}.{}", name(&r.schema), name(&r.name)), columns, over)
 }
 
 /// A table's constraint as `pg_get_constraintdef` says it. A foreign key as Postgres 16 does, so that a dump restores: its table named
@@ -907,12 +908,12 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
                 if r.key.iter().any(|k| gone.contains(k)) {
                     r.key.clear();
                 }
-                r.constraints.retain(|c| !c.columns.iter().any(|k| gone.contains(k)));
+                r.constraints.retain(|c| !crate::over::reads(c).iter().any(|k| gone.contains(k)));
                 r.checks.retain(|(_, cond)| !names_any(cond, &gone));
                 r.unproven.retain(|n| r.checks.iter().any(|(c, _)| c == n));
                 r.comments.retain(|c, _| these.contains(c));
                 // (but one its reader may move, as a table it only writes keeps its own: `nextval` answers it)
-                if !crate::seq::moved_by(scope, attached, false, [crate::text::join(&r.schema, &r.name).as_str()]) {
+                if !crate::seq::moved_by(scope, None, attached, false, [crate::text::join(&r.schema, &r.name).as_str()]) {
                     unseen.extend(r.identity.iter().filter(|(c, _)| !these.contains(*c)).map(|(_, i)| i.sequence.clone()));
                 }
                 r.identity.retain(|c, _| these.contains(c));
@@ -983,14 +984,16 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
         }
         let def = crate::index::create_sql(&crate::objects::ident(&name), &table, &i, meta.as_deref());
         let (keys, options) = (crate::index::keys_sql(&i, meta.as_deref()), i.keys.iter().map(|key| key_option(&key.rest)).collect());
-        indexes.push(PgIndex { oid: oid("ix", &k), schema: r.schema.clone(), name, table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at, keys, options, def, unique: false });
+        let rows = crate::index::rows_sql(&i, meta.as_deref());
+        indexes.push(PgIndex { oid: oid("ix", &k), schema: r.schema.clone(), name, table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at, keys, options, def, rows, unique: false });
     }
     // An enforced UNIQUE is an index too, as Postgres makes one for it (`\d` lists it).
     for r in &rels {
         for c in r.constraints.iter().filter(|c| c.is_checked_unique()) {
-            let at = at_of(r, &c.columns);
+            // (a computed column is numbered 0, as an expression is; one that is a column where its WHERE is met has that column's number)
+            let at = at_of(r, &c.columns.iter().map(|k| crate::over::alone(k).unwrap_or_default()).collect::<Vec<_>>());
             indexes.push(PgIndex { oid: unique_index(r, c), schema: r.schema.clone(), name: c.name.clone(), table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at,
-                keys: idents(&c.columns), options: vec![0; c.columns.len()], def: unique_def(&c.name, r, &c.columns), unique: true });
+                keys: crate::over::keys(&c.columns), options: vec![0; c.columns.len()], def: unique_def(&c.name, r, &c.columns, c.over.as_ref()), rows: c.over.as_ref().and_then(|over| over.rows.clone()), unique: true });
         }
     }
     let mut takes = vec![];
@@ -1563,7 +1566,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         for i in &l.indexes {
             let each = |v: ScalarValue| ScalarValue::List(ScalarValue::new_list_nullable(&i.at.iter().map(|_| v.clone()).collect::<Vec<_>>(), &OID));
             indexes.push(vec![o(i.oid), o(i.table), i2(i.at.len() as i16), i2(i.at.len() as i16), b(i.unique), b(false), b(false), b(false), b(true), b(false), b(true), b(false), b(true), b(true), b(false), i2s(&i.at), each(o(0)),
-                classes(&i.types), i2s(&i.options), n(), n()]);
+                classes(&i.types), i2s(&i.options), n(), i.rows.as_ref().map_or_else(n, |rows| s(rows.clone()))]);
         }
         for r in &l.rels {
             for (name, cond) in &r.checks {
@@ -1632,7 +1635,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("max_value", INT8), ("increment_by", INT8), ("cycle", BOOL), ("cache_size", INT8), ("last_value", INT8)],
         l.sequences.iter().map(|q| vec![s(q.schema.clone()), s(q.name.clone()), s(l.user.clone()), s(match q.shape.as_type { "SMALLINT" => "smallint", "INTEGER" => "integer", _ => "bigint" }),
             i8(q.shape.start), i8(q.shape.min), i8(q.shape.max), i8(q.shape.increment), b(q.shape.cycle), i8(q.shape.cache),
-            q.last.filter(|_| crate::seq::read_by(&l.rights.own, l.rights.attached.as_deref(), l.rights.takers(q.oid))).map_or_else(n, i8)]).collect());
+            q.last.filter(|_| crate::seq::read_by(&l.rights.own, Some(&q.lake_name), l.rights.attached.as_deref(), l.rights.takers(q.oid))).map_or_else(n, i8)]).collect());
     // The views Postgres builds over those.
     let rel_rows = |kind: char| l.rels.iter().filter(move |r| r.kind == kind);
     add!("pg_tables", &[("schemaname", TEXT), ("tablename", TEXT), ("tableowner", TEXT), ("tablespace", TEXT), ("hasindexes", BOOL), ("hasrules", BOOL), ("hastriggers", BOOL), ("rowsecurity", BOOL)],
@@ -1642,7 +1645,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         });
     let mut listed: Vec<Vec<ScalarValue>> = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| {
         let index = r.key_called();
-        vec![s(r.schema.clone()), s(r.name.clone()), s(index.clone()), n(), s(unique_def(&index, r, &r.key))]
+        vec![s(r.schema.clone()), s(r.name.clone()), s(index.clone()), n(), s(unique_def(&index, r, &r.key, None))]
     }).collect();
     listed.extend(l.indexes.iter().map(|i| vec![s(i.schema.clone()), s(i.table_name.clone()), s(i.name.clone()), n(), s(i.def.clone())]));
     add!("pg_indexes", &[("schemaname", TEXT), ("tablename", TEXT), ("indexname", TEXT), ("tablespace", TEXT), ("indexdef", TEXT)], listed);
@@ -2467,13 +2470,13 @@ fn takes(kind: &str, word: &str) -> Option<Takes> {
 
 /// Does `scope` hold what `takes` says? `granted`: on what, for a grant's; `taken`: the tables a sequence's values go into, of the
 /// database `db` where another's catalog is shown (`Rights::attached`).
-fn held(scope: &crate::rights::Scope, takes: &Takes, granted: impl Fn(&crate::rights::Scope, &Privilege) -> bool, db: Option<&str>, taken: &[String]) -> bool {
+fn held(scope: &crate::rights::Scope, takes: &Takes, granted: impl Fn(&crate::rights::Scope, &Privilege) -> bool, sequence: Option<&str>, db: Option<&str>, taken: &[String]) -> bool {
     use crate::rights::{may_scoped, Action, Object};
     match takes {
         Takes::Anyone => true,
         Takes::Grant(p) => granted(scope, p),
-        Takes::Nextval | Takes::Setval => crate::seq::moved_by(scope, db, matches!(takes, Takes::Setval), taken.iter().map(String::as_str)),
-        Takes::Stands => crate::seq::read_by(scope, db, taken.iter().map(String::as_str)),
+        Takes::Nextval | Takes::Setval => crate::seq::moved_by(scope, sequence, db, matches!(takes, Takes::Setval), taken.iter().map(String::as_str)),
+        Takes::Stands => crate::seq::read_by(scope, sequence, db, taken.iter().map(String::as_str)),
         Takes::Definer => may_scoped(scope, Action::Define, Object::Lake).is_ok(),
     }
 }
@@ -2507,7 +2510,7 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
             let by_oid = a[0].data_type().is_integer();
             let (oids, names) = if by_oid { (int_arg(&a[0])?, vec![None; n]) } else { (vec![None; n], text_arg(&a[0])?) };
             let words = text_arg(&a[a.len() - 1])?;
-            let sequences: std::collections::HashSet<u32> = l.sequences.iter().filter(|_| kind == "sequence").map(|q| q.oid).collect();
+            let sequences: HashMap<u32, String> = l.sequences.iter().filter(|_| kind == "sequence").map(|q| (q.oid, q.lake_name.clone())).collect();
             let answer = |i: usize| -> datafusion::error::Result<Option<bool>> {
                 let scope = match who.as_ref().map(|who| who[i].as_deref()) {
                     None => &l.rights.own,
@@ -2535,7 +2538,7 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
                 if !known {
                     return Ok(None);
                 }
-                if kind == "sequence" && !sequences.contains(&object) {
+                if kind == "sequence" && !sequences.contains_key(&object) {
                     // (by an oid NULL, not Postgres's refusal: `relkind = 'S' AND has_sequence_privilege(oid, …)` may ask it of every
                     // relation here, where Postgres asks it of the sequences alone)
                     return names[i].as_ref().map_or(Ok(None), |said| Err(for_datafusion(coded("42809", format!("\"{said}\" is not a sequence")))));
@@ -2561,7 +2564,7 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
                     None => *p == Privilege::Select, // (Postgres's catalog, an index or a sequence: read by anyone, written by no one)
                 };
                 let taken = l.rights.taken.get(&object).map_or(&[][..], Vec::as_slice);
-                Ok(Some(asked.iter().any(|t| held(scope, t, &granted, l.rights.attached.as_deref(), taken))))
+                Ok(Some(asked.iter().any(|t| held(scope, t, &granted, sequences.get(&object).map(String::as_str), l.rights.attached.as_deref(), taken))))
             };
             Ok(Arc::new((0..n).map(answer).collect::<datafusion::error::Result<datafusion::arrow::array::BooleanArray>>()?))
         }));
@@ -2851,7 +2854,7 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
         })))
     }));
     // (an index's definition, or its `n`th key alone: `pg_get_indexdef(index, n, pretty)`, '' for a key it hasn't)
-    let keyed = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| (key_index(r), (unique_def(&r.key_called(), r, &r.key), idents(&r.key))));
+    let keyed = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| (key_index(r), (unique_def(&r.key_called(), r, &r.key, None), idents(&r.key))));
     let indexes: BTreeMap<u32, (String, Vec<String>)> = keyed.chain(l.indexes.iter().map(|i| (i.oid, (i.def.clone(), i.keys.clone())))).collect();
     ctx.register_udf(udf("pg_get_indexdef", to_text, move |a, n| {
         let (v, key) = (int_arg(&a[0])?, a.get(1).map(int_arg).transpose()?);

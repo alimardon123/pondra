@@ -580,6 +580,7 @@ impl App {
                         crate::query::mark("parsed to logical plan");
                         let (state, logical) = df.into_parts(); // (its columns noted as it was planned: `engine::sql_from`)
                         let logical = crate::query::capped(logical, cap)?; // (one row more than it may have: it was cut, `answer::cut`)
+                        crate::spawns::long_step(); // (a table read while it was planned may have waited: `long_step`'s watch may be this thread's again)
                         let logical = state.optimize(&logical).map_err(|e| crate::query::said(&state, e))?; // (as `create_physical_plan`, the plan it optimized kept: what its filters were about, `learned.rs`)
                         if let Some(f) = &form {
                             Box::pin(f.keep(&ctx, parse.get(), &logical)).await;
@@ -1006,17 +1007,13 @@ impl App {
                     Err(e) => return Err(e),
                 }
             }
-            if !purged.is_empty() {
-                crate::outside::publish_all(&self.lake).await?; // (publishing happens under the lock: `iceberg::record`)
-            }
+            // (whatever was tiered: a load's files are no rows of the log, and a step with nothing to tier publishes nothing.
+            // Under the lock: `iceberg::record`)
+            crate::outside::publish_all(&self.lake).await?;
         }
         match one_off {
             true => self.lake.cat.tidy(8, Duration::from_secs(60), true).await?, // (and its old WAL and manifests cleared)
-            false => {
-                // (a node's catalog folds too: a log writer that leads on the log opens its store whole here, `tidy` waits for no compaction)
-                self.lake.cat.tidy(usize::MAX, Duration::from_secs(60), false).await?;
-                self.lake.cat.checkpoint().await?
-            }
+            false => self.lake.cat.fold().await?, // (a node's catalog folds too, and waits for no compaction)
         }
         let mut out = j!({"checkpoint": true, "rows_tiered": rows, "rewritten": purged});
         if !skipped.is_empty() {
