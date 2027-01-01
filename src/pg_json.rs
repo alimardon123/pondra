@@ -234,7 +234,6 @@ static FUNCTIONS: LazyLock<Vec<Arc<ScalarUDF>>> = LazyLock::new(|| {
         Arc::new(follows_json("json_object_field", two(), |_| DataType::Utf8, |a, n| field(a, n, Via::Arrow).map_err(fail)).with_aliases(["jsonb_object_field", "json_array_element"])),
         Arc::new(follows_json("jsonb_array_element", two(), |_| DataType::Utf8, |a, n| field(a, n, Via::Element).map_err(fail))),
         Arc::new(ScalarUDF::new_from_impl(ElementText { found: datafusion_functions_json::udfs::json_as_text_udf(), signature: two() })),
-        Arc::new(ScalarUDF::new_from_impl(Contains(datafusion_functions_json::udfs::json_contains_udf()))),
         Arc::new(follows_json("pondra_jsonb_subscript", two(), |_| DataType::Utf8, |a, n| field(a, n, Via::Subscript).map_err(fail))),
         Arc::new(follows_json("pondra_json_path", two(), |_| DataType::Utf8, |a, n| path(a, n, false).map_err(fail))),
         Arc::new(function("pondra_json_path_text", two(), |_| DataType::Utf8, |a, n| path(a, n, true).map_err(fail))),
@@ -542,6 +541,9 @@ impl ScalarUDFImpl for ElementText {
 /// `WHERE NOT json_contains(b.doc, 'k')` left that row out.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Contains(Arc<ScalarUDF>);
+
+/// The engine's own `json_contains` (`engine::own`), over functions-json's.
+pub(crate) fn json_contains() -> ScalarUDF { ScalarUDF::new_from_impl(Contains(datafusion_functions_json::udfs::json_contains_udf())) }
 
 impl ScalarUDFImpl for Contains {
     fn name(&self) -> &str { self.0.name() }
