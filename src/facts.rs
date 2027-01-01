@@ -48,7 +48,7 @@ fn alter(s: &str) -> Option<Stmt> {
             Err(e) => Stmt::of_error(&e, format!("{e:#}")),
         },
         [AlterTableOperation::DropConstraint { if_exists: constraint_if_exists, name, .. }] => {
-            Stmt::Ddl(vec![Ddl::ViewFacts { view, if_exists, change: Change::Drop { name: crate::text::ident(name), if_exists: *constraint_if_exists } }])
+            Stmt::Ddl(vec![Ddl::ViewFacts { view, if_exists, change: Change::Drop { name: crate::text::ident(name), if_exists: *constraint_if_exists, cascade: false } }])
         }
         _ => Stmt::Invalid(WANT.into()),
     })
@@ -173,7 +173,7 @@ fn made(view: &str, facts: &[Constraint], change: &Change, columns: &[String], k
             all.push(c.clone());
             Ok(Some(fit(view, all, columns)?))
         }
-        Change::Drop { name, if_exists } => {
+        Change::Drop { name, if_exists, .. } => {
             if !facts.iter().any(|f| f.name == *name) {
                 ensure!(*if_exists, "constraint \"{name}\" of relation \"{view}\" does not exist");
                 return Ok(None);
@@ -386,8 +386,9 @@ pub async fn key_facts_in(lake: &Lake, local: &str) -> Result<Option<Vec<crate::
     if let Some(meta) = lake.cat.meta(&table_key(local)).await? {
         let meta = meta.logical_ref();
         let mut facts = meta.constraints.clone();
+        facts.retain(|c| c.over.is_none()); // (a UNIQUE over expressions says nothing of the columns)
         if !meta.key.is_empty() && !facts.iter().any(|c| c.kind == Kind::PrimaryKey && c.columns == meta.key) {
-            facts.insert(0, crate::table_record::Constraint { name: meta.key_called(local), kind: Kind::PrimaryKey, columns: meta.key.clone(), references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Default::default() });
+            facts.insert(0, crate::table_record::Constraint { name: meta.key_called(local), kind: Kind::PrimaryKey, columns: meta.key.clone(), references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Default::default(), over: None });
         }
         return Ok(Some(facts));
     }
@@ -415,7 +416,7 @@ mod tests {
     }
 
     fn key_fact(name: &str, kind: Kind, columns: &[&str]) -> Constraint {
-        Constraint { name: name.into(), kind, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, enforced: false, on: None, full: false, index: false, id: String::new(), held: Default::default() }
+        Constraint { name: name.into(), kind, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, enforced: false, on: None, full: false, index: false, id: String::new(), held: Default::default(), over: None }
     }
 
     #[test]
@@ -463,7 +464,7 @@ mod tests {
         assert!(!if_exists);
         let Ddl::ViewFacts { change, if_exists, .. } = ddl("ALTER VIEW v DROP CONSTRAINT IF EXISTS u") else { panic!("ALTER") };
         assert!(!if_exists);
-        assert!(matches!(change, Change::Drop { ref name, if_exists: true } if name == "u"));
+        assert!(matches!(change, Change::Drop { ref name, if_exists: true, .. } if name == "u"));
     }
 
     #[test]

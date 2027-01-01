@@ -98,7 +98,7 @@ const as = {
 
   /** What a grant is on: a table, or `schema sales`, `all tables in schema sales`, `share acme`. */
   object: given((v) => {
-    const kind = /^(all \w+ in schema|table|schema|database|share|secret|connection)\s+(?=\S)/i.exec(v);
+    const kind = /^(all \w+ in schema|table|schema|sequence|database|share|secret|connection)\s+(?=\S)/i.exec(v);
     return kind ? `${kind[1].toUpperCase()} ${tableName(v.slice(kind[0].length))}` : tableName(v);
   }),
 
@@ -136,12 +136,12 @@ export class Statements {
   /** Changes a table. In one call, any of `add_column`, `drop_column`, `rename_column`, `alter_type`, `set_default` (a value is
    * SQL, or `lit(…)`), `drop_default`, `set_not_null`, `drop_not_null`, `add_constraint` (each name with its SQL), `drop_constraint`,
    * `set` and `reset`; or one of `move_column` (`first`, or `after id`), `rename_constraint`, `validate_constraint`, `rename_to`,
-   * `set_tags` and `unset_tag`. A tag with no value is null.
+   * `set_schema`, `set_tags` and `unset_tag`. A tag with no value is null.
    * `db.alterTable("orders", { add_column: { note: "TEXT" }, rename_column: { qty: "quantity" }, set: { retention: "7 days" } })` */
   async alterTable(name, given = {}) {
-    const { if_exists, add_column, drop_column, rename_column, alter_type, set_default, drop_default, set_not_null, drop_not_null, add_constraint, drop_constraint, move_column, rename_constraint, validate_constraint, rename_to, set, reset, set_tags, unset_tag } = keywords(given, ["if_exists", "add_column", "drop_column", "rename_column", "alter_type", "set_default", "drop_default", "set_not_null", "drop_not_null", "add_constraint", "drop_constraint", "move_column", "rename_constraint", "validate_constraint", "rename_to", "set", "reset", "set_tags", "unset_tag"]);
-    one({ add_column, drop_column, rename_column, alter_type, set_default, drop_default, set_not_null, drop_not_null, add_constraint, drop_constraint, set, reset }, { move_column }, { rename_constraint }, { validate_constraint }, { rename_to }, { set_tags }, { unset_tag });
-    return this.sql(statement("ALTER TABLE[ IF EXISTS{if_exists}] {name} {actions}", { name: as.table(name), if_exists: as.flag(if_exists), actions: actions(["ADD COLUMN {}", as.adds(add_column)], ["DROP COLUMN {}", as.drops(drop_column)], ["RENAME COLUMN {}", as.renames(rename_column)], ["ALTER COLUMN {}", as.types(alter_type)], ["ALTER COLUMN {}", as.defaults(set_default)], ["ALTER COLUMN {} DROP DEFAULT", as.drops(drop_default)], ["ALTER COLUMN {} SET NOT NULL", as.drops(set_not_null)], ["ALTER COLUMN {} DROP NOT NULL", as.drops(drop_not_null)], ["ADD CONSTRAINT {}", as.adds(add_constraint)], ["DROP CONSTRAINT {}", as.drops(drop_constraint)], ["ALTER COLUMN {}", as.moves(move_column)], ["RENAME CONSTRAINT {}", as.renames(rename_constraint)], ["VALIDATE CONSTRAINT {}", as.name(validate_constraint)], ["RENAME TO {}", as.table(rename_to)], ["SET ({})", as.settings(set)], ["RESET ({})", as.words(reset)], ["SET TAGS ({})", as.tags(set_tags)], ["UNSET TAG {}", as.names(unset_tag)]) }));
+    const { if_exists, add_column, drop_column, rename_column, alter_type, set_default, drop_default, set_not_null, drop_not_null, add_constraint, drop_constraint, move_column, rename_constraint, validate_constraint, rename_to, set_schema, set, reset, set_tags, unset_tag } = keywords(given, ["if_exists", "add_column", "drop_column", "rename_column", "alter_type", "set_default", "drop_default", "set_not_null", "drop_not_null", "add_constraint", "drop_constraint", "move_column", "rename_constraint", "validate_constraint", "rename_to", "set_schema", "set", "reset", "set_tags", "unset_tag"]);
+    one({ add_column, drop_column, rename_column, alter_type, set_default, drop_default, set_not_null, drop_not_null, add_constraint, drop_constraint, set, reset }, { move_column }, { rename_constraint }, { validate_constraint }, { rename_to }, { set_schema }, { set_tags }, { unset_tag });
+    return this.sql(statement("ALTER TABLE[ IF EXISTS{if_exists}] {name} {actions}", { name: as.table(name), if_exists: as.flag(if_exists), actions: actions(["ADD COLUMN {}", as.adds(add_column)], ["DROP COLUMN {}", as.drops(drop_column)], ["RENAME COLUMN {}", as.renames(rename_column)], ["ALTER COLUMN {}", as.types(alter_type)], ["ALTER COLUMN {}", as.defaults(set_default)], ["ALTER COLUMN {} DROP DEFAULT", as.drops(drop_default)], ["ALTER COLUMN {} SET NOT NULL", as.drops(set_not_null)], ["ALTER COLUMN {} DROP NOT NULL", as.drops(drop_not_null)], ["ADD CONSTRAINT {}", as.adds(add_constraint)], ["DROP CONSTRAINT {}", as.drops(drop_constraint)], ["ALTER COLUMN {}", as.moves(move_column)], ["RENAME CONSTRAINT {}", as.renames(rename_constraint)], ["VALIDATE CONSTRAINT {}", as.name(validate_constraint)], ["RENAME TO {}", as.table(rename_to)], ["SET SCHEMA {}", as.name(set_schema)], ["SET ({})", as.settings(set)], ["RESET ({})", as.words(reset)], ["SET TAGS ({})", as.tags(set_tags)], ["UNSET TAG {}", as.names(unset_tag)]) }));
   }
 
   /** Drops a table, or a list of them in one commit; `undropTable` brings it back. `cascade`: the views that read it too. `purge`:
@@ -192,12 +192,12 @@ export class Statements {
     return this.sql(statement("DROP VIEW[ IF EXISTS{if_exists}] {name}[ CASCADE{cascade}]", { name: as.table(name), if_exists: as.flag(if_exists), cascade: as.flag(cascade) }));
   }
 
-  /** Changes a view: one of `rename_to`, `set`, `reset`, `set_tags` and `unset_tag`.
+  /** Changes a view: one of `rename_to`, `set_schema`, `set`, `reset`, `set_tags` and `unset_tag`.
    * `db.alterView("sales", { set: { label: "Sales by day" } })` */
   async alterView(name, given = {}) {
-    const { if_exists, rename_to, set, reset, set_tags, unset_tag } = keywords(given, ["if_exists", "rename_to", "set", "reset", "set_tags", "unset_tag"]);
-    one({ rename_to }, { set }, { reset }, { set_tags }, { unset_tag });
-    return this.sql(statement("ALTER VIEW[ IF EXISTS{if_exists}] {name} {actions}", { name: as.table(name), if_exists: as.flag(if_exists), actions: actions(["RENAME TO {}", as.table(rename_to)], ["SET ({})", as.settings(set)], ["RESET ({})", as.words(reset)], ["SET TAGS ({})", as.tags(set_tags)], ["UNSET TAG {}", as.names(unset_tag)]) }));
+    const { if_exists, rename_to, set_schema, set, reset, set_tags, unset_tag } = keywords(given, ["if_exists", "rename_to", "set_schema", "set", "reset", "set_tags", "unset_tag"]);
+    one({ rename_to }, { set_schema }, { set }, { reset }, { set_tags }, { unset_tag });
+    return this.sql(statement("ALTER VIEW[ IF EXISTS{if_exists}] {name} {actions}", { name: as.table(name), if_exists: as.flag(if_exists), actions: actions(["RENAME TO {}", as.table(rename_to)], ["SET SCHEMA {}", as.name(set_schema)], ["SET ({})", as.settings(set)], ["RESET ({})", as.words(reset)], ["SET TAGS ({})", as.tags(set_tags)], ["UNSET TAG {}", as.names(unset_tag)]) }));
   }
 
   /** Drops a materialized view and the rows it keeps. */
@@ -206,13 +206,13 @@ export class Statements {
     return this.sql(statement("DROP MATERIALIZED VIEW[ IF EXISTS{if_exists}] {name}[ CASCADE{cascade}]", { name: as.table(name), if_exists: as.flag(if_exists), cascade: as.flag(cascade) }));
   }
 
-  /** Changes a materialized view: one of `suspend`, `resume`, `detach` (a table of its own from now on), `rename_to`, `set`,
-   * `reset`, `set_tags` and `unset_tag`.
+  /** Changes a materialized view: one of `suspend`, `resume`, `detach` (a table of its own from now on), `rename_to`, `set_schema`,
+   * `set`, `reset`, `set_tags` and `unset_tag`.
    * `db.alterMaterializedView("by_day", { set: { lateness: "1 minute" } })` */
   async alterMaterializedView(name, given = {}) {
-    const { if_exists, suspend, resume, detach, rename_to, set, reset, set_tags, unset_tag } = keywords(given, ["if_exists", "suspend", "resume", "detach", "rename_to", "set", "reset", "set_tags", "unset_tag"]);
-    one({ suspend }, { resume }, { detach }, { rename_to }, { set }, { reset }, { set_tags }, { unset_tag });
-    return this.sql(statement("ALTER MATERIALIZED VIEW[ IF EXISTS{if_exists}] {name} {actions}", { name: as.table(name), if_exists: as.flag(if_exists), actions: actions(["SUSPEND", as.flag(suspend)], ["RESUME", as.flag(resume)], ["DETACH", as.flag(detach)], ["RENAME TO {}", as.table(rename_to)], ["SET ({})", as.settings(set)], ["RESET ({})", as.words(reset)], ["SET TAGS ({})", as.tags(set_tags)], ["UNSET TAG {}", as.names(unset_tag)]) }));
+    const { if_exists, suspend, resume, detach, rename_to, set_schema, set, reset, set_tags, unset_tag } = keywords(given, ["if_exists", "suspend", "resume", "detach", "rename_to", "set_schema", "set", "reset", "set_tags", "unset_tag"]);
+    one({ suspend }, { resume }, { detach }, { rename_to }, { set_schema }, { set }, { reset }, { set_tags }, { unset_tag });
+    return this.sql(statement("ALTER MATERIALIZED VIEW[ IF EXISTS{if_exists}] {name} {actions}", { name: as.table(name), if_exists: as.flag(if_exists), actions: actions(["SUSPEND", as.flag(suspend)], ["RESUME", as.flag(resume)], ["DETACH", as.flag(detach)], ["RENAME TO {}", as.table(rename_to)], ["SET SCHEMA {}", as.name(set_schema)], ["SET ({})", as.settings(set)], ["RESET ({})", as.words(reset)], ["SET TAGS ({})", as.tags(set_tags)], ["UNSET TAG {}", as.names(unset_tag)]) }));
   }
 
   /** Works a materialized view out now, one with a schedule too. */
@@ -324,8 +324,8 @@ export class Statements {
   }
 
   /** Lets a user or a role do something, on some `columns` only or on the rows where `where` holds. `on` is a table, or says its
-   * kind: `schema sales`, `all tables in schema sales`, `share acme`, `secret shop`, `connection incoming`. `to` is a name or a list
-   * of them, `public`, or for a share `recipient acme`.
+   * kind: `schema sales`, `all tables in schema sales`, `sequence s`, `share acme`, `secret shop`, `connection incoming`. `to` is a
+   * name or a list of them, `public`, or for a share `recipient acme`.
    * `db.grant("select", { on: "orders", to: "ana", where: "region = 'EU'" })` */
   async grant(privileges, given = {}) {
     const { on, to, columns, where } = keywords(given, ["on", "to", "columns", "where"]);

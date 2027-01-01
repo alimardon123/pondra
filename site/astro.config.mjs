@@ -50,6 +50,7 @@ export default defineConfig({
           { label: 'Code', collapsed: true, items: ['guides/sql-and-python', 'guides/dataframes', 'guides/pyspark', 'guides/functions-and-procedures', 'guides/procedures', 'guides/scripts', 'guides/workspace', 'guides/tasks', 'guides/notebooks', 'guides/extensions', 'guides/extension-formats', 'guides/extension-jobs'] },
           { label: 'AI', collapsed: true, items: ['guides/agents', 'guides/agent-traces', 'guides/ai-and-files'] },
           { label: 'Work together', collapsed: true, items: ['guides/environments', 'guides/projects', 'guides/deploy-from-ci', 'guides/approvals', 'guides/git'] },
+          { label: 'People', collapsed: true, items: ['guides/people'] },
           { label: 'Connect', collapsed: true, items: ['guides/bi-tools', 'guides/dbt', 'guides/browser'] },
           { label: 'Share', collapsed: true, items: ['guides/other-engines', 'guides/sharing'] },
         ] },

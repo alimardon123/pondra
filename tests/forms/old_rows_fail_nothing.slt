@@ -1,0 +1,275 @@
+# A row that was deleted, or updated since, fails no condition of a later query: the bad text and the zero are gone (invariant 658).
+
+statement ok
+CREATE TABLE orf_few (i BIGINT, a TEXT, z BIGINT)
+
+statement ok
+INSERT INTO orf_few SELECT x, CASE WHEN x IN (77, 78) THEN 'abc' ELSE x::TEXT END, CASE WHEN x IN (77, 78) THEN 0 ELSE x + 1 END FROM range(200) AS r(x)
+
+# The rows are there: the query fails on them.
+statement error 22P02
+SELECT count(*) FROM orf_few WHERE a::INT = 5
+
+statement error 22012
+SELECT count(*) FROM orf_few WHERE 10 / z = 5
+
+statement ok
+DELETE FROM orf_few WHERE i = 77
+
+statement ok
+UPDATE orf_few SET a = '5', z = 1 WHERE i = 78
+
+# Deleted, and updated.
+query I rowsort
+SELECT i FROM orf_few WHERE a::INT = 5
+----
+5
+78
+
+query I
+SELECT count(*) FROM orf_few WHERE 10 / z = 5
+----
+1
+
+query I rowsort
+SELECT i FROM orf_few WHERE a::INT = 5 OR z = 3
+----
+2
+5
+78
+
+query I
+SELECT count(_version) FROM orf_few WHERE a::INT = 5
+----
+2
+
+query I
+SELECT count(*) FROM orf_few WHERE i IN (SELECT i FROM orf_few WHERE a::INT < 5)
+----
+5
+
+statement ok
+CREATE VIEW orf_few_v AS SELECT * FROM orf_few WHERE i < 150
+
+query I
+SELECT count(*) FROM orf_few_v WHERE a::INT < 5 AND 10 / z > 3
+----
+2
+
+statement ok
+UPDATE orf_few SET z = z + 1 WHERE a::INT = 6
+
+query I
+SELECT z FROM orf_few WHERE i = 6
+----
+8
+
+statement ok
+DELETE FROM orf_few WHERE a::INT = 7
+
+query I
+SELECT count(*) FROM orf_few WHERE a::INT BETWEEN 6 AND 8
+----
+2
+
+statement ok
+CREATE TABLE orf_many (i BIGINT, a TEXT, z BIGINT)
+
+statement ok
+INSERT INTO orf_many SELECT x, CASE WHEN x IN (77, 78) THEN 'abc' ELSE x::TEXT END, CASE WHEN x IN (77, 78) THEN 0 ELSE x + 1 END FROM range(60000) AS r(x)
+
+# The rows are there: the query fails on them.
+statement error 22P02
+SELECT count(*) FROM orf_many WHERE a::INT = 5
+
+statement error 22012
+SELECT count(*) FROM orf_many WHERE 10 / z = 5
+
+statement ok
+DELETE FROM orf_many WHERE i = 77
+
+statement ok
+UPDATE orf_many SET a = '5', z = 1 WHERE i = 78
+
+# Deleted, and updated.
+query I rowsort
+SELECT i FROM orf_many WHERE a::INT = 5
+----
+5
+78
+
+query I
+SELECT count(*) FROM orf_many WHERE 10 / z = 5
+----
+1
+
+query I rowsort
+SELECT i FROM orf_many WHERE a::INT = 5 OR z = 3
+----
+2
+5
+78
+
+query I
+SELECT count(_version) FROM orf_many WHERE a::INT = 5
+----
+2
+
+query I
+SELECT count(*) FROM orf_many WHERE i IN (SELECT i FROM orf_many WHERE a::INT < 5)
+----
+5
+
+statement ok
+CREATE VIEW orf_many_v AS SELECT * FROM orf_many WHERE i < 150
+
+query I
+SELECT count(*) FROM orf_many_v WHERE a::INT < 5 AND 10 / z > 3
+----
+2
+
+statement ok
+UPDATE orf_many SET z = z + 1 WHERE a::INT = 6
+
+query I
+SELECT z FROM orf_many WHERE i = 6
+----
+8
+
+statement ok
+DELETE FROM orf_many WHERE a::INT = 7
+
+query I
+SELECT count(*) FROM orf_many WHERE a::INT BETWEEN 6 AND 8
+----
+2
+
+statement ok
+CREATE TABLE orf_keyed (i BIGINT PRIMARY KEY, a TEXT, z BIGINT)
+
+statement ok
+INSERT INTO orf_keyed SELECT x, CASE WHEN x IN (77, 78) THEN 'abc' ELSE x::TEXT END, CASE WHEN x IN (77, 78) THEN 0 ELSE x + 1 END FROM range(200) AS r(x)
+
+statement ok
+DELETE FROM orf_keyed WHERE i = 77
+
+statement ok
+UPDATE orf_keyed SET a = '5', z = 1 WHERE i = 78
+
+# Deleted, and updated.
+query I rowsort
+SELECT i FROM orf_keyed WHERE a::INT = 5
+----
+5
+78
+
+query I
+SELECT count(*) FROM orf_keyed WHERE 10 / z = 5
+----
+1
+
+query I rowsort
+SELECT i FROM orf_keyed WHERE a::INT = 5 OR z = 3
+----
+2
+5
+78
+
+query I
+SELECT count(_version) FROM orf_keyed WHERE a::INT = 5
+----
+2
+
+query I
+SELECT count(*) FROM orf_keyed WHERE i IN (SELECT i FROM orf_keyed WHERE a::INT < 5)
+----
+5
+
+statement ok
+CREATE VIEW orf_keyed_v AS SELECT * FROM orf_keyed WHERE i < 150
+
+query I
+SELECT count(*) FROM orf_keyed_v WHERE a::INT < 5 AND 10 / z > 3
+----
+2
+
+statement ok
+UPDATE orf_keyed SET z = z + 1 WHERE a::INT = 6
+
+query I
+SELECT z FROM orf_keyed WHERE i = 6
+----
+8
+
+statement ok
+DELETE FROM orf_keyed WHERE a::INT = 7
+
+query I
+SELECT count(*) FROM orf_keyed WHERE a::INT BETWEEN 6 AND 8
+----
+2
+
+# A table of many columns, whose first rows by an order are filtered as its files are read.
+statement ok
+CREATE TABLE orf_wide (i BIGINT, a TEXT, z BIGINT, c0 BIGINT, c1 BIGINT, c2 BIGINT, c3 BIGINT, c4 BIGINT, c5 BIGINT, c6 BIGINT, c7 BIGINT, c8 BIGINT, c9 BIGINT, c10 BIGINT, c11 BIGINT, c12 BIGINT, c13 BIGINT, c14 BIGINT, c15 BIGINT, c16 BIGINT, c17 BIGINT)
+
+statement ok
+INSERT INTO orf_wide SELECT x, CASE WHEN x = 77 THEN 'abc' ELSE x::TEXT END, CASE WHEN x = 77 THEN 0 ELSE x + 1 END, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x FROM range(200) AS r(x)
+
+statement ok
+DELETE FROM orf_wide WHERE i = 77
+
+query III
+SELECT i, a, c17 FROM (SELECT * FROM orf_wide WHERE a::INT > 5 AND c3 > 7 ORDER BY c2 LIMIT 2) AS x ORDER BY i
+----
+8 8 8
+9 9 9
+
+query II
+SELECT i, z FROM (SELECT * FROM orf_wide WHERE 10 / z = 5 ORDER BY i LIMIT 3) AS x
+----
+1 2
+
+statement ok
+CREATE TABLE orf_wider (i BIGINT, a TEXT, z BIGINT, c0 BIGINT, c1 BIGINT, c2 BIGINT, c3 BIGINT, c4 BIGINT, c5 BIGINT, c6 BIGINT, c7 BIGINT, c8 BIGINT, c9 BIGINT, c10 BIGINT, c11 BIGINT, c12 BIGINT, c13 BIGINT, c14 BIGINT, c15 BIGINT, c16 BIGINT, c17 BIGINT)
+
+statement ok
+INSERT INTO orf_wider SELECT x, CASE WHEN x = 77 THEN 'abc' ELSE x::TEXT END, CASE WHEN x = 77 THEN 0 ELSE x + 1 END, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x FROM range(60000) AS r(x)
+
+statement ok
+DELETE FROM orf_wider WHERE i = 77
+
+query III
+SELECT i, a, c17 FROM (SELECT * FROM orf_wider WHERE a::INT > 5 AND c3 > 7 ORDER BY c2 LIMIT 2) AS x ORDER BY i
+----
+8 8 8
+9 9 9
+
+query II
+SELECT i, z FROM (SELECT * FROM orf_wider WHERE 10 / z = 5 ORDER BY i LIMIT 3) AS x
+----
+1 2
+
+statement ok
+DROP VIEW orf_few_v
+
+statement ok
+DROP TABLE orf_few
+
+statement ok
+DROP VIEW orf_many_v
+
+statement ok
+DROP TABLE orf_many
+
+statement ok
+DROP VIEW orf_keyed_v
+
+statement ok
+DROP TABLE orf_keyed
+
+statement ok
+DROP TABLE orf_wide
+
+statement ok
+DROP TABLE orf_wider

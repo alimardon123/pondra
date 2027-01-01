@@ -209,6 +209,8 @@ it, and a graph runs one run at a time.
 
 **When to use it:** a load has steps, and each one needs the result of the step before.
 
+A task's statements stand between `BEGIN` and `END`, as here, and that block may stand in `$$ … $$`.
+
 ```sql
 -- The first task counts one day's orders, each night
 CREATE OR REPLACE TASK count_orders SCHEDULE 'cron 0 2 * * * UTC' AS BEGIN

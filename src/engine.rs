@@ -284,7 +284,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of, crate::column_types::marked, crate::casts::texts); // (a JSON or CSV answer shows it as text, an Arrow one says its type)
         r.section_mut::<crate::answer::Agent>().set(crate::set::agent_budget); // (`?format=agent`: the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
-        for p in [crate::collations::pass(), crate::kept::pass(), crate::dialect_stmts::pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::temp::pass(), crate::meant::pass(), crate::using::pass(), crate::sort_names::pass(), crate::headings::pass(), crate::folded::pass(), crate::dotted_keys::pass(), crate::brackets::pass(), crate::twins::pass(), crate::whole_table::pass()].into_iter().chain(crate::friendly::passes()) {
+        for p in [crate::collations::pass(), crate::kept::pass(), crate::dialect_stmts::pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::temp::pass(), crate::meant::pass(), crate::using::pass(), crate::sort_names::pass(), crate::headings::pass(), crate::folded::pass(), crate::dotted_keys::pass(), crate::brackets::pass(), crate::twins::pass(), crate::whole_table::pass(), crate::over::pass()].into_iter().chain(crate::friendly::passes()) {
             passes.add(p);
         }
         let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: a made table's columns named, `pondra.diff`, inline meaning's place, the expander, two schemas' tables of one name, DuckDB's forms, a query wrapped whole keeping its order, an item beside rows with a column's name, a subquery AT (…))
@@ -910,6 +910,7 @@ async fn as_rows(state: &datafusion::execution::SessionState, sql: &str, mut stm
 
 /// `planned_in`, where a name may be a FROM item's row (`rows`), or is none.
 async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>, again: bool, rows: bool) -> anyhow::Result<LogicalPlan> {
+    crate::spawns::long_step();
     // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `Rewords`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)
     let as_looks = parses_as_looks(state);
@@ -927,11 +928,17 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
     // (the parse in hand, or DataFusion's; a window over all its rows as its aggregate says it)
     let whole = |stmt: Option<datafusion::sql::parser::Statement>| -> anyhow::Result<Result<datafusion::sql::parser::Statement>> {
         let mut stmt = stmt.map_or_else(|| statement_of(state, sql), Ok);
+        if let (Ok(stmt), true) = (&mut stmt, crate::balanced::may_be_long(sql)) {
+            crate::balanced::settle_theirs(stmt)?; // (as the front has written it: `balanced`)
+        }
         if let (Ok(stmt), true) = (&mut stmt, crate::whole_windows::wanted(sql)) {
             crate::whole_windows::made(stmt)?;
         }
         if let (Ok(stmt), true) = (&mut stmt, crate::short_lists::wanted(sql)) {
             crate::short_lists::made(stmt);
+        }
+        if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::long_lists::wanted(sql)) {
+            crate::long_lists::made(stmt);
         }
         if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::star_names::of_a_table(sql)) {
             crate::star_names::in_full(stmt, (&state.config_options().catalog.default_catalog, &|table| crate::temp::schema_naming(state, table)))?;

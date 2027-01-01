@@ -16,6 +16,7 @@ any_of base
 order_keys base
 extremes base
 codes base
+unlike base
 needs base
 column base
 dialect base
@@ -164,6 +165,7 @@ date_bins engine
 days engine
 duck_aggs engine
 duck_lists engine
+series engine
 duck_list_aggs engine
 duck_misc engine
 duck_types engine
@@ -198,6 +200,9 @@ ext_names engine
 file_shape engine
 file_numbers engine
 file_refusals engine
+file_types engine
+csv_guess engine
+json_guess engine
 json_lines engine
 extension engine
 ext_requires engine
@@ -250,6 +255,7 @@ series_rows engine
 pg_arrays engine
 pg_matches engine
 pg_patterns engine
+pg_steps engine
 date_trunc engine
 zone_clock engine
 date_diff engine
@@ -290,9 +296,14 @@ late_rows engine
 layout engine
 learned engine
 log_rows engine
+long_lists engine
+long_cases engine
 newest engine
 combined engine
+counted engine
+goes_on engine
 links engine
+over engine
 lineage engine
 column_lineage engine
 usage engine
@@ -411,6 +422,7 @@ temp engine
 tier engine
 bound engine
 by_days engine
+by_difference engine
 by_key engine
 time_steps engine
 top engine
@@ -419,6 +431,7 @@ types engine
 undrop engine
 unnest_deep engine
 unnest_rows engine
+unpacked engine
 untyped engine
 quoted_numbers engine
 outer_totals engine
@@ -457,6 +470,7 @@ headings engine
 beside_rows engine
 twins engine
 pg_names engine
+pg_roles engine
 pg_text engine
 pg_trace engine
 pg_types engine
@@ -520,6 +534,7 @@ xlsx extensions:xlsx
 
 # hosts: the command line, the library, the page
 ci hosts
+ci_run hosts
 cli hosts
 dbserver hosts
 drain hosts

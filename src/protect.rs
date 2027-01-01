@@ -204,6 +204,13 @@ pub async fn outside(lake: &Lake, stmt: &Stmt, fence: &Fence) -> Result<()> {
             return Err(fence.refused(&what));
         }
     }
+    // (an enforced key changes the table it names too: it refuses that one's deletes, and marks it, `links::marked`)
+    for (_, k) in crate::constraints::links_made(lake, stmt).await?.iter().filter(|(_, k)| k.is_held_link()) {
+        let Some((parent, _)) = &k.references else { continue };
+        if !inside(lake, parent, fence).await {
+            return Err(fence.refused(&format!("{parent}, whose deletes an enforced FOREIGN KEY can refuse (write it NOT ENFORCED)")));
+        }
+    }
     Ok(())
 }
 
@@ -217,7 +224,7 @@ pub(crate) async fn inside(lake: &Lake, name: &str, fence: &Fence) -> bool {
 }
 
 /// `to`, as a rename of `name` reads it: a bare one is in the old name's schema (`ddl::rename_names`).
-fn beside(name: &str, to: &str) -> String {
+pub(crate) fn beside(name: &str, to: &str) -> String {
     match name.rsplit_once('.') {
         Some((schema, _)) if !to.contains('.') => format!("{schema}.{to}"),
         _ => to.to_string(),
@@ -289,6 +296,7 @@ fn ddl_places(d: &Ddl) -> Vec<In> {
         Ddl::Attach { name, .. } | Ddl::AttachOutside { name, .. } | Ddl::AttachAt { name, .. } | Ddl::Detach { name, .. } => kept("attach", name),
         Ddl::CreateSecret { name, .. } | Ddl::DropSecret { name, .. } => kept("secret", name),
         Ddl::Users(c) => user_places(c),
+        Ddl::UsersEach(all) => all.iter().flat_map(user_places).collect(),
         Ddl::Shares(_) => vec![In::Admin("a share")],
         Ddl::FetchExtension { .. } | Ddl::InstallExtension { .. } | Ddl::UninstallExtension { .. } | Ddl::Entry { .. } => vec![In::Admin("an extension or what one adds")],
         Ddl::CreateDatabase { .. } | Ddl::DropDatabase { .. } | Ddl::Branch(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Refresh { .. } | Ddl::SetLocation { .. } | Ddl::BackupDatabase { .. }
@@ -313,10 +321,15 @@ fn of_kind(kind: &str, name: &str) -> Vec<In> {
 fn user_places(c: &crate::users::Change) -> Vec<In> {
     use crate::users::{Change, On};
     vec![match c {
+        Change::Stands(_) => return vec![], // (it changes no right: the leader answers whether it stands already)
         Change::Create { name, login: false, superuser: false, .. } | Change::Drop { name, .. } => In::Role(name.clone()),
         Change::Grant { on, database: None, .. } | Change::Revoke { on, database: None, .. } => match on {
             On::Table(t) => In::Name(t.clone()),
             On::Schema(s) => In::Schema(s.clone()),
+            On::Object { kind, name } if kind == crate::pg_roles::SEQUENCE => match name.strip_suffix(".*") {
+                Some(s) => In::Schema(s.to_string()),
+                None => In::Name(name.clone()),
+            },
             On::Lake | On::Secret(_) | On::Database(_) | On::Object { .. } => In::Admin("who may use more than a table or a schema"),
         },
         Change::Grant { .. } | Change::Revoke { .. } | Change::Create { .. } | Change::Alter { .. } | Change::GrantRole { .. } | Change::RevokeRole { .. } | Change::CreateToken { .. }
@@ -405,6 +418,7 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
         Ddl::SetLocation { database, .. } => vec![Touch::Database(Some(database.clone()), "moved")],
         Ddl::DropDatabase { name, .. } => vec![Touch::Database(Some(name.clone()), "dropped")],
         Ddl::Users(c) => users(c),
+        Ddl::UsersEach(all) => all.iter().flat_map(users).collect(),
         // (none of these is a project's: `apply::head` refuses the kinds a project can't declare)
         Ddl::CreateSchema { .. } | Ddl::CreateDatabase { .. } | Ddl::Branch(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Apply { .. } | Ddl::ExecuteTask { .. } | Ddl::RefreshView { .. }
         | Ddl::RunLog | Ddl::AuditLog | Ddl::HistoryLog | Ddl::MonitorsLog | Ddl::Fed { .. } | Ddl::Shares(_) | Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::Protect { .. } | Ddl::Binding { .. }
@@ -427,7 +441,7 @@ fn users(c: &crate::users::Change) -> Vec<Touch> {
     match c {
         Change::Alter { name, .. } | Change::Drop { name, .. } => vec![Touch::Roles(vec![name.clone()])],
         Change::Grant { to: roles, .. } | Change::Revoke { from: roles, .. } => vec![Touch::Roles(roles.clone())],
-        Change::Create { .. } | Change::GrantRole { .. } | Change::RevokeRole { .. } | Change::CreateToken { .. } | Change::DropToken { .. }
+        Change::Stands(_) | Change::Create { .. } | Change::GrantRole { .. } | Change::RevokeRole { .. } | Change::CreateToken { .. } | Change::DropToken { .. }
         | Change::CreateProvider { .. } | Change::DropProvider { .. } => vec![],
     }
 }
@@ -516,13 +530,7 @@ fn owner(declared: &BTreeMap<String, String>, mine: impl Fn(&str, &str) -> bool)
 
 /// Whether a project's key makes `role` one of its roles: declared (`role r`), or granted to (`grant … TO r`).
 fn makes_role(kind: &str, name: &str, role: &str) -> bool {
-    (kind == "role" && name == role) || (kind == "grant" && grantees(name).iter().any(|g| g == role))
-}
-
-/// The roles a project's grant names: the text after its last TO (`TO analyst, "Ann"`), as SQL names them.
-fn grantees(grant: &str) -> Vec<String> {
-    let Some(at) = grant.to_ascii_uppercase().rfind(" TO ") else { return vec![] };
-    crate::text::items(&grant[at + 4..]).into_iter().map(crate::text::object_of).collect()
+    (kind == "role" && name == role) || (kind == "grant" && crate::pg_roles::grants_to(name).iter().any(|g| g == role))
 }
 
 /// The refusal for a change to what `owned` names (its key and its project), in database `db`.
@@ -578,6 +586,9 @@ mod tests {
     #[tokio::test]
     async fn a_fence_holds_every_statement() {
         let lake = lake().await;
+        for s in ["sales", "finance"] { // (`sales_raw` isn't made yet: its names are judged as they are written)
+            lake.cat.commit(vec![(ddl::schema_key(s), json(&ddl::Schema::default()))], &[]).await.unwrap();
+        }
         let here = ddl::lake_name(&lake);
         let fence = Fence { project: "sales".into(), schemas: vec!["sales".into(), "sales_raw".into()], own: ["role bi", "secret s3", "attach ref"].iter().map(|s| s.to_string()).collect() };
         let said = |sql: String| {
@@ -642,6 +653,13 @@ mod tests {
             "GRANT SELECT ON S.t TO ann",
             "REVOKE SELECT ON S.t FROM ann",
             "GRANT SELECT ON SCHEMA S TO ann",
+            "GRANT SELECT ON sales.u, S.t TO ann",
+            // (the table an enforced key names: its deletes are held to it)
+            "CREATE TABLE sales.t (a int REFERENCES S.u)",
+            "CREATE TABLE IF NOT EXISTS sales.t (a int, FOREIGN KEY (a) REFERENCES S.u (a))",
+            "CREATE OR ALTER TABLE sales.t (a int REFERENCES S.u)",
+            "ALTER TABLE sales.t ADD FOREIGN KEY (a) REFERENCES S.u (a)",
+            "ALTER TABLE sales.t ADD CONSTRAINT k FOREIGN KEY (a) REFERENCES S.u NOT VALID",
         ] {
             let of = |s: &str| sql.replace("S.", &format!("{s}.")).replace("SCHEMA S", &format!("SCHEMA {s}"));
             assert_eq!(said(of("sales")).await, Ok(()), "{sql}");
@@ -650,6 +668,28 @@ mod tests {
             if !sql.contains("SCHEMA S") && !sql.contains("OWNED BY") {
                 assert!(said(sql.replace("S.", "")).await.is_err(), "{sql}: public isn't listed");
             }
+        }
+        // A key that is only counted holds nothing back, so it may name another's table, until an ALTER enforces it or a clone takes one.
+        for sql in ["CREATE TABLE sales.t (a int REFERENCES finance.u NOT ENFORCED)", "ALTER TABLE sales.t ADD FOREIGN KEY (a) REFERENCES finance.u NOT ENFORCED"] {
+            assert_eq!(said(sql.to_string()).await, Ok(()), "{sql}");
+        }
+        for (table, parent, enforced) in [("sales.child", "finance.u", false), ("sales.near", "sales.u", false), ("finance.child", "finance.u", true)] {
+            use crate::table_record::{Constraint, Kind};
+            let Some(Stmt::Ddl(ds)) = crate::write::parse(&format!("ALTER TABLE {table} ADD CONSTRAINT k FOREIGN KEY (a) REFERENCES {parent} (a)")) else { panic!("an ALTER") };
+            let Ddl::Constraint { change: crate::constraints::Change::Add(k, _), .. } = &ds[0] else { panic!("a key") };
+            assert_eq!(k.kind, Kind::ForeignKey);
+            let mut meta = crate::store::TableMeta::default();
+            meta.constraints = vec![Constraint { enforced, ..k.clone() }];
+            lake.cat.commit(vec![(crate::store::table_key(table), json(&meta))], &[]).await.unwrap();
+        }
+        for (sql, ok) in [
+            ("ALTER TABLE sales.child ALTER CONSTRAINT k ENFORCED", false),
+            ("ALTER TABLE sales.near ALTER CONSTRAINT k ENFORCED", true),
+            ("ALTER TABLE sales.child ALTER CONSTRAINT k NOT ENFORCED", true),
+            ("CREATE TABLE sales.c CLONE finance.child", false),
+            ("CREATE TABLE sales.c CLONE sales.child", true),
+        ] {
+            assert_eq!(said(sql.to_string()).await.is_ok(), ok, "{sql}");
         }
         // What has no schema: the project's own only, and an admin's never.
         for (sql, ok) in [
@@ -660,6 +700,9 @@ mod tests {
             ("CREATE ROLE bi SUPERUSER", false),
             ("ALTER USER bi SUPERUSER", false),
             ("GRANT bi TO ann", false),
+            ("DROP ROLE bi, other", false),
+            ("CREATE ROLE bi IN ROLE other", false),
+            ("GRANT USAGE ON SCHEMA finance TO ann", true), // (it changes no right: `users::Change::Stands`)
             ("CREATE SECRET s3 (TYPE s3, KEY_ID 'a', SECRET 'b')", true),
             ("DROP SECRET s3", true),
             ("DROP SECRET gcs", false),
@@ -694,6 +737,18 @@ mod tests {
         // A role of the project's whose name a user has is an admin's to drop.
         lake.cat.commit(vec![(crate::users::user_key("bi"), json(&crate::users::User { login: true, ..Default::default() }))], &[]).await.unwrap();
         assert!(said("DROP ROLE bi".to_string()).await.is_err());
+    }
+
+    /// A project's grant makes the roles it names its own, however the grant spells them.
+    #[test]
+    fn a_grants_roles_are_the_projects() {
+        for to in ["bi", "ann, bi", "ROLE bi", "GROUP bi", "\"bi\"", "bi WITH INHERIT TRUE", "bi GRANTED BY ann2", "bi WHERE note = 'x TO y'"] {
+            let name = format!("SELECT ON TABLE t TO {to}");
+            assert!(makes_role("grant", &name, "bi"), "{name}");
+            for other in ["ann2", "role", "y'"] {
+                assert!(!makes_role("grant", &name, other), "{name}: {other}");
+            }
+        }
     }
 
     /// The door: nothing changes without a fence, and a protection (which lets a swap and a comment through) doesn't stand in for one.

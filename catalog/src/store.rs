@@ -4,7 +4,7 @@
 //! The leader is the catalog's only writer. It also streams every commit to the followers the
 //! moment it is durable, and they lay those changes over their own (slightly behind) view of the
 //! catalog: every node sees a commit within milliseconds, while the bucket stays the source of truth.
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use crate::table_record::{identity_default, Enum, Finish, Identity};
 use bytes::Bytes;
 use datafusion::arrow::datatypes::Schema;
@@ -21,7 +21,8 @@ use crate::lake_lock::Answer;
 use crate::lifecycle::Life;
 use crate::node_state::NodeState;
 use crate::records::Of;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, Weak};
 use crate::clock::Instant;
@@ -3536,6 +3537,48 @@ impl Lake {
         }
     }
 
+    /// The records at `keys` and the log's end, both of one commit (`Records::end`): what a statement reads its tables' rows up to.
+    /// (Three tries where this node's own view answers, `end_of`; then the end as it is.)
+    pub async fn get_ended(&self, keys: &[String]) -> Result<(Vec<Option<Bytes>>, u64)> {
+        let mut left = 3;
+        loop {
+            left -= 1;
+            let Records { found, at, end } = self.cat.get_many(keys).await?;
+            let end = match end {
+                Some(end) => Some(end),
+                None => self.end_of(at, |k| keys.iter().any(|m| m == k)).await?,
+            };
+            if let Some(end) = end.or_else(|| (left == 0).then(|| self.visible())) {
+                return Ok((found, end));
+            }
+        }
+    }
+
+    /// `get_ended`, of every record in [from, to).
+    pub async fn scan_ended(&self, from: &str, to: &str) -> Result<(BTreeMap<String, Bytes>, u64)> {
+        if let Some(got) = self.cat.scan_ended(from, to) {
+            return Ok(got);
+        }
+        let mut left = 3;
+        loop {
+            left -= 1;
+            let (all, at) = self.cat.scan_raw_at(from, to).await?;
+            if let Some(end) = self.end_of(at, |k| from <= k && k < to).await?.or_else(|| (left == 0).then(|| self.visible())) {
+                return Ok((all, end));
+            }
+        }
+    }
+
+    /// The log's end for records read from this node's own view as of commit `at` (an attached lake's, a follower's between seeds,
+    /// a leader's as it opens: `Records::end` says none), once the view's marks are where its reader is (`Catalog::settle`). None
+    /// where a commit since changed one that `among` names: they are read again.
+    pub async fn end_of(&self, at: u64, among: impl Fn(&str) -> bool) -> Result<Option<u64>> {
+        self.cat.settle().await?;
+        let end = self.visible();
+        let now = self.cat.commit_now().await?;
+        Ok((!self.cat.moved_since("", "\u{10ffff}", at, now, among)).then_some(end))
+    }
+
     /// Leader: commit `d` is readable here. Its rows are, in the log (`visible`), before the version says it is there
     /// (`Catalog::version`): an answer begun at a version has read every commit up to it, and is kept by that. Whoever waits
     /// for rows is woken after both.
@@ -4164,6 +4207,9 @@ impl Overlay {
         self.expiries -= expiries;
     }
 
+    /// The newest log segment as of the commit it is as of, where it is the whole catalog: its "n" is the next one's number.
+    fn log_end(&self) -> u64 { self.map.get("n").and_then(|(_, v)| serde_json::from_slice::<u64>(v.as_ref()?).ok()).map_or(0, |n| n.saturating_sub(1)) }
+
     /// Lets go of the changes that wait past a gap.
     fn forget_past(&mut self) { (self.past, self.past_bytes) = Default::default(); }
 
@@ -4197,9 +4243,114 @@ impl Overlay {
 }
 
 tokio::task_local! {
-    /// A statement that makes nothing (`EXPLAIN CREATE MATERIALIZED VIEW`, M11): the catalog writes it would make, kept
-    /// here in place of being made (`Catalog::write`), for it to say what they would have been (`explain_view`).
-    pub static DRY: Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+    /// The draft that what runs here reads the catalog through, and whether its catalog writes go in it, in place of being made
+    /// (`Draft::writing`, `Draft::reading`).
+    static DRAFT: (Arc<Draft>, bool);
+}
+
+/// Records as a draft has them, by key (None: deleted).
+pub type Laid = BTreeMap<String, Option<Bytes>>;
+
+/// Catalog writes that are not made: the DDL a transaction keeps for its COMMIT, which its own statements read and no one else's
+/// does (ADR-185: `Catalog::drafts`), or what `EXPLAIN CREATE …` says a statement would write (`explain_view`). Every read of the
+/// catalog answers from it first, a kind's code as it is, so no kind has code of its own for either.
+pub struct Draft {
+    of: usize, // (the catalog it is of, by its address: a statement reads other lakes' too)
+    over: Laid, // what it was begun on: records to be read as they aren't in the catalog yet, and no writes of its own
+    beneath: Option<Arc<Draft>>, // what else is to be read under it: an EXPLAIN's in a transaction with DDL
+    made: Arc<Mutex<Laid>>,
+    asked: Arc<Mutex<BTreeSet<String>>>, // the tables' entries its reads named, there or not
+    leaned: Arc<AtomicBool>, // did a read of its find, or miss, a record for `over`?
+    rows: Option<Arc<Draft>>, // it, as what reads the tables' rows reads through it (`of_rows`)
+}
+
+impl Draft {
+    /// A draft of `cat` begun on `over`, laid over what `beneath` has: its asker's own (`Catalog::draft`), or none.
+    pub fn new(cat: &Catalog, over: Laid, beneath: Option<Arc<Draft>>) -> Arc<Draft> {
+        Arc::new(Draft { of: cat.at(), over, beneath, made: Default::default(), asked: Default::default(), leaned: Default::default(), rows: None })
+    }
+
+    /// A draft in a session's transaction (`new`), whose own tables are read by name from it (`txn::own_in`), over the entries the lake has
+    /// for them now: a read of their rows finds those, not `over`'s.
+    pub fn of_session(cat: &Catalog, over: Laid, beneath: Option<Arc<Draft>>) -> Arc<Draft> {
+        let but_tables = over.iter().filter(|(k, _)| !k.starts_with("t/")).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let rows = Draft::new(cat, but_tables, beneath.clone());
+        let (made, asked, leaned) = (rows.made.clone(), rows.asked.clone(), rows.leaned.clone());
+        Arc::new(Draft { of: cat.at(), over, beneath, made, asked, leaned, rows: Some(rows) })
+    }
+
+    /// `f`, which reads tables' rows, run in the draft for that where it is to run in a session's (`of_session`). None: it runs as it is.
+    pub fn of_rows<F: Future>(f: F) -> std::result::Result<impl Future<Output = F::Output>, F> {
+        match DRAFT.try_with(|(d, writes)| d.rows.clone().map(|rows| (rows, *writes))).ok().flatten() {
+            Some(rows) => Ok(DRAFT.scope(rows, f)),
+            None => Err(f),
+        }
+    }
+
+    /// Runs `f`, whose catalog writes go in this draft, and whose reads find them.
+    pub async fn writing<F: Future>(self: &Arc<Self>, f: F) -> F::Output { DRAFT.scope((self.clone(), true), f).await }
+
+    /// Runs `f`, whose reads of the catalog go through this draft, and whose writes are made.
+    pub async fn reading<F: Future>(self: &Arc<Self>, f: F) -> F::Output { DRAFT.scope((self.clone(), false), f).await }
+
+    /// The records it was begun on (`new`).
+    pub fn over(&self) -> &Laid { &self.over }
+
+    /// The records written in it.
+    pub fn made(&self) -> Laid { self.made.lock().unwrap().clone() }
+
+    /// The tables whose entries its reads named (`t/…`), there or not.
+    pub fn asked(&self) -> BTreeSet<String> { self.asked.lock().unwrap().clone() }
+
+    /// Did what ran in it read a record of what it was begun on? What did not would do the same without them.
+    pub fn leaned(&self) -> bool { self.leaned.load(Relaxed) }
+
+    /// What runs in a draft (`writing`) read `table` as the transaction has it, and not from the catalog (`txn::own_in`): it leans on it.
+    pub fn beside(table: &str) {
+        let _ = DRAFT.try_with(|(d, _)| {
+            d.asked.lock().unwrap().insert(table_key(table));
+            d.leaned.store(true, Relaxed);
+        });
+    }
+
+    fn lay(&self, puts: Vec<(String, Vec<u8>)>, gone: &[String]) {
+        let mut made = self.made.lock().unwrap();
+        made.extend(gone.iter().map(|k| (k.clone(), None)));
+        made.extend(puts.into_iter().map(|(k, v)| (k, Some(v.into())))); // (a key put isn't deleted by the same commit: `Kv::write`)
+    }
+
+    /// The record at `key` as it has it: None where it says nothing of it.
+    fn get(&self, key: &str) -> Option<Option<Bytes>> {
+        if key.starts_with("t/") {
+            self.asked.lock().unwrap().insert(key.to_string());
+        }
+        if let Some(v) = self.made.lock().unwrap().get(key) {
+            return Some(v.clone());
+        }
+        if let Some(v) = self.over.get(key) {
+            self.leaned.store(true, Relaxed);
+            return Some(v.clone());
+        }
+        self.beneath.as_ref()?.get(key)
+    }
+
+    /// Lays its records with keys in [from, to) over `all`.
+    fn lay_over(&self, all: &mut BTreeMap<String, Bytes>, from: &str, to: &str) {
+        if let Some(b) = &self.beneath {
+            b.lay_over(all, from, to);
+        }
+        let mut lay = |records: &Laid| {
+            let within = records.range(from.to_string()..to.to_string());
+            within.map(|(k, v)| match v {
+                Some(v) => all.insert(k.clone(), v.clone()),
+                None => all.remove(k),
+            }).count()
+        };
+        if lay(&self.over) > 0 {
+            self.leaned.store(true, Relaxed);
+        }
+        lay(&self.made.lock().unwrap());
+    }
 }
 
 /// A change to one record's value (`Catalog::write_with`): given the value there (None: no record) it gives the new one,
@@ -4213,6 +4364,7 @@ pub struct Catalog {
     pub order: Arc<tokio::sync::Mutex<u64>>, // leader: next commit id; held while writing, so ids follow write order
     sent: Arc<AtomicU64>,           // leader: the last commit id written, on its way to commit (`settled`)
     pub left: Arc<crate::lake_lock::Left>, // leader: the writes whose asker went away before they were committed (`settled`)
+    drafts: std::sync::OnceLock<fn() -> Option<Arc<Draft>>>, // the draft of who asks here, their transaction's (`drafts`)
     flushed: AtomicU64,             // leader: `order` at the last memtable flush
     flushed_at: Mutex<Instant>,     // leader: when the catalog last had nothing unflushed (`checkpoint`)
     snapshotted: Mutex<Snapshotted>, // leader: its last snapshot, and when it was last tried (`snapshot_due`)
@@ -4358,6 +4510,15 @@ fn next_in(puts: &[(String, Bytes)]) -> Option<u64> { puts.iter().find(|(k, _)| 
 fn staged_gone(d: &Delta) -> Vec<String> {
     let put = |n: &str| d.puts.iter().any(|(k, _)| k.strip_prefix("t/") == Some(n));
     d.deletes.iter().filter_map(|k| k.strip_prefix("t/")).filter(|n| crate::text::staged_for(n).is_some() && !put(n)).map(str::to_string).collect()
+}
+
+/// What `Catalog::get_many` read: each key's record, the commit they are as of, and the log's end as of that commit, where the whole
+/// catalog is in memory. A statement reads its tables' rows up to that end: a commit may add rows to one table's files and to another's
+/// log (a load, and the view kept over its table), so an end read apart from the entries showed the one without the other.
+pub struct Records {
+    pub found: Vec<Option<Bytes>>,
+    pub at: u64,
+    pub end: Option<u64>,
 }
 
 /// Which part of a table a kept answer or plan reads: its rows (the log's segments), or only its entry (`t/…`).
@@ -4902,7 +5063,7 @@ impl Catalog {
         let (feed, order, sent, left) = (broadcast::channel(4096).0, Arc::new(tokio::sync::Mutex::new(1)), Default::default(), Default::default());
         let (last_n, view, pruned, pins, streamed, gap, hold, mirror, flushed, committed, loud, rights) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new(Snapshotted { last: None, tried: Instant::now(), wait: SNAPSHOT_WAIT }), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: Default::default(), mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), staged: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, sent, left, drafts: Default::default(), tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new(Snapshotted { last: None, tried: Instant::now(), wait: SNAPSHOT_WAIT }), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: Default::default(), mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), staged: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -5383,8 +5544,12 @@ impl Catalog {
     /// The catalog version every read here reflects right now — on the leader (durable commits)
     /// or a node that holds the whole catalog in memory — or `None` where reads mix our view with
     /// the stream. A read that starts after this sees at least this version (never older). Quiet
-    /// commits don't count: every read but the history's is the same across them.
+    /// commits don't count: every read but the history's is the same across them. None too for who reads a draft: nothing kept by a
+    /// version answers for it, or is made from it.
     pub fn version(&self) -> Option<u64> {
+        if self.draft().is_some() {
+            return None;
+        }
         match self.kv.is_writer() {
             true => Some(self.loud.load(Acquire).min(self.committed.load(Acquire))), // (`Lake::readable`: `apply` comes just before `committed`)
             false => self.mirror.load(Relaxed).then(|| self.loud.load(Acquire)),
@@ -5399,6 +5564,9 @@ impl Catalog {
     /// kept by, if it reads only `tables`: the last commit that changed each (its rows, or only its entry: `part`), and
     /// `rest`. None where one of those is newer than `at`: it may have changed while the answer was made (sqlp1205/R1).
     pub fn seen(&self, tables: impl IntoIterator<Item = String>, part: Part, at: u64) -> Option<Seen> {
+        if self.draft().is_some() {
+            return None; // (as `version`)
+        }
         let t = self.touched.lock().unwrap();
         if t.rest > at {
             return None;
@@ -5468,6 +5636,17 @@ impl Catalog {
         self.mirror.load(Relaxed).then(|| f(&o, self.streamed.load(Relaxed)))
     }
 
+    /// `of` says which draft the asker's reads here go through: its session's transaction's (`txn::draft`), if it has one.
+    pub fn drafts(&self, of: fn() -> Option<Arc<Draft>>) { let _ = self.drafts.set(of); }
+
+    fn at(&self) -> usize { std::ptr::from_ref(self) as usize }
+
+    /// The draft reads go through here: the one what asks runs in, or its session's transaction's.
+    pub fn draft(&self) -> Option<Arc<Draft>> {
+        let within = DRAFT.try_with(|(d, _)| (d.of == self.at()).then(|| d.clone())).ok().flatten();
+        within.or_else(|| self.drafts.get()?().filter(|d| d.of == self.at()))
+    }
+
     pub async fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         self.get_raw(key).await?.map(|v| serde_json::from_slice(&v).context(key.to_string())).transpose()
     }
@@ -5528,6 +5707,14 @@ impl Catalog {
     }
 
     async fn get_raw_uncounted(&self, key: &str) -> Result<Option<Bytes>> {
+        match self.draft().and_then(|d| d.get(key)) {
+            Some(v) => Ok(v),
+            None => self.get_made(key).await,
+        }
+    }
+
+    /// `key` as the catalog has it, past any draft.
+    pub async fn get_made(&self, key: &str) -> Result<Option<Bytes>> {
         let held = |o: &Overlay, _| o.get(key).and_then(|(_, v)| v.clone());
         if self.kv.is_writer() {
             return Ok(match key.starts_with("d/") {
@@ -5626,7 +5813,10 @@ impl Catalog {
     /// `scan_raw`, and the commit the entries are read as of (`at`): the lake as of commit `at`, which a page of a range
     /// is checked against (`kv`, `Remote::scan`). A mirror answers as of its last streamed commit; a view alone as of its own.
     pub async fn scan_raw_at(&self, from: &str, to: &str) -> Result<(BTreeMap<String, Bytes>, u64)> {
-        let got = self.scan_raw_at_uncounted(from, to).await?;
+        let mut got = self.scan_raw_at_uncounted(from, to).await?;
+        if let Some(d) = self.draft().filter(|_| from < to) {
+            d.lay_over(&mut got.0, from, to);
+        }
         crate::metrics::add(&self.metrics.catalog_reads, got.0.len() as u64); // (each record a scan read)
         Ok(got)
     }
@@ -5680,28 +5870,47 @@ impl Catalog {
         }
     }
 
-    /// The records at `keys` as of one commit, and that commit: a statement's tables and views, which it reads together
+    /// The records at `keys` as of one commit (`Records`): a statement's tables and views, which it reads together
     /// (`query::named_records`). With the whole catalog in memory, under one hold of its lock; otherwise each read and the
     /// reads checked to be of one commit (`moved_since`), and read again if they aren't (three tries; then 40001, as a
     /// statement whose reads raced a commit says it).
-    pub async fn get_many(&self, keys: &[String]) -> Result<(Vec<Option<Bytes>>, u64)> {
+    pub async fn get_many(&self, keys: &[String]) -> Result<Records> {
         crate::metrics::add(&self.metrics.catalog_reads, keys.len() as u64); // (each record looked up, there or not)
-        if let Some(got) = self.from_memory(|o, at| (keys.iter().map(|k| o.get(k).and_then(|(_, v)| v.clone())).collect(), at)) {
+        let mut got = self.get_many_made(keys).await?;
+        if let Some(d) = self.draft() {
+            keys.iter().zip(&mut got.found).for_each(|(k, v)| *v = d.get(k).unwrap_or_else(|| v.take()));
+        }
+        Ok(got)
+    }
+
+    /// `get_many` as the catalog has them, past any draft.
+    async fn get_many_made(&self, keys: &[String]) -> Result<Records> {
+        if let Some(got) = self.from_memory(|o, at| Records { found: keys.iter().map(|k| o.get(k).and_then(|(_, v)| v.clone())).collect(), at, end: Some(o.log_end()) }) {
             return Ok(got);
         }
         let wanted: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
         for _ in 0..3 {
             let since = self.commit_now().await?;
-            let mut got = Vec::with_capacity(keys.len());
+            let mut found = Vec::with_capacity(keys.len());
             for k in keys {
-                got.push(self.get_raw_uncounted(k).await?);
+                found.push(self.get_made(k).await?);
             }
             let at = self.commit_now().await?;
             if !self.moved_since("", "\u{10ffff}", since, at, |k| wanted.contains(k)) {
-                return Ok((got, at));
+                return Ok(Records { found, at, end: None });
             }
         }
         Err(crate::codes::coded("40001", "could not serialize access: the catalog changed while the statement read its tables three times: run it again"))
+    }
+
+    /// `scan_raw` with the log's end as of the same commit, where the whole catalog is in memory (`Records::end`; `Lake::scan_ended`).
+    pub fn scan_ended(&self, from: &str, to: &str) -> Option<(BTreeMap<String, Bytes>, u64)> {
+        let mut got = self.from_memory(|o, _| (o.range(from.to_string()..to.to_string()).filter_map(|(k, (_, v))| Some((k.clone(), v.clone()?))).collect::<BTreeMap<_, _>>(), o.log_end()))?;
+        if let Some(d) = self.draft().filter(|_| from < to) {
+            d.lay_over(&mut got.0, from, to);
+        }
+        crate::metrics::add(&self.metrics.catalog_reads, got.0.len() as u64); // (as `scan_raw_at`'s)
+        Some(got)
     }
 
     /// The commit this node's catalog reads are as of now: the leader's last committed one (its whole catalog in
@@ -5741,8 +5950,8 @@ impl Catalog {
         if from >= to {
             return Ok((Vec::new(), self.at_now().await?));
         }
-        let page = self.from_memory(|o, at| (o.range(from.to_string()..to.to_string()).filter(|(k, _)| keep(k.as_str())).filter_map(|(k, (_, v))| Some((k.clone(), v.clone()?))).take(n).collect(), at));
-        if let Some(page) = page {
+        let whole = || self.from_memory(|o, at| (o.range(from.to_string()..to.to_string()).filter(|(k, _)| keep(k.as_str())).filter_map(|(k, (_, v))| Some((k.clone(), v.clone()?))).take(n).collect(), at));
+        if let Some(page) = self.draft().is_none().then(whole).flatten() {
             return Ok(page);
         }
         let (all, at) = self.scan_raw_at(from, to).await?;
@@ -5924,6 +6133,18 @@ impl Catalog {
         Ok(())
     }
 
+    /// A node's CHECKPOINT: the memtable written out (`checkpoint`; a writer still on its log alone opens its store whole
+    /// first, as `Kv::compact` does), but where level 0 is half full. A flush would wait there until the compactor took its
+    /// turn and the store looked again, 10 s: a script that asked for a CHECKPOINT after each small write waited so at
+    /// every 32nd. The log holds each commit all the same, and `checkpoint_due` writes them out seconds later.
+    pub async fn fold(&self) -> Result<()> {
+        self.kv.compact(usize::MAX, Duration::ZERO).await?;
+        match self.crowded() {
+            true => Ok(()),
+            false => self.checkpoint().await,
+        }
+    }
+
     /// Leader: how long, in seconds, the catalog has held commits that no flush has persisted (0 when it has none).
     /// `/metrics` reads it. It reads `committed` and not `order`, which a commit holds while it writes: a stalled
     /// bucket must not stall the scrape that says so. `order` is `committed` + 1 once no commit is in flight, so
@@ -5993,8 +6214,9 @@ impl Catalog {
     /// or delete made anything: nothing is ordered then, and no commit number is taken.
     pub async fn write_with<'a>(&self, puts: Vec<(String, Vec<u8>)>, deletes: &[String], changes: Vec<(String, Change<'a>)>) -> Result<Option<Answer<()>>> {
         let keyed = !changes.is_empty();
-        if let Some(dry) = DRY.try_with(|kept| kept.clone()).ok() {
-            // (made nothing, on any node: `DRY`. A change reads its record as a node reads it: `get_raw`, not the store's copy)
+        if let Some(draft) = DRAFT.try_with(|(d, writes)| writes.then(|| d.clone())).ok().flatten() {
+            ensure!(draft.of == self.at(), "a draft of one lake's catalog takes no write of another's");
+            // (on any node. A change reads its record as a node reads it: `get_raw`, not the store's copy)
             let mut made: Vec<(String, Vec<u8>)> = vec![];
             let mut left: HashMap<String, Option<Bytes>> = HashMap::new(); // (the values the changes left, for a later change of a key)
             for (key, change) in changes {
@@ -6010,7 +6232,7 @@ impl Catalog {
             if keyed && puts.is_empty() && deletes.is_empty() && made.is_empty() {
                 return Ok(None);
             }
-            dry.lock().unwrap().extend(puts.into_iter().chain(made));
+            draft.lay(puts.into_iter().chain(made).collect(), deletes);
             return Ok(Some(self.left.answered(())));
         }
         let (true, Some(writes)) = (self.kv.is_writer(), &self.writes) else { bail!("read-only node") };
@@ -6305,8 +6527,8 @@ impl Catalog {
     }
 
     /// Are the catalog hooks' records whole and durable here (`keep_records`), so a reader may take them for the entries
-    /// they index?
-    pub fn records_kept(&self) -> bool { self.whole.load(Relaxed) }
+    /// they index? Not who reads a draft: they index none of its entries (a commit's hooks make them).
+    pub fn records_kept(&self) -> bool { self.whole.load(Relaxed) && self.draft().is_none() }
 }
 
 
@@ -7124,6 +7346,26 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A node's CHECKPOINT waits for no compaction, however many came before it: past half of level 0 it leaves the commits to
+    /// the log, and they are read from there. (No compactor runs here: a flush past the 32nd file would wait for good.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn many_checkpoints_in_a_row_wait_for_no_compaction() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-many-folds-{}", uuid::Uuid::new_v4()));
+        let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        for i in 1..=40_u64 {
+            writer.cat.commit(vec![("t/x".to_string(), json(&i))], &[]).await?;
+            let folded = tokio::time::timeout(Duration::from_secs(20), writer.cat.fold()).await;
+            folded.map_err(|_| anyhow::anyhow!("the CHECKPOINT after write {i} waits"))??;
+            assert_eq!(writer.cat.get::<u64>("t/x").await?, Some(i));
+        }
+        assert!(writer.cat.crowded());
+        let reader = Lake::open(dir.to_str().unwrap(), false, false, crate::node_state::NodeState::unhosted()).await?;
+        assert_eq!(reader.cat.get::<u64>("t/x").await?, Some(40), "the commits left in the log are read from it");
+        reader.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// A leader misses none of its own commits, whatever their numbers: a branch's go on after its base's (`start_after`).
     #[tokio::test]
     async fn a_leaders_numbers_jump_without_a_gap() -> Result<()> {
@@ -7148,7 +7390,8 @@ pub(crate) mod tests {
     async fn reads_go_forward_through_every_gap() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-gaps-{}", uuid::Uuid::new_v4()));
         let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let puts = |i: u64| vec![("t/x".to_string(), json(&i)), ("t/y".to_string(), json(&i)), (format!("k/{i}"), json(&i))];
+        // (and the log's next segment, "n": the entries and the log's end read with them say one commit too, `Records::end`, `end_of`)
+        let puts = |i: u64| vec![("t/x".to_string(), json(&i)), ("t/y".to_string(), json(&i)), (format!("k/{i}"), json(&i)), ("n".to_string(), json(&(i + 1)))];
         writer.cat.commit(puts(1), &[]).await?;
         writer.cat.checkpoint().await?; // (a reader's view sees only what is flushed)
         let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
@@ -7160,7 +7403,15 @@ pub(crate) mod tests {
                 while !ended.load(Relaxed) {
                     let one = reader.cat.get::<u64>("t/x").await?.context("t/x is missing")?;
                     let both = match reader.cat.get_many(&["t/x".into(), "t/y".into()]).await {
-                        Ok((got, _)) => got.iter().map(|v| v.as_deref().and_then(|v| serde_json::from_slice(v).ok())).collect::<Option<Vec<u64>>>().context("an entry is missing")?,
+                        Ok(got) => {
+                            let both = got.found.iter().map(|v| v.as_deref().and_then(|v| serde_json::from_slice(v).ok())).collect::<Option<Vec<u64>>>().context("an entry is missing")?;
+                            let end = match got.end {
+                                Some(end) => Some(end),
+                                None => reader.end_of(got.at, |k| k.starts_with("t/")).await?,
+                            };
+                            anyhow::ensure!(end.is_none_or(|end| end == both[0]), "entries of {both:?}, and a log that ends at {end:?}");
+                            both
+                        }
                         Err(e) if crate::codes::of(&e) == "40001" => vec![one, one], // (three tries, each with a commit in the middle)
                         Err(e) => return Err(e),
                     };
@@ -7786,7 +8037,7 @@ pub(crate) mod tests {
         let col = |c: &str, t: &str| (c.to_string(), t.to_string());
         let set = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<String, String>>();
         let id = |always: bool, seq: &str| Identity { always, declared: vec![], sequence: seq.into(), serial: false };
-        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, index: false, id: String::new(), held: Default::default() };
+        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, index: false, id: String::new(), held: Default::default(), over: None };
         let mut t = TableMeta::made(Made {
             columns: vec![col("id", "Int64"), col("seq_no", "Int64"), col("c_code", "Utf8"), col("c_status", "Utf8"), col("owner", "Utf8"), col("total", "Int64"), col("doc", "Utf8"), col("gone", "Utf8"), col("_deleted", "Boolean")],
             names: set(&[("c_code", "code"), ("c_status", "status")]),
@@ -7809,7 +8060,7 @@ pub(crate) mod tests {
     #[test]
     fn an_enforced_key_round_trips_its_held_parts_and_a_default_is_not_written() -> Result<()> {
         use crate::table_record::{Action, Constraint, Defer, Held, Kind, OnViolation};
-        let fk = |held: Held| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: true, on: Some(OnViolation::Fail), full: true, index: false, id: String::new(), held };
+        let fk = |held: Held| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: true, on: Some(OnViolation::Fail), full: true, index: false, id: String::new(), held, over: None };
         let all = fk(Held { on_delete: Action::SetNull, on_update: Action::Cascade, defer: Defer::Deferred, unproven: true });
         assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&all)?)?, all);
         let plain = fk(Held::default());
@@ -7822,7 +8073,7 @@ pub(crate) mod tests {
         let mut m = with_rules();
         m.constraints = vec![fk(Held::default())];
         assert!(!m.enforced(), "an enforced FOREIGN KEY is not a UNIQUE the leader checks");
-        m.constraints = vec![Constraint { name: "u".into(), kind: Kind::Unique, columns: vec!["c_code".into()], references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Held::default() }];
+        m.constraints = vec![Constraint { name: "u".into(), kind: Kind::Unique, columns: vec!["c_code".into()], references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Held::default(), over: None }];
         assert!(m.enforced(), "an enforced UNIQUE is");
         Ok(())
     }
@@ -7830,7 +8081,7 @@ pub(crate) mod tests {
     #[test]
     fn a_constraint_link_round_trips() -> Result<()> {
         use crate::table_record::{Constraint, Kind, OnViolation};
-        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, index: false, id: id.into(), held: Default::default() };
+        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, index: false, id: id.into(), held: Default::default(), over: None };
         let linked = fk(Some(OnViolation::Drop), "fk_1");
         assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&linked)?)?, linked);
         let plain = serde_json::to_value(fk(None, ""))?;

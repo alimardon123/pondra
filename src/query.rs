@@ -17,7 +17,7 @@ use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation, PeakRecordingPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SessionState, TaskContext};
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::{stream::RecordBatchStreamAdapter, ExecutionPlan};
 use futures::{stream::BoxStream, StreamExt, TryStreamExt};
 use std::sync::Arc;
 
@@ -779,7 +779,7 @@ pub(crate) async fn stands(lake: &Lake, name: &str, meta: &TableMeta) -> Result<
         }
     }
     let keys = [key, table_key(&crate::sys::deleted(name))]; // (both of one commit)
-    let (got, _) = lake.cat.get_many(&keys).await?;
+    let got = lake.cat.get_many(&keys).await?.found;
     let entry = |i: usize| got[i].as_ref().map(|raw| lake.cat.parsed(&keys[i], raw)).transpose();
     same(lake, name, meta, entry(0)?.as_deref())?;
     entry(1)
@@ -2435,30 +2435,38 @@ impl OwnCode {
     }
 }
 
-/// `collect`'s loop. `send`: the answer may go to its door in pieces, as its door takes them (`collect_or_send`).
+/// `collect`'s loop. An answer gathered whole has its rows in the order of the plan's partitions, whichever ended first, so a UNION
+/// ALL's sides are as written (SQL promises no order, but a report made of them is read in it, and Postgres and DuckDB keep it):
+/// nothing waits for it. `send`: the answer may go to its door in pieces, as its door takes them (`collect_or_send`).
 async fn gather(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>, send: Option<Takes>) -> Result<Vec<RecordBatch>> {
     let pool = task.memory_pool().clone();
     let held = MemoryConsumer::new("an answer").register(&pool);
     let mut counted = RecordBatchMemoryCounter::new(); // (each buffer once: batches cut from one batch or page share theirs)
     // (its partition tasks start on the queries' runtime, with no wait for each on the node's: `spawns::starts_on_queries`)
-    let mut stream = crate::spawns::starts_on_queries(|| datafusion::physical_plan::execute_stream(plan, task))?;
+    let schema = plan.schema();
+    let mut stream = crate::spawns::starts_on_queries(|| crate::in_task::numbered(plan, task))?;
     let mut out = vec![];
-    while let Some(batch) = stream.try_next().await? {
+    let in_order = |mut out: Vec<(usize, RecordBatch)>| {
+        out.sort_by_key(|(part, _)| *part);
+        out.into_iter().map(|(_, batch)| batch).collect()
+    };
+    while let Some((part, batch)) = stream.try_next().await? {
         // (made what its door sends (`answer::as_sent`) before it is counted when it may be handed over: the hand-off measures
         // what `big` measures, so a small answer whose strings were other rows' is not sent in pieces, nor left out of `Results`)
         let batch = match &send { Some(Takes::Format(format)) => crate::answer::as_sent(batch, format.as_deref()), _ => batch };
         if held.try_grow(counted.count_batch(&batch)).is_err() {
             return Err(too_big(&pool));
         }
-        out.push(batch);
+        out.push((part, batch));
         if let Some(takes) = &send {
             if held.size() >= stream_bytes() && may_hand() {
-                return send_rest(out, stream, held, &pool, Maker::of(takes)).await;
+                let rest = Box::pin(RecordBatchStreamAdapter::new(schema, stream.map_ok(|(_, batch)| batch)));
+                return send_rest(in_order(out), rest, held, &pool, Maker::of(takes)).await;
             }
         }
     }
     keep_held(held);
-    Ok(out)
+    Ok(in_order(out))
 }
 
 /// The memory an answer kept for a ticket to read back holds in `pool` (Flight's `kept`): its batches counted as `gather`
@@ -2946,7 +2954,7 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
     };
     // (the tables this session's transaction made: its own entries, `txn::made_in`; and the ones it dropped: none to it)
     let (made, dropped) = crate::txn::own_tables_in(lake);
-    'tries: for _ in 0..3 {
+    'tries: for left in (0..3).rev() {
         let (mut named, mut asked) = (Named::default(), std::collections::BTreeSet::new());
         let mut pending: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
         let (mut first, mut keys, mut own) = (None, vec![], true);
@@ -2976,7 +2984,8 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
             if own_round {
                 named.direct = names.iter().cloned().collect();
             }
-            let (got, at) = lake.cat.get_many(&round).await?;
+            let Records { found: got, at, end } = lake.cat.get_many(&round).await?;
+            named.end = end;
             let since = *first.get_or_insert(at);
             if at != since && lake.cat.moved_since("", "\u{10ffff}", since, at, |k| keys.iter().any(|m: &String| m == k)) {
                 continue 'tries; // (a commit between the rounds changed what an earlier one read)
@@ -3010,6 +3019,12 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
             }
             keys.extend(round);
         }
+        if let (Some(since), None) = (first, named.end) {
+            named.end = lake.end_of(since, |k| keys.iter().any(|m| m == k)).await?;
+            if named.end.is_none() && left > 0 {
+                continue 'tries;
+            }
+        }
         named.asked = keys;
         return Ok(Some(named));
     }
@@ -3032,6 +3047,9 @@ pub struct Named {
     pub(crate) told: Vec<String>,
     /// Every record looked up for them, there or not: a table's and a view's for each name.
     pub(crate) asked: Vec<String>,
+    /// The log's end as of the commit the records are of: how far the statement reads their rows (`Records::end`). None: it names no
+    /// table, or this node's own view moved each time they were read (the log's end as it is then).
+    pub(crate) end: Option<u64>,
 }
 
 /// The names in a lake attached as `ns` of what `tables` names there (`ns.t`, a public table, and `ns.s.t`), as that lake
@@ -3156,7 +3174,11 @@ pub(crate) fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, work: i
 #[allow(clippy::too_many_arguments)]
 fn session_reading<'a>(lake: &'a Lake, sql: &'a str, parse: Option<&'a std::sync::OnceLock<crate::context::Parsed>>, except: &'a str, upto: Option<u64>, held: Option<u64>, scan: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<SessionContext>> {
     let read = move || session_reading_body(lake, sql, parse, except, upto, held, scan, scope);
-    Box::pin(async move { if held.is_some() { read().await } else { again(read).await } })
+    let read = async move { if held.is_some() { read().await } else { again(read).await } };
+    match crate::store::Draft::of_rows(read) {
+        Ok(drafted) => Box::pin(drafted),
+        Err(read) => Box::pin(read),
+    }
 }
 
 /// `read`, planned anew, thrice at most in all, where a table of it was replaced, dropped or renamed as it was planned (40001, `stands`):
@@ -3204,9 +3226,9 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         Some(n) => n.mentioned.every,
         None => ["information_schema", "show tables", "show columns"].iter().any(|w| sql.to_lowercase().contains(w)),
     };
-    let (found, mentioned, (own_names, mut told, own)) = match records {
-        Some(n) if !listing => (Some((n.tables, n.views)), Some(n.mentioned), (n.direct, n.told, n.own)),
-        _ => (None, None, Default::default()),
+    let (found, mentioned, (own_names, mut told, own), end) = match records {
+        Some(n) if !listing => (Some((n.tables, n.views)), Some(n.mentioned), (n.direct, n.told, n.own), n.end),
+        _ => (None, None, Default::default(), None),
     };
     let checks = crate::set::measure_checks(scope.limits().as_ref()); // (how it is told of an object tagged deprecated: semantic S3-7)
     // (one of the session's own that only a word of the text is, `SELECT 'v'`, a catalog's listing `WHERE relname = 'v'`: none is
@@ -3284,17 +3306,18 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     };
     let (mut read, mut ttl) = (std::collections::BTreeSet::new(), false); // (what `reading` notes: the tables read, and one whose rows age out without a commit)
     let (made, dropped) = crate::txn::own_tables_in(lake); // (the tables this session's transaction made: its own, `txn::made_in`; and dropped)
-    let entries = match found {
-        Some((tables, _)) => tables,
+    let (entries, end) = match found {
+        Some((tables, _)) => (tables, end),
         None => {
-            let mut every = lake.cat.scan_raw("t/", "t0").await?;
+            let (mut every, end) = lake.scan_ended("t/", "t0").await?;
             every.retain(|k, _| !dropped.iter().chain(&made).any(|d| k[2..] == **d)); // (a table it made again under the name: its own, below)
             every.extend(made.iter().map(|t| (table_key(t), bytes::Bytes::new())));
-            every
+            (every, Some(end))
         }
     };
-    lake.cat.settle().await?; // (the log read as far as these entries: `Catalog::settle`)
-    let upto = upto.or_else(|| Some(lake.visible())); // (one end for every table it reads, fixed once their entries are read: a table read twice, or two a transaction wrote, read one commit)
+    // (one end for every table it reads, the log's as of the commit their entries are of (`Named::end`): a table read twice, two a
+    // transaction wrote, or a table and a view kept over it, read one commit)
+    let upto = upto.or(end).or_else(|| Some(lake.visible()));
     let mut unlisted = vec![]; // (tables a listing leaves out, which the views over them still plan against: below)
     for (key, raw) in entries {
         let name = &key[2..];
@@ -3417,9 +3440,8 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         if old {
             default.register_schema(&ns, Arc::new(MemorySchemaProvider::new()))?;
         }
-        let entries = other.cat.scan_raw("t/", "t0").await?;
-        other.cat.settle().await?; // (as this lake's own, above)
-        let upto = Some(other.visible()); // (one end for its tables too, as this lake's above)
+        let (entries, end) = other.scan_ended("t/", "t0").await?;
+        let upto = Some(end); // (one end for its tables too, as this lake's above)
         // (its views the statement names: the tables they read are named then, below)
         let theirs = their_views(&other, &ns, &|n| there.as_ref().map_or_else(|| mentions(&text, n), |t| t.contains(&n.to_lowercase())), listing, scope, named_here.is_some().then_some(&mut told)).await?;
         let read = theirs.iter().fold(text.clone(), |t, (_, s)| format!("{t} {s}"));
@@ -4292,6 +4314,27 @@ mod tests {
         assert_eq!(values(t.between(6, 7)), Vec::<i64>::new(), "7 has none");
         assert_eq!(values(t.between(7, 20)), [6], "past its last segment, nothing more");
         assert_eq!(values(t.between(9, 20)), Vec::<i64>::new());
+    }
+
+    /// The sides of a UNION ALL come as they are written, though each is a task of its own and any may end first, and so do they under a
+    /// filter and a projection: gathered on many threads, on one, and as a page plans them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_union_all_s_sides_come_as_they_are_written() -> anyhow::Result<()> {
+        use datafusion::arrow::{array::AsArray, datatypes::Int64Type};
+        use datafusion::prelude::SessionConfig;
+        let sides = (1..=9).map(|i| format!("SELECT {i}::BIGINT AS x")).collect::<Vec<_>>().join(" UNION ALL ");
+        let session = || crate::engine::session(SessionConfig::new().with_target_partitions(4), Default::default());
+        for (ctx, page) in [(session(), false), (crate::in_task::planned(session()), true)] {
+            for sql in [sides.clone(), format!("SELECT x + 0 AS x FROM ({sides}) q WHERE x > 0"), format!("SELECT count(*) AS x FROM range(1) UNION ALL SELECT * FROM ({sides}) q WHERE x > 1")] {
+                for _ in 0..30 {
+                    let plan = crate::engine::sql(&ctx, &sql).await?.create_physical_plan().await?;
+                    let rows = super::collect(plan, ctx.task_ctx()).await?;
+                    let rows: Vec<i64> = rows.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
+                    assert_eq!(rows, (1..=9).collect::<Vec<i64>>(), "{sql}, on a page: {page}");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A light plan's partitions run on the runtime its query runs on, where they start at once, and so do the tasks they

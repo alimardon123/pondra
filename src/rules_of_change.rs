@@ -294,6 +294,20 @@ pub struct Node {
     pub words: String,
     /// It reads the view's source: a scan of it, itself or under it, or a scan of no name its nearest alias names (`walk`).
     pub reads: bool,
+    /// It is a step of a table's own plan, which no query wrote (`inlined`).
+    pub inlined: bool,
+}
+
+/// Is `n` a step of a table's own plan inlined under its name (`query::named`: its columns as SQL has them, a keyed table's delete
+/// markers left out), over its scan of no name? Its name's alias is one too: the scan alone says the table.
+pub(crate) fn inlined(n: &LogicalPlan) -> bool {
+    let unnamed = |p: &LogicalPlan| p.schema().iter().any(|(q, _)| q.is_some_and(|q| q.table() == datafusion::logical_expr::UNNAMED_TABLE));
+    match n {
+        LogicalPlan::SubqueryAlias(_) | LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => {
+            n.inputs().iter().any(|i| unnamed(i) || (!matches!(i, LogicalPlan::SubqueryAlias(_)) && inlined(i)))
+        }
+        _ => false,
+    }
 }
 
 impl Node {
@@ -331,7 +345,7 @@ fn ruled(n: &LogicalPlan, rules: &ChangeRules, of: &TableReference) -> Node {
         LogicalPlan::Aggregate(a) => rules.needs_every_row(a),
         _ => None,
     };
-    Node { rule: if why.is_some() { Rule::ByKey } else { rule }, why, words, reads: reads(n, of), kind }
+    Node { rule: if why.is_some() { Rule::ByKey } else { rule }, why, words, reads: reads(n, of), inlined: inlined(n), kind }
 }
 
 /// What makes a view look across rows of its source `of` that each write's rows alone can't answer (`chosen` asks
@@ -416,6 +430,9 @@ pub struct Source {
     /// Why no write's rows say what its query gives next, if they don't: it reads a table's changes, or a table as it was
     /// (`views::reads_apart`).
     pub apart: Option<String>,
+    /// Whether the tables it joins to a keyed source take each write's rows to it in the write's commit (`views::looks_up_of`, over
+    /// joins that say which rows those change, `plain_joins`): then such a view is kept as one of a table with no key is.
+    pub looked: bool,
     /// Why a table the view reads beside its source can't be followed, if one can't: a subquery over it, or a view or a table
     /// no write's rows are matched in (`views::unfollowed`). Asked last in `chosen`, so only a view that no other rule runs
     /// whole runs whole for it.
@@ -483,8 +500,11 @@ pub fn way(plan: &LogicalPlan, source: &Source) -> Way {
 /// Each node of a view's plan with its kind's rule (no way chosen, so no first rows: `topped`), as `how` says them: a view
 /// kept from each change that moves at ticks (`SCHEDULE`, `AFTER`) runs by key or whole, whatever its way (`views::made`).
 pub fn said(plan: &LogicalPlan, source: &str) -> Vec<String> {
-    walk(crate::registry::get().section::<ChangeRules>(), plan, &crate::query::table_ref(source)).iter().map(Node::said).collect()
+    told(&walk(crate::registry::get().section::<ChangeRules>(), plan, &crate::query::table_ref(source)))
 }
+
+/// The lines that say each of `nodes` with its rule, but a table's own steps (`Node::inlined`).
+pub fn told(nodes: &[Node]) -> Vec<String> { nodes.iter().filter(|n| !n.inlined).map(Node::said).collect() }
 
 /// `way` by the rules in `rules` (the registry's, or a test's own: an extension's node with its entry or without).
 pub fn way_in(rules: &ChangeRules, plan: &LogicalPlan, source: &Source) -> Way {
@@ -554,10 +574,17 @@ fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &
         let why = format!("{name} is a history view, whose __start_at and __end_at are worked out as it is read");
         return whole(why.clone(), Step::Source, why);
     }
-    // (a keyed table's change hands its views the rows it replaces (`change::appends`): only a view of its rows alone, row by
-    // row or one GROUP BY, takes them back as it does an append table's; any other view of it runs whole)
-    if source.upstream.is_none() && matches!(crate::rerun::unfollow(src), Some(crate::rerun::Unfollow::Keyed)) && !crate::views::alone(kept, true) {
-        let why = format!("{name} is keyed: a view of it takes back the rows its changes replace only row by row or as one GROUP BY of its rows alone");
+    // (a row over its table's TTL goes without a write, and one put in its place finds no old row to take back: no view of the table,
+    // nor one that joins it (`views::followable_tables`), is kept from its changes. The table's TTL can't come later either
+    // (`views::given_a_ttl`))
+    if src.ttl.is_some() && source.upstream.is_none() {
+        let why = format!("{name} has a TTL: a row past it goes without a write, so no change says that a view loses it");
+        return whole(why.clone(), Step::Keyed, why);
+    }
+    // (a keyed table's change hands its views the rows it replaces (`change::appends`): a view row by row or of one GROUP BY, of its
+    // rows alone or of tables joined to them, takes them back as it does an append table's; any other view of it runs whole)
+    if source.upstream.is_none() && matches!(crate::rerun::unfollow(src), Some(crate::rerun::Unfollow::Keyed)) && !source.looked && !crate::views::alone(kept, true) {
+        let why = format!("{name} is keyed: a view of it takes back the rows its changes replace only row by row or as one GROUP BY, over it alone or over tables it joins");
         return whole(why.clone(), Step::Keyed, why);
     }
     // (what `rerun::create` takes by key: else the query runs whole)
@@ -589,20 +616,25 @@ fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &
     // (a query that looks across its source's rows, which each write's rows alone can't answer)
     if let Some(what) = across(rules, kept, of) {
         // (windows within keys it selects: only the keys a change touches; `fits` holds only for them here)
-        // (first rows, each key's or of all: kept from the change while rows are only added, `top.rs`)
-        let top = crate::top::Top::of(kept).filter(|_| crate::rerun::unfollow(src).is_none());
+        // (first rows, each key's or of all, and windows that go on: kept from the change while rows are only added, `goes_on.rs`)
+        let adds = crate::goes_on::Adds::of(kept).filter(|_| crate::rerun::unfollow(src).is_none());
+        // (through joins: of the tables whose new rows only add to the joined ones, while the others stay as they are)
+        let added = |t: &crate::goes_on::Adds| match crate::top::grown(kept) {
+            Some(tables) => format!("while rows are only added to {}, and to no other table it reads, {}", tables.join(" or "), t.said()),
+            None => format!("while rows are only added, {}", t.said()),
+        };
         return match crate::rerun::keys(kept) {
-            Ok(keys) if fits => (Rule::ByKey, Some(match top.filter(|t| t.by == keys) {
+            Ok(keys) if fits => (Rule::ByKey, Some(match adds.filter(|t| t.by() == keys) {
                 Some(t) => {
                     topped(nodes, t.said());
-                    format!("{what}, each {}'s apart: the ones a delete or an update touches are worked out again; while rows are only added, {}", keys.join(", "), t.said())
+                    format!("{what}, each {}'s apart: the ones a delete or an update touches are worked out again; {}", keys.join(", "), added(&t))
                 }
                 None => format!("{what}, each {}'s apart: the ones a change touches are worked out again", keys.join(", ")),
             }), Some(Step::Across), Some(what)),
-            _ => match top.filter(|t| t.by.is_empty()) {
+            _ => match adds.filter(|_| crate::top::grown(kept).is_none_or(|tables| !tables.is_empty())) {
                 Some(t) => {
                     topped(nodes, t.said());
-                    (Rule::Whole, Some(format!("{what}: the whole query is run again after a delete or an update; while rows are only added, {}", t.said())), Some(Step::Across), Some(what))
+                    (Rule::Whole, Some(format!("{what}: the whole query is run again after a delete or an update; {}", added(&t))), Some(Step::Across), Some(what))
                 }
                 None => whole(what.clone(), Step::Across, what),
             },
@@ -1115,7 +1147,7 @@ mod tests {
         let doubling = BuiltIn { name: "doubling", requires: &["engine"], register: |r| r.section_mut::<ChangeRules>().add_node(&NodeRule { kind: "Doubled", rule: Rule::OnChange, words: "doubled rows", extension: "doubling" }) };
         let (bare, with) = (Registry::build(&[&engine]), Registry::build(&[&engine, &doubling]));
         let plan = LogicalPlan::Extension(datafusion::logical_expr::Extension { node: Arc::new(Doubled { input: planned("SELECT id, g FROM o").await? }) });
-        let source = Source { name: "o".into(), meta: TableMeta::default(), upstream: None, replaced_by: None, joins: Ok(()), ticks: false, apart: None, unfollowed: None, kept: Ok((plan.clone(), BTreeMap::new())) };
+        let source = Source { name: "o".into(), meta: TableMeta::default(), upstream: None, replaced_by: None, joins: Ok(()), ticks: false, apart: None, looked: false, unfollowed: None, kept: Ok((plan.clone(), BTreeMap::new())) };
 
         let way = way_in(bare.section::<ChangeRules>(), &plan, &source);
         assert_eq!((way.refresh(), way.reason.as_deref()), ("full", Some("Doubled over o looks across its rows: the whole query is run again")));
@@ -1155,7 +1187,10 @@ mod tests {
         }.await.map_err(|e| e.to_string());
         // (made's own `can` and `checks`: the test shapes carry no options, so only what the lake says stops one)
         let can = !partial && meta.finish.is_none() && meta.history.is_none() && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids);
-        let mut source = Source { name, meta, upstream, replaced_by, joins, ticks: false, apart: None, unfollowed: None, kept: kept.as_ref().map(|(k, _, m)| (k.clone(), m.clone())).map_err(Clone::clone) };
+        let mut source = Source { name, meta, upstream, replaced_by, joins, ticks: false, apart: None, looked: false, unfollowed: None, kept: kept.as_ref().map(|(k, _, m)| (k.clone(), m.clone())).map_err(Clone::clone) };
+        if let (Ok((k, planned, merge)), None) = (&kept, &source.upstream) {
+            source.looked = crate::views::looked(lake, None, &sql, planned, &source.name, &source.meta, k, merge, can, false, scope).await?;
+        }
         // (made fills `unfollowed` the same way, for a view that `way` keeps from each change: its plain shape, no schedule)
         if way(&plan, &source).step.is_none() {
             if let Ok((_, planned, merge)) = &kept {
@@ -1247,22 +1282,28 @@ mod tests {
             // each other branch of made's tree
             ("ranked", "SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", "full", k("ORDER BY or LIMIT over orders looks across its rows: the whole query is run again after a delete or an update; while rows are only added, the first 2 rows are kept from the change (an added row goes in only ahead of the 2nd)")),
             ("counted", "SELECT count(*) AS n FROM orders", "full", w("an aggregating view needs GROUP BY columns in its SELECT")),
-            ("running_total", "SELECT id, amount, sum(amount) OVER (ORDER BY id) AS running FROM o", "full", w("a window function over o looks across its rows")),
+            ("running_total", "SELECT id, amount, sum(amount) OVER (ORDER BY id) AS running FROM o", "full", k("a window function over o looks across its rows: the whole query is run again after a delete or an update; while rows are only added, its new rows go on from its last one (one that comes late, before a row it has, runs it whole)")),
             ("ordered", "SELECT id, amount FROM o ORDER BY id", "full", w("ORDER BY or LIMIT over o looks across its rows")),
             // (a table with a renamed column is read through `query::named`'s view: its source seen all the same)
             ("ranked_renamed", "SELECT id, total FROM ro ORDER BY total DESC LIMIT 2", "full", k("ORDER BY or LIMIT over ro looks across its rows: the whole query is run again after a delete or an update; while rows are only added, the first 2 rows are kept from the change (an added row goes in only ahead of the 2nd)")),
-            ("running_renamed", "SELECT id, total, sum(total) OVER (ORDER BY id) AS running FROM ro", "full", w("a window function over ro looks across its rows")),
+            ("running_renamed", "SELECT id, total, sum(total) OVER (ORDER BY id) AS running FROM ro", "full", k("a window function over ro looks across its rows: the whole query is run again after a delete or an update; while rows are only added, its new rows go on from its last one (one that comes late, before a row it has, runs it whole)")),
             ("sizes", "SELECT n, count(*) AS groups FROM (SELECT g, count(*) AS n FROM o GROUP BY g) AS s GROUP BY n", "full", w("a GROUP BY under it over o looks across its rows")),
             ("above_avg", "SELECT id, amount FROM o WHERE amount > (SELECT avg(amount) FROM o)", "full", w("it reads o twice")),
             // (a subquery over another table: a change of m says nothing of the rows it changes here, so it runs whole, V1)
-            ("in_m", "SELECT id, amount FROM o WHERE g IN (SELECT g FROM m)", "full", w("m is read in a subquery, or is a view or a table no write's rows can be matched in, so a change of it says nothing of the rows it changes here")),
+            ("in_m", "SELECT id, amount FROM o WHERE g IN (SELECT g FROM m)", "full", w("m is read in a subquery, or is a view, a table with a TTL or one no write's rows can be matched in, so a change of it says nothing of the rows it changes here")),
             ("top_groups", "SELECT g, count(*) AS n FROM o GROUP BY g HAVING count(*) > 2 ORDER BY n DESC LIMIT 3", "incremental", None),
             ("recent_med", "SELECT g, median(amount) AS med FROM o WHERE ts > now() - INTERVAL '1 day' GROUP BY g", "full", w("median() needs every row of a group, and now() answers otherwise as time passes")),
             ("keyed_med", "SELECT g, median(v) AS med FROM k GROUP BY g", "full", w("median() needs every row of a group, and k is keyed (a new row says nothing of the group its key's old row was in)")),
             // (a keyed table's changes hand its views the rows they replace: taken back row by row or by one GROUP BY alone)
             ("keyed_sum", "SELECT g, sum(v) AS s, count(*) AS n FROM k GROUP BY g", "incremental", None),
             ("keyed_rows", "SELECT id, v FROM k WHERE v > 0", "incremental", None),
-            ("keyed_run", "SELECT id, v, sum(v) OVER (ORDER BY id) AS run FROM k", "full", w("k is keyed: a view of it takes back the rows its changes replace only row by row or as one GROUP BY of its rows alone")),
+            ("keyed_run", "SELECT id, v, sum(v) OVER (ORDER BY id) AS run FROM k", "full", w("k is keyed: a view of it takes back the rows its changes replace only row by row or as one GROUP BY, over it alone or over tables it joins")),
+            // (and joined to other tables, as an append table's are; but where a write's rows don't say which rows of it change)
+            ("keyed_join", "SELECT k.id, k.v, m.who FROM k JOIN m ON k.g = m.g", "incremental", None),
+            ("keyed_join_sums", "SELECT m.who, sum(k.v) AS s, max(k.v) AS hi FROM k JOIN m ON k.g = m.g GROUP BY m.who", "incremental", None),
+            ("keyed_left", "SELECT k.id, m.who FROM k LEFT JOIN m ON k.g = m.g", "incremental", None),
+            ("keyed_right", "SELECT k.id, m.who FROM k RIGHT JOIN m ON k.g = m.g", "full", w("k is keyed: a view of it takes back the rows its changes replace only row by row or as one GROUP BY, over it alone or over tables it joins")),
+            ("keyed_exists", "SELECT id, v FROM k WHERE EXISTS (SELECT 1 FROM m WHERE m.g = k.g)", "full", w("k is keyed: a view of it takes back the rows its changes replace only row by row or as one GROUP BY, over it alone or over tables it joins")),
             ("med_rows", "SELECT g, med FROM med_o WHERE med > 5", "incremental", None),
             ("med_top", "SELECT g, max(med) AS top FROM med_o GROUP BY g", "by key", k("med_o runs its query again, replacing its rows, and only a view row by row or of sums and counts takes them back: the groups a change touches are worked out again")),
             ("med_sums", "SELECT g, count(*) AS n, sum(med) AS s FROM med_o GROUP BY g", "incremental", None),
@@ -1273,7 +1314,7 @@ mod tests {
             ("q4", "SELECT q.category, avg(q.final) AS avg_final FROM (SELECT max(b.price) AS final, a.category FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires GROUP BY a.id, a.category) q GROUP BY q.category", "full", w("a GROUP BY under it over auction looks across its rows")),
             ("q5", "SELECT c.w, c.auction, c.num FROM q5_counts c JOIN (SELECT w, max(num) AS maxn FROM q5_counts GROUP BY w) m ON c.w = m.w AND c.num >= m.maxn", "full", w("it reads q5_counts twice")),
             ("q8", "SELECT p.id, p.name, p.w AS starttime FROM (SELECT id, name, date_bin(INTERVAL '10 seconds', date_time) AS w FROM person GROUP BY 1, 2, 3) p JOIN (SELECT seller, date_bin(INTERVAL '10 seconds', date_time) AS w FROM auction GROUP BY 1, 2) a ON p.id = a.seller AND p.w = a.w", "full", w("a GROUP BY under it over person looks across its rows")),
-            ("q9", "SELECT id, item_name, seller, category, auction, bidder, price, bid_date_time FROM (SELECT a.id, a.item_name, a.seller, a.category, b.auction, b.bidder, b.price, b.date_time AS bid_date_time, row_number() OVER (PARTITION BY a.id ORDER BY b.price DESC, b.date_time ASC) AS rownum FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires) WHERE rownum <= 1", "by key", k("a window function over auction looks across its rows, each id's apart: the ones a change touches are worked out again")),
+            ("q9", "SELECT id, item_name, seller, category, auction, bidder, price, bid_date_time FROM (SELECT a.id, a.item_name, a.seller, a.category, b.auction, b.bidder, b.price, b.date_time AS bid_date_time, row_number() OVER (PARTITION BY a.id ORDER BY b.price DESC, b.date_time ASC) AS rownum FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires) WHERE rownum <= 1", "by key", k("a window function over auction looks across its rows, each id's apart: the ones a delete or an update touches are worked out again; while rows are only added to auction or bid, and to no other table it reads, each key's first row is kept from the change (an added row goes in only ahead of its key's first)")),
             ("q13", "SELECT b.auction, b.bidder, b.price, b.date_time, s.label FROM bid b JOIN side_input s ON b.auction % 10000 = s.id", "incremental", None),
             // random_views.py's joins (`{x}` = 50, `{c}` = 'a')
             ("j_rows", "SELECT o.id, o.c, o.amount, m.who FROM o JOIN m ON o.g = m.g WHERE o.c <> 'a'", "incremental", None),
@@ -1302,6 +1343,7 @@ mod tests {
             "newest" => " (PRIMARY KEY (id))",
             _ => "",
         };
+        let mut moved = vec![];
         for (name, sql, refresh, reason) in shapes {
             let create = format!("CREATE MATERIALIZED VIEW {name}{} AS {sql}", keyed(name));
             let Some(Stmt::Ddl(ds)) = crate::write::parse(&create) else { panic!("{create}") };
@@ -1319,7 +1361,9 @@ mod tests {
             crate::ddl::apply(&lake, d, &crate::auth::Principal::node()).await?;
             let v = lake.cat.get::<View>(&crate::views::view_key(name)).await?.with_context(|| format!("no view {name}"))?;
             let today = (v.rerun.as_ref().map_or("incremental", |r| if r.full.is_some() { "full" } else { "by key" }).to_string(), v.rerun.as_ref().map(|r| r.reason.clone()));
-            assert_eq!(today, (refresh.to_string(), reason), "{name}: made's way, as G1a pinned it: {sql}");
+            if today != (refresh.to_string(), reason.clone()) {
+                moved.push(format!("{name}: {today:?}, not {:?}", (refresh, reason)));
+            }
             let got = way(&plan, &source);
             let noted = || note(source.kept.as_ref().map_or(&plan, |(k, _)| k), &looks_up);
             assert_eq!((got.refresh().to_string(), got.reason.clone()), today, "{name}: the walk picks what made picked: {sql}\n{:#?}", got.nodes);
@@ -1346,6 +1390,7 @@ mod tests {
                 _ => {}
             }
         }
+        assert!(moved.is_empty(), "made's way, as G1a pinned it:\n{}", moved.join("\n"));
         Ok(())
     }
 

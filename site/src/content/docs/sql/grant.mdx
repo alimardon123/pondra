@@ -10,6 +10,7 @@ setup: |
   DROP ROLE IF EXISTS readers;
   DROP ROLE IF EXISTS auditors;
   DROP ROLE IF EXISTS reporters;
+  DROP SEQUENCE IF EXISTS ticket_numbers;
   CREATE ROLE staff;
   CREATE ROLE temps;
   CREATE ROLE auditors;
@@ -92,7 +93,8 @@ CREATE USER [IF NOT EXISTS] name [WITH] [PASSWORD 'at least 8'] [SUPERUSER]
   [WRITES TO BRANCH [EXPIRING '1 day']];
 
 -- A role, which users are given together; the same options, but no password
-CREATE ROLE name [WITH] [READ ONLY] [MAX_QUERIES n] [STATEMENT_TIMEOUT '5 minutes']
+CREATE ROLE name [WITH] [IN ROLE role, …] [READ ONLY]
+  [MAX_QUERIES n] [STATEMENT_TIMEOUT '5 minutes']
   [MAX_ROWS n] [MAX_MEMORY '2 GB'] [MEASURE_CHECKS ERROR | NOTICE | OFF]
   [WRITES TO BRANCH [EXPIRING '1 day']];
 
@@ -104,12 +106,12 @@ ALTER USER name PASSWORD '…' | SUPERUSER | NOSUPERUSER | READ ONLY | READ WRIT
 ALTER ROLE name MAX_ROWS n;
 
 -- Removes a user or a role, and what it held
-DROP USER [IF EXISTS] name;
-DROP ROLE [IF EXISTS] name;
+DROP USER [IF EXISTS] name, …;
+DROP ROLE [IF EXISTS] name, …;
 
--- Gives a right on a table, a schema or a secret
+-- Gives a right on a table or a schema
 GRANT SELECT [(col, …)] | INSERT | UPDATE | DELETE | ALL [PRIVILEGES]
-  ON [TABLE] t | SCHEMA s | ALL TABLES [IN SCHEMA s]
+  ON [TABLE] t, … | SCHEMA s, … | ALL TABLES [IN SCHEMA s, …]
   TO name, …;
 
 -- Gives SELECT on the rows where a condition holds
@@ -117,6 +119,11 @@ GRANT SELECT ON [TABLE] t TO name, … WHERE condition;
 
 -- Lets queries use a secret for the URLs its scope covers
 GRANT USAGE ON SECRET s TO name, …;
+
+-- Gives a sequence's numbers, where no table's right does
+GRANT USAGE | SELECT | UPDATE | ALL
+  ON SEQUENCE q, … | ALL SEQUENCES IN SCHEMA s, …
+  TO name, …;
 
 -- Lets a user branch a database or a schema, apply a project, or approve its plans
 GRANT CLONE ON DATABASE d | SCHEMA s TO name, …;
@@ -155,6 +162,7 @@ Only a superuser, or the admin token, runs these.
 | [Grant some rows](#grant-some-rows) | Gives a right only on the rows where a condition holds. |
 | [Grant a schema's tables](#grant-a-schemas-tables) | Gives a right on every table of a schema, now and later. |
 | [Grant a secret](#grant-a-secret) | Lets queries use the secret for the URLs its `SCOPE` covers. |
+| [Grant a sequence](#grant-a-sequence) | Lets a user take a sequence's numbers without a right on a table. |
 | [Let someone branch](#let-someone-branch) | Lets a user make branches of a schema, or apply a project to a database. |
 | [Give a role to users](#give-a-role-to-users) | Gives every member of a role the rights it holds. `TO public` is every user. |
 | [Take a right back](#take-a-right-back) | Removes a grant, all of it or only the columns or rows named. |
@@ -614,6 +622,46 @@ this grant. Its values are never shown.
 +---------+-----------+---------+-----------+
 ```
 
+### Grant a sequence
+
+Whoever may `INSERT` or `UPDATE` a table already takes the numbers of its identity column, and of a sequence its
+`DEFAULT` names. A sequence that no table names needs a grant: `USAGE` gives `nextval`, `UPDATE` gives `setval`
+too, and `SELECT` reads its last value.
+
+**When to use it:** an application asks for a row's number first and then inserts the row, as Hibernate does.
+
+<Ways
+  sql={`-- A sequence that the application asks itself
+    CREATE SEQUENCE ticket_numbers INCREMENT BY 50;
+
+    -- Staff may take its numbers
+    GRANT USAGE ON SEQUENCE ticket_numbers TO staff;`}
+  python={`# A sequence that the application asks itself
+    db.sql("CREATE SEQUENCE ticket_numbers INCREMENT BY 50")
+
+    # Staff may take its numbers
+    db.grant("usage", on="sequence ticket_numbers", to="staff")`}
+  javascript={`// A sequence that the application asks itself
+    await db.sql("CREATE SEQUENCE ticket_numbers INCREMENT BY 50");
+
+    // Staff may take its numbers
+    await db.grant("usage", { on: "sequence ticket_numbers", to: "staff" });`}
+  ours
+  after={`SELECT grantee, privilege, on_kind, on_name
+    FROM pondra.grants
+    WHERE grantee = 'staff' AND on_kind = 'sequence'`}
+/>
+
+```text
++---------+-----------+----------+----------------+
+| grantee | privilege | on_kind  | on_name        |
++---------+-----------+----------+----------------+
+| staff   | USAGE     | sequence | ticket_numbers |
++---------+-----------+----------+----------------+
+```
+
+`GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO staff` gives every sequence of a schema, those made later too.
+
 ### Let someone branch
 
 `GRANT CLONE` lets a user make branches of a database or a schema, and it owns each one it makes. A branch brings the
@@ -735,6 +783,48 @@ WHERE grantee = 'analyst';
 +---------+-----------+---------+----------------+
 ```
 
+### Run a script written for Postgres
+
+Sets a role up with the statements that scripts for Postgres use. Rights here are on tables, so some of them
+change nothing: those answer with a notice that says why.
+
+```sql
+-- A role for the shop's application
+CREATE ROLE shop_app NOSUPERUSER INHERIT NOCREATEDB NOCREATEROLE;
+
+-- It sees a schema by its rights on the tables there: this only answers with a notice
+GRANT USAGE ON SCHEMA public TO shop_app;
+
+-- Every table of the schema, and those made later
+GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO shop_app;
+
+-- The same, as a script for Postgres says it of the tables made later
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+  GRANT SELECT, INSERT ON TABLES TO shop_app;
+
+-- Every sequence of the schema, and those made later
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO shop_app;
+
+-- What the role holds now
+SELECT grantee, privilege, on_kind, on_name
+FROM pondra.grants
+WHERE grantee = 'shop_app'
+ORDER BY privilege;
+
+-- The role goes
+DROP ROLE shop_app;
+```
+
+```text
++----------+-----------+----------+----------+
+| grantee  | privilege | on_kind  | on_name  |
++----------+-----------+----------+----------+
+| shop_app | INSERT    | schema   | public   |
+| shop_app | SELECT    | schema   | public   |
+| shop_app | USAGE     | sequence | public.* |
++----------+-----------+----------+----------+
+```
+
 ### Retire a role
 
 Takes its rights back, then removes it, so no grant is left behind.
@@ -816,6 +906,11 @@ A statement that changes something answers with a JSON line over HTTP:
 - A request with no token, or a wrong one, is refused with `401`.
 - A table a user isn't granted reads as not found. A column or a write it isn't granted is refused with
   `permission denied`, and so is a filter on a column it may not read.
+- A `GRANT` of Postgres's that asks for more than a user has here, as `CREATE` on a schema, is refused with the
+  statement to use. So is a `REVOKE` of `USAGE` on a schema while the role still has rights on tables there.
+- A `REVOKE` takes back a grant on what it was given on: one on a schema leaves a grant on a table there. A notice
+  says which grants still stand.
+- A password may be the text `pg_dumpall` writes, `SCRAM-SHA-256$…`: the user keeps the password it had.
 - `DROP ROLE` takes its grants and its members with it, at once, on every node.
 - A grant that says `WHERE` is a filter on the rows, and its `REVOKE` must name the same condition to take
   only that part back.

@@ -387,6 +387,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::distinct::Distincts), // (an aggregate that doesn't heed DISTINCT gets each row once, in order)
         Arc::new(crate::divide::Quotients), // (just before: what reads a quotient is typed from its type)
         Arc::new(crate::mixed::Mixed), // (after Quotients, whose types a CASE's or a UNION's values may have, and before what goes by an outer row's types)
+        Arc::new(crate::long_cases::LongCases), // (just after Mixed, by when a column's type is its own; the rest then read one call)
         Arc::new(crate::correlated::Correlated), // (after OneRow, and after the rules that read a step's marks: a subquery that reads the outer row, one DataFusion makes no join of)
         Arc::new(SetMembers), // (last: type coercion then finds a grouping set's members typed)
     ];
@@ -2387,6 +2388,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
         }
     }
     let sides = rules.iter().position(|r| r.name() == "join_selection").unwrap_or(0);
+    rules.insert(sides, looked(Arc::new(crate::long_lists::Made))); // (before the joins' sides are picked)
+    let sides = sides + 1;
     rules.insert(sides, looked(Arc::new(crate::set_all::Counted))); // (INTERSECT ALL and EXCEPT ALL by counting: before the joins' sides turn)
     rules.insert(sides + 1, looked(Arc::new(crate::keys_below::TypedNulls))); // (after: a counted set's keys are its columns)
     let sides = sides + 2;
@@ -2404,6 +2407,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(end, looked(Arc::new(crate::in_turn::Turns))); // (last: the filters are where they will run)
     rules.insert(end, looked(Arc::new(crate::unread::Sifts))); // (just before: those right above a scan held narrow run as one step with it)
     rules.insert(end, Arc::new(crate::or_ranges::RangesOnce)); // (before both: a range's comparisons are plain conditions)
+    rules.insert(end, looked(Arc::new(crate::undecided::Together))); // (before them: they take a filter's conditions as they are written)
     // (the hot columns are the node's)
     #[cfg(feature = "lake")]
     rules.insert(end, Arc::new(crate::hot::TopFirst)); // (after DataFusion's own sort pushdown)
@@ -2757,6 +2761,9 @@ impl PhysicalOptimizerRule for WideTopN {
                 let one: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(input));
                 return Ok(Transformed::yes(Arc::new(GlobalLimitExec::new(one, 0, Some(rows)))));
             }
+            if fails_on_old_rows(p.children()[0]) {
+                return Ok(Transformed::no(p));
+            }
             let child = late(p.children()[0].clone(), self.kept)?;
             if Arc::ptr_eq(&child, p.children()[0]) {
                 return Ok(Transformed::no(p));
@@ -2775,6 +2782,27 @@ impl PhysicalOptimizerRule for WideTopN {
     }
 }
 
+/// Whether a condition over `p`'s scans may fail where another leaves a changed table's old rows out (`stands`): a file's reader asks each
+/// by itself, so the first would fail on a row that was deleted. The plan's filter asks them as one (`undecided::Together`).
+fn fails_on_old_rows(p: &Arc<dyn ExecutionPlan>) -> bool {
+    let (mut fails, mut old, mut left) = (false, false, vec![p]);
+    while let Some(p) = left.pop().filter(|_| !(fails && old)) {
+        if let Some(f) = p.downcast_ref::<FilterExec>() {
+            for e in datafusion::physical_expr::split_conjunction(f.predicate()) {
+                old |= stands(e);
+                fails |= crate::undecided::may_fail(e, &f.input().schema());
+            }
+        }
+        if keeps_rows(p) {
+            left.extend(p.children());
+        }
+    }
+    fails && old
+}
+
+/// A step that hands its input's rows on as they are, or fewer of them.
+fn keeps_rows(p: &Arc<dyn ExecutionPlan>) -> bool { p.is::<ProjectionExec>() || p.is::<FilterExec>() || p.is::<RepartitionExec>() || p.is::<CoalescePartitionsExec>() || p.is::<UnionExec>() }
+
 /// `p` with its wide scans filtering as they decode, through nodes that keep rows as they are.
 fn late(p: Arc<dyn ExecutionPlan>, kept: bool) -> Result<Arc<dyn ExecutionPlan>> {
     if let Some(scan) = p.downcast_ref::<DataSourceExec>() {
@@ -2787,7 +2815,7 @@ fn late(p: Arc<dyn ExecutionPlan>, kept: bool) -> Result<Arc<dyn ExecutionPlan>>
     if !kept && p.downcast_ref::<FilterExec>().is_some_and(|f| !crate::file_formats::all().all(|x| x.applies(f.predicate(), &f.input().schema()))) {
         return Ok(p);
     }
-    if !(p.is::<ProjectionExec>() || p.is::<FilterExec>() || p.is::<RepartitionExec>() || p.is::<CoalescePartitionsExec>() || p.is::<UnionExec>()) {
+    if !keeps_rows(&p) {
         return Ok(p);
     }
     let children = p.children().into_iter().map(|c| late(c.clone(), kept)).collect::<Result<Vec<_>>>()?;
@@ -2911,6 +2939,11 @@ impl PhysicalOptimizerRule for SharedBuilds {
     }
 }
 
+/// The fewest rows a join's built side has for the join to be hashed so that the GROUP BY above it needn't be (`grouped`). Fewer are one
+/// table in a moment, and its other side, thought to be as few, may be most of a big table: a view's one changed group was a row beside
+/// 50,000 by an estimate of a few, and each of them went through an exchange that held them.
+const SMALL_BUILD: usize = 1_000;
+
 /// `p` with the join it reads (through projections and filters) hashed by its keys, when `columns` of
 /// `p`'s rows are those keys and nothing else, and its sides aren't too far apart (`SharedBuilds`).
 fn grouped(p: &Arc<dyn ExecutionPlan>, columns: &[usize]) -> Result<Option<Arc<dyn ExecutionPlan>>> {
@@ -2919,7 +2952,7 @@ fn grouped(p: &Arc<dyn ExecutionPlan>, columns: &[usize]) -> Result<Option<Arc<d
         None => columns.to_vec(),
     };
     if let Some(j) = p.downcast_ref::<HashJoinExec>() {
-        let near = matches!((rows(j.left()), rows(j.right())), (Some(build), Some(probe)) if build >= probe / 16);
+        let near = matches!((rows(j.left()), rows(j.right())), (Some(build), Some(probe)) if build >= SMALL_BUILD && build >= probe / 16);
         return Ok(match hashable(j) && near && keyed(j, &through(&j.projection)) {
             true => Some(partitioned(j)?),
             false => None,
@@ -4317,6 +4350,7 @@ fn sized(plan: &LogicalPlan, weighed: bool) -> Option<Size> {
         LogicalPlan::Join(j) if weighed && j.join_type == JoinType::Inner => size(&j.left)?.joined(size(&j.right)?, &equalities(j).0),
         LogicalPlan::Join(j) => rows(size(&j.left)?.rows.max(size(&j.right)?.rows)),
         LogicalPlan::Values(v) => rows(v.values.len() as u64),
+        LogicalPlan::Unnest(u) => rows(crate::long_lists::rows_made(u)?),
         LogicalPlan::EmptyRelation(_) => rows(1),
         _ => return None,
     })

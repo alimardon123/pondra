@@ -30,7 +30,8 @@ The commit that writes the rows also writes what they change in the view. Nothin
 behind.
 
 - **Rows.** A filter, a projection or a join adds the rows that a write gives. A row that changes is changed in the
-  view, one that no longer matches leaves it, and one that starts to match joins it.
+  view, one that no longer matches leaves it, and one that starts to match joins it. The tables may have a primary key or
+  none.
 - **Totals.** A `GROUP BY` keeps one running row for each group. Any number of nodes add to it at once, and each read
   works the answer out from the running totals, to the last digit of what the query itself would answer.
 
@@ -91,6 +92,10 @@ SELECT * FROM reach ORDER BY page;
 +----------+--------+---------+
 ```
 
+A `count(DISTINCT …)` beside counts, sums of whole numbers or decimals, minimums and maximums costs less. A run asks the
+table only for the rows of the values that came, to tell which are new to their group. So a day's unique visitors cost
+about what the new rows do, however many the day has already.
+
 A window split by a column that the view selects is kept by that column: the latest row of each person, the top three
 of each page, or each auction's winning bid over a join on the auction.
 
@@ -118,8 +123,36 @@ SELECT * FROM last_click ORDER BY who;
 ```
 
 The first rows of each key (`row_number()`, `rank()` or `dense_rank()` under `<= n`) cost less still. While rows are
-only added, a run reads the added rows and the view's own rows, and never the table. An `UPDATE` or a `DELETE` works
-its keys out again from the table.
+only added, a run reads the added rows and the view's own rows, and never the table. That holds over a join too, while
+rows are added to one of its tables at a time. An `UPDATE` or a `DELETE` works its keys out again from the table.
+
+A running total, a row's number, the value before it or the mean of the last ten rows goes on from its key's last row in
+the view, while rows come in the window's order. Select the columns that the window is split and ordered by, since the
+view finds its last rows by them.
+
+```sql
+-- What each person has spent so far
+CREATE MATERIALIZED VIEW so_far AS
+  SELECT who, ts, amount, sum(amount) OVER (PARTITION BY who ORDER BY ts) AS spent
+  FROM clicks;
+
+-- Every click, with the total up to it
+SELECT * FROM so_far ORDER BY who, ts;
+```
+
+```text
++-----+---------------------+--------+-------+
+| who | ts                  | amount | spent |
++-----+---------------------+--------+-------+
+| ann | 2026-09-29T10:00:05 | 1      | 1     |
+| ann | 2026-09-29T10:01:10 | 3      | 4     |
+| ann | 2026-09-29T10:02:00 | 5      | 9     |
+| bob | 2026-09-29T10:00:40 | 2      | 2     |
++-----+---------------------+--------+-------+
+```
+
+A row that comes late, an `UPDATE`, a `DELETE`, and every commit of a total of `DOUBLE`s work their keys out again from
+the table. Where there is no `PARTITION BY`, they run the whole query.
 
 ### Over a join
 
@@ -138,16 +171,17 @@ table that is read twice, or a plain view among the tables runs whole. So does s
 
 Every other query can be a view too:
 
-- a window over every row, a `UNION`, a `RIGHT` or `FULL` join, a `WITH RECURSIVE`
+- a window over every row (but a running total whose rows come in order), a `UNION`, a `RIGHT` or `FULL` join, a `WITH RECURSIVE`
 - a top N (`ORDER BY … LIMIT`), after an `UPDATE` or a `DELETE`
 - a subquery over its own table, or over another one when there is no `GROUP BY`
 - a filter on `now()`, a table's changes (`changes(t)`), its past (`t AT (…)`), a file, or another lake
+- a table with a [`TTL`](/pondra/guides/expire/#what-happens-to-views), alone or joined, since its rows go without a write
 - a join of another materialized view, unless that view is kept from each change by rows and stands first
 
 The query runs again after a commit changes a table it reads. Its runs take at most a tenth of the time, so a query of
 50 ms is current within half a second, and one of 10 s within 100 s. Once the tables have been still for a second it
-runs at once, so the last rows of a burst don't wait. A view that reads `now()`, a past, changes, files or another
-lake also runs once a minute.
+runs at once, so the last rows of a burst don't wait. A view that reads `now()`, a table with a `TTL`,
+a past, changes, files or another lake also runs once a minute.
 
 A top N is kept from the added rows for as long as rows are only added:
 
@@ -188,16 +222,16 @@ EXPLAIN CREATE MATERIALIZED VIEW top_pages AS
 ```
 
 ```text
-+-----------+---------------------------------------------------------------------------------------------+
-| plan_type | plan                                                                                        |
-+-----------+---------------------------------------------------------------------------------------------+
-| kept      | from each change: a write's rows are worked into it in the write's own commit               |
-| key       | page: one row each, most (max) combined as they are read                                    |
-| node      | projection: row by row; per changed row, that row alone                                     |
-| node      | aggregate: adds up; per changed row, one merge into its group's row                         |
-| node      | scan of its source: row by row; per changed row, that row alone                             |
-| changes   | an UPDATE or DELETE of clicks: the groups it touches are worked out again in its own commit |
-+-----------+---------------------------------------------------------------------------------------------+
++-----------+-----------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type | plan                                                                                                                                          |
++-----------+-----------------------------------------------------------------------------------------------------------------------------------------------+
+| kept      | from each change: a write's rows are worked into it in the write's own commit                                                                 |
+| key       | page: one row each, most (max) combined as they are read                                                                                      |
+| node      | projection: row by row; per changed row, that row alone                                                                                       |
+| node      | aggregate: adds up; per changed row, one merge into its group's row                                                                           |
+| node      | scan of its source: row by row; per changed row, that row alone                                                                               |
+| changes   | an UPDATE or DELETE of clicks: by its difference in its own commit; groups that lose their only, least or greatest value are worked out again |
++-----------+-----------------------------------------------------------------------------------------------------------------------------------------------+
 ```
 
 | Row | What it says |
@@ -224,7 +258,7 @@ as its `CREATE` says before `AS`:
 | Words | When it moves |
 |---|---|
 | `SCHEDULE '1 minute'` | at most once a minute, with a minute of commits worked out together |
-| `SCHEDULE 'cron 0 2 * * * Asia/Samarkand'` | at each tick, if a table it reads has changed or it reads `now()` |
+| `SCHEDULE 'cron 0 2 * * * Asia/Samarkand'` | at each tick, if a table it reads has changed, or it reads `now()` or a table with a `TTL` |
 | `AFTER load_orders, load_prices` | once each task has ended well in one run of their graph, so nobody reads half a load |
 
 - `CREATE` runs the view once, whatever it says, so it answers at once.
@@ -239,9 +273,10 @@ as its `CREATE` says before `AS`:
 
 ## When rows change
 
-A view of totals takes the old row back and adds the new one, in the change's own commit. Give it a `count(*)`, so it
-knows when a group has no rows left. Without one, or with a `min` or a `max`, the groups that the change touches are
-worked out again from the table, still in the same commit:
+A view of totals takes the old row back and adds the new one, in the change's own commit. Its table is read only when
+those rows and the view's own don't show what is left in a group: the row that held the `min` or the `max` went, or the
+only value of a `sum`. Then the groups that the change touches are worked out again from the table, still in the same
+commit. Give a view of totals a `count(*)`: it tells the view at once that a group has no rows left.
 
 ```sql
 -- The biggest amount on each page
@@ -265,7 +300,7 @@ SELECT * FROM most_per_page ORDER BY page;
 +----------+------+
 ```
 
-An `INSERT` costs no more for it. Only a change that takes rows back works its groups out again. In a view of a join,
+An `INSERT` costs no more for it. Only a change that takes such a row back works its groups out again. In a view of a join,
 that holds for each table it joins, so an `INSERT` into a table other than the first runs on the leader, as a change does.
 
 ### What it can't follow
@@ -281,7 +316,8 @@ view first, or change a copy of the table. A change that matches no row answers 
 followed as an `INSERT`.
 
 For the same reason, these views can't read a view that is kept by key (`0A000`), since such a view replaces its rows.
-Make them from the table under it. Totals, rows and other views by key can read one.
+Make them from the table under it. Totals, rows and other views by key can read one. `EMIT FINAL` can't read a view that
+joins tables either: [write the join in its own query](/pondra/guides/windows/#windows-over-a-join).
 
 A table with merge columns, and the table behind a view of totals, take `INSERT`s only: their rows add up as they are
 read. An `UPDATE` or a `DELETE` of one is refused (`0A000`).
