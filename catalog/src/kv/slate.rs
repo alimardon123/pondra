@@ -374,7 +374,13 @@ impl Writer {
         let (cache, blocks) = caches();
         let wal = WholeWal::over_telling(store.clone(), published);
         let open = || Db::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_settings(settings.clone()).with_db_cache(cache.clone()).with_block_cache_policy(flushed.clone()).build();
-        let db = started(|| wal.opening(open())).await?;
+        let db = match wal.opening(open()).await {
+            // (nodes that start together on a new lake each claim a term: opened once more here, this writer would put out the node
+            // that made the catalog, which may lead by a newer term already, and the first statement sent to it failed. This one
+            // gives up: its node starts again, and finds out who leads. Programs, which have no address, both open it)
+            Err(e) if created_first(&e) && !led_by_a_node(&store).await => wal.opening(open()).await?,
+            opened => opened?,
+        };
         let fence = wal.put.last();
         wal.publish(db.manifest().id());
         wal.own.on.store(true, std::sync::atomic::Ordering::Release); // (its writes, and its upkeep's, all go through `wal`: `Own`)
@@ -1400,13 +1406,18 @@ fn upkeep(store: Store, lake: &str, compactor: CompactorOptions, gc: GarbageColl
 /// claims the next epoch, which fences the other, as any start does.
 async fn started<T, F: std::future::Future<Output = Result<T, slatedb::Error>>>(start: impl Fn() -> F) -> Result<T, slatedb::Error> {
     match start().await {
-        Err(e) if e.to_string().contains(CREATED_FIRST) => start().await,
+        Err(e) if created_first(&e) => start().await,
         ran => ran,
     }
 }
 
 /// SlateDB's words when a numbered file (a manifest, a compactions file) it writes only if absent was written first.
 const CREATED_FIRST: &str = "version already exists";
+
+fn created_first(e: &slatedb::Error) -> bool { e.to_string().contains(CREATED_FIRST) }
+
+/// Is the newest term of the lake on `store` a node's: has it an address?
+async fn led_by_a_node(store: &Store) -> bool { crate::terms::latest(store).await.ok().flatten().is_some_and(|t| !t.addr.is_empty()) }
 
 /// The garbage collector run once (`Kv::collect`), kept as a function since SlateDB doesn't export its type.
 type Once = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
@@ -1561,6 +1572,27 @@ mod tests {
             assert!(opened.as_ref().err().is_none_or(|e| crate::kv::says_fenced(&e.to_string())), "{:?}", opened.as_ref().err().map(|e| e.to_string()));
         }
         assert!(a.is_ok() || b.is_ok(), "one has the catalog");
+        Ok(())
+    }
+
+    /// Two nodes that make one new lake at the same moment, each under a term of its own: the slower gives up, and never puts out
+    /// the one that made the catalog (a cluster's first statement failed, 12-27).
+    #[tokio::test]
+    async fn the_slower_of_two_nodes_making_a_new_lake_gives_up() -> anyhow::Result<()> {
+        let store: Store = Arc::new(Together::over("manifest"));
+        let nodes = [crate::node_state::NodeState::unhosted(), crate::node_state::NodeState::unhosted()];
+        for (n, node) in (1..).zip(&nodes) {
+            crate::terms::claim(&store, n, &format!("node-{n}:8080"), node.at("new")).await?.expect("the next term");
+        }
+        let open = |i: usize| Writer::open(store.clone(), "new", None, true, nodes[i].clone());
+        let (a, b) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(open(0), open(1)) }).await?;
+        let (made, slower) = match (a, b) {
+            (Ok(made), Err(slower)) | (Err(slower), Ok(made)) => (made, slower),
+            (a, b) => anyhow::bail!("one of two opens it: {:?}, {:?}", a.err().map(|e| e.to_string()), b.err().map(|e| e.to_string())),
+        };
+        assert!(slower.to_string().contains(CREATED_FIRST), "{slower}");
+        made.write(&[("k".to_string(), Bytes::from_static(b"1"))], &[]).await?;
+        made.db.flush().await?;
         Ok(())
     }
 

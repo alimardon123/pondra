@@ -10,8 +10,8 @@ publish = false # (not on crates.io yet: pip and npm carry the binary)
 [features]
 default = ["server", "wasm-host", "spark"]
 # A node: the lake and its doors. Without it the library is the parts a browser build shares (`src/lib.rs`).
-# DataFusion's decoders and encoders for compressed CSV and JSON (gzip, zstd, bzip2, xz) are a node's: a page has none,
-# and refuses a compressed file by name (`ext_names::compression`).
+# DataFusion's encoders and decoders for compressed CSV and JSON are a node's: a page reads gzip and zstd (`unpacked`), and refuses
+# bzip2 and xz by name (`ext_names::compression`).
 server = ["lake", "doors", "datafusion/compression"]
 # What answers a statement: the store, catalog, log, writes, DDL, transactions, queries, views and the rest
 # (designs/page-same-core.md §1). A page is to build it too: the deps here that a page can't build (SlateDB, moka,
@@ -54,7 +54,7 @@ default-members = [".", "base", "platform", "catalog"]
 exclude = ["web"] # (the page form's module: a workspace of its own for wasm32, built by tools/web_build.sh)
 
 [workspace.package]
-version = "0.90.2"
+version = "0.91.0"
 
 [workspace.dependencies]
 # (the dependencies the root crate, pondra-base, pondra-platform and pondra-catalog use, with one spec: each says `x.workspace = true`, and adds `optional = true` where it was optional)
@@ -75,6 +75,7 @@ chrono = { version = "0.4", default-features = false } # (already built for obje
 url = "2"
 http = { version = "1" } # (an AWS catalog's requests signed by object_store's signer, which takes http's; already built for reqwest)
 regex = "1" # (COPY FROM: its NULL string; already built for arrow-csv)
+regex-syntax = "0.8" # (a pattern's parts, `pg_steps`; already built for regex)
 aho-corasick = "1" # (the front's one matcher over every pass's trigger, `passes.rs`; already built for regex)
 base64 = "0.22" # (Flight's basic-auth handshake; already built for object_store)
 object_store_df = { package = "object_store", version = "0.13", default-features = false }
@@ -122,6 +123,7 @@ bytes.workspace = true
 uuid.workspace = true
 clap = { version = "4", features = ["derive", "string"], optional = true } # (`string`: flags named at run time, from the settings table)
 futures.workspace = true
+parking_lot = "0.12" # (the lock around rows made as they are read, as datafusion has it: `series.rs`; already built for it)
 hashbrown = { version = "0.17", default-features = false } # (a hash table whose entries a set updates in place: `one_set.rs`; already built for datafusion)
 async-trait.workspace = true
 lru.workspace = true
@@ -244,18 +246,23 @@ unsafe-libyaml = { opt-level = "s" }
 # a plan takes fewer rounds (ADR-157), a row's keys in a GROUP BY are one number (ADR-167), and a CSV's records are split many bytes at a time
 # (ADR-158). docs/agents/raise-datafusion.md says how to raise one. The commit is whole, and on a branch of its own: what Cargo fetches for it is these crates alone.
 [patch.crates-io]
-arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
-arrow-csv = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
-arrow-json = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
-arrow-schema = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
-datafusion-datasource = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
-parquet = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
-crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
-datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
-datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
-datafusion-functions-aggregate-common = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
-datafusion-optimizer = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
-datafusion-physical-expr = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
-datafusion-physical-plan = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
-datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
-sqlparser = { git = "https://github.com/alimardon123/pondra", rev = "356c22546fa5404fc4a07f2666e8dcf608fa021b" }
+arrow-arith = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+arrow-cast = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+arrow-string = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+csv-core = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+datafusion-expr-common = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+arrow-csv = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+arrow-json = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+arrow-schema = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+datafusion-datasource = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+parquet = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+datafusion-functions-aggregate-common = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+datafusion-optimizer = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+datafusion-physical-expr = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+datafusion-physical-plan = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }
+sqlparser = { git = "https://github.com/alimardon123/pondra", rev = "c654f923c6dd66bbcb7520df105d6fd89b5bde32" }

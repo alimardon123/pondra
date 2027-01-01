@@ -42,6 +42,9 @@ pub fn status(text: &str) -> Option<u16> {
     said.get(..3)?.parse().ok()
 }
 
+/// Whether a server refused part of a file: it sends each one whole (object_store's words).
+pub fn sends_whole(said: &str) -> bool { said.contains("Range request not supported") }
+
 /// Whether `text` is a web server's that won't say which files it has: a listing is WebDAV's request, which few servers answer.
 pub fn lists_nothing(text: &str) -> bool { text.contains("Error performing PROPFIND ") && status(text).is_some() }
 

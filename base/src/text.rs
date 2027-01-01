@@ -723,6 +723,11 @@ pub fn derived(q: Query, name: &str, columns: Vec<ast::Ident>) -> ast::TableWith
     ast::TableWithJoins { relation: ast::TableFactor::Derived { lateral: false, subquery: Box::new(q), alias, sample: None }, joins: vec![] }
 }
 
+/// `SELECT * FROM (q) AS __l`: a VALUES as a query that generic reads anywhere, and whose columns DataFusion finds.
+pub fn rows_of(q: Query) -> Query {
+    query_of(select_of(vec![SelectItem::Wildcard(ast::WildcardAdditionalOptions::default())], vec![derived(q, "__l", vec![])], None))
+}
+
 /// `CAST(value AS to)`.
 pub fn cast(value: ast::Expr, to: ast::DataType) -> ast::Expr {
     ast::Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(value), data_type: to, array: false, format: None }
@@ -1073,7 +1078,13 @@ pub fn hint(sql: &str) -> Option<usize> {
     sql.match_indices("/*!").map(|(p, _)| p).find(|&p| !held(p))
 }
 
+/// A text of more bytes than this takes about 0.1 ms and more to read and to parse: others are answered meanwhile.
+const LONG: usize = 4096;
+
 fn tokenized(sql: &str) -> Option<Tokens> {
+    if sql.len() > LONG {
+        crate::spawns::long_step(); // (the first look at a statement's text; its parse and the rest of the front come after it)
+    }
     let spans = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location().ok()?;
     let at = Offsets::of(sql);
     let n = spans.len();

@@ -356,6 +356,22 @@ pub(crate) fn to_nested(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if field.data_type().is_nested())
 }
 
+/// Whether a text's value of type `t`, no list and no number, is read in SQL's own way: a moment, an INTERVAL, a BOOLEAN, a bytea.
+pub(crate) fn worded(t: &DataType) -> bool { spelling(t).is_some() || is_bytes(t) || *t == DataType::Boolean }
+
+/// `t` with each such value that it holds as its text, for `of_text` to read, and a decimal inside it, which Arrow's JSON reader cuts
+/// where a cast rounds. None: it holds none.
+pub(crate) fn in_texts(t: &DataType) -> Option<DataType> {
+    use pondra_base::nested::{holds, retyped};
+    let text = |u: &DataType| worded(u) || u.is_decimal() && t.is_nested();
+    holds(t, &text).then(|| retyped(t, &|u| text(u).then_some(DataType::Utf8)))
+}
+
+/// A text's value of type `to`, or that of a list or a STRUCT of texts: as `CAST(text AS to)` reads each.
+pub(crate) fn of_text(text: Expr, to: &DataType) -> Result<Expr> {
+    Ok(LEAVES[0][0].call(vec![text, Expr::Literal(ScalarValue::try_from(to)?, None)]))
+}
+
 /// A cast to a list, a struct or a map that Arrow would misread a leaf of, or pair a STRUCT's fields wrongly in, as a cast of its
 /// `pondra_leaves`.
 pub(crate) fn read(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {

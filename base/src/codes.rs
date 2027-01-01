@@ -21,7 +21,26 @@ pub fn of(e: &anyhow::Error) -> &'static str {
         return code;
     }
     // (without the lines a Python routine's error quotes, for every caller: they are its code, not what went wrong, so they never pick the code)
-    by_words(&unquoted(&words(e)))
+    match by_words(&unquoted(&words(e))) {
+        "XX000" if planned_wrong(e) => "42000", // syntax_error_or_access_rule_violation
+        code => code,
+    }
+}
+
+/// Whether the planner refused the statement (DataFusion's `Plan`, whatever stands around it) and not one of its own parts (`Internal`): nothing ran, and
+/// only another statement can do better, so its words are never an internal error, which a client may send again. A `Plan` error of the steps a
+/// statement became is the engine's own fault, whichever kind it says: a rule's over them (`SanityCheckPlan`), or one that names a step (`HashJoinExec`).
+fn planned_wrong(e: &anyhow::Error) -> bool {
+    use datafusion::error::DataFusionError as D;
+    let Some(mut d) = links(e).into_iter().find_map(|c| c.downcast_ref::<D>()) else { return false };
+    while let D::Context(by, inner) = d {
+        if by.starts_with(|c: char| c.is_ascii_uppercase()) && by.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return false; // (a rule over the steps: the rules over a statement are named in small letters)
+        }
+        d = inner;
+    }
+    let step = |w: &str| w.len() > 4 && w.ends_with("Exec");
+    matches!(d.find_root(), D::Plan(said) if !said.starts_with("Plan: ") && !said.split(|c: char| !c.is_ascii_alphanumeric()).any(step))
 }
 
 /// The code of `e`, which no typed error coded, when it is the machine's or the bucket's own (the OS's, object_store's):
@@ -124,31 +143,44 @@ pub fn words(e: &anyhow::Error) -> String {
         // Unwrap DataFusion's and Arrow's wrappers, repeatedly, so the inner message — the part a
         // user can act on — leads, not an engine-internal label.
         let mut c = uncontexted(&c).to_string();
+        let mut file = String::new(); // (the one of a folder's files that is wrong)
+        if let Some((name, cause)) = c.strip_prefix("Error when processing CSV file ").and_then(|c| c.split_once("\ncaused by\n")) {
+            (file, c) = (format!("{name}: "), uncontexted(cause).to_string());
+        }
         while let Some(inner) = ["External error: ", "Error during planning: ", "Arrow error: ", "Execution error: "]
             .iter()
             .find_map(|p| c.strip_prefix(p))
         {
             c = inner.to_string();
         }
+        if let Some(once) = c.strip_prefix("Parquet error: ").filter(|r| r.starts_with("Parquet error: ")) {
+            c = once.to_string(); // (DataFusion's label and Parquet's own, one word)
+        }
         let c = parser_said(&c).unwrap_or(c);
         if !out.contains(c.trim()) {
             out += if out.is_empty() { "" } else { ": " };
+            out += &file;
             out += &c;
         }
     }
     let out = SPILL_SAYS.iter().chain(POSTGRES_SAYS).fold(out, |out, (from, to)| out.replace(from, to));
-    let out = dimensions(out);
+    let coded = links(e).into_iter().find_map(|c| c.downcast_ref::<Coded>().map(|c| c.0).or_else(|| c.is::<Violation>().then_some("")));
+    let out = match coded { // (types that don't go together)
+        Some("P0001") => out, // (the user's own words: a RAISE, error())
+        Some(_) => crate::unlike::given(dimensions(out)), // (said in our words already)
+        None => crate::unlike::told(dimensions(out)),
+    };
     let out = crate::store_says::told(&out); // (a bucket's or a web server's request that failed)
     crate::ext_spec::readable(&out) // (DataFusion's words for spilling, in the setting Pondra asks for, and in Postgres's words; files as SQL named them)
 }
 
 /// An error's text without the labels DataFusion puts before its cause (a rule's name for an analyzer rule's error,
-/// `Optimizer rule '…' failed` for an optimizer rule's), each a line before "caused by": what Pondra's own rules refuse
+/// `Optimizer rule '…' failed` for an optimizer rule's, the analyzer's check of what it is given), each a line before "caused by": what Pondra's own rules refuse
 /// (`pondra_rules_before_coercion`, `pondra_lateral`) leads with its own words, not the rules' names.
 fn uncontexted(c: &str) -> &str {
     let label = |l: &str| {
         let named = !l.is_empty() && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        named || (l.starts_with("Optimizer rule '") && l.ends_with("' failed"))
+        named || (l.starts_with("Optimizer rule '") && l.ends_with("' failed")) || l == "Invalid input plan passed to Analyzer"
     };
     let mut c = c;
     while let Some((l, cause)) = c.split_once("\ncaused by\n") {
@@ -242,6 +274,9 @@ fn dimensions(out: String) -> String {
 
 const POSTGRES_SAYS: &[(&str, &str)] = &[
     ("Scalar subquery returned more than one row", "more than one row returned by a subquery used as an expression"),
+    ("Arithmetic overflow: Overflow happened on: ", "value out of range: "),
+    ("table \"pondra_view\" has ", "the query has "), // (`CREATE VIEW v (a, b) AS SELECT 1`, whose text gives its names so)
+    ("table \"__in\" has ", "the subquery has "), // (`(a, b) IN (SELECT 1)`)
     ("pg_temp, public.", "public."), // (`text::TEMP_FIRST`: a table that isn't there, beside one of the session's own)
 ];
 
@@ -679,6 +714,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("more than one row returned by a subquery") || has("scalar subquery returned more than one row") => "21000", // cardinality_violation (`one_row::MANY`; DataFusion's and spmd's words for one that reads no outer row)
         _ if has("nextval: reached") => "2200H",                                                // sequence_generator_limit_exceeded
         _ if has("is not yet defined in this session") => "55000",                              // object_not_in_prerequisite_state
+        _ if has("there is no variable ") => "42704",                                            // undefined_object (`SELECT @x`)
         _ if has("is not a variable which can be viewed with 'show'") || has("unrecognized configuration parameter") => "42704", // undefined_object (DataFusion's words, and Postgres's, which `SHOW my.setting` raises in SQL)
         _ if has("is a session's:") => "55000",                                                 // (a SET, BEGIN or TEMP table sent with no session: send x-pondra-session)
         _ if has("violates check constraint") => "23514",                                       // check_violation
@@ -699,6 +735,18 @@ fn by_words(text: &str) -> &'static str {
         _ if has("ambiguous reference to unqualified field") => "42702",                        // ambiguous_column (DataFusion's words: `age` that both sides of a join have)
         _ if has("no field named") || has("not found in struct") || has("column") && has("not found") || has("no column ") || has("column \"") && has("\" of relation \"") && has("does not exist") => "42703", // undefined_column
         _ if has("constraint \"") && has("\" of relation \"") && has("does not exist") => "42704", // undefined_object (Postgres's code for a constraint that isn't there)
+        _ if has("window functions are not allowed") || has("invalid window frame") => "42P20", // windowing_error
+        _ if has("set-returning functions are not allowed") => "0A000",                         // feature_not_supported (`WHERE unnest(l)`: Postgres's own code)
+        _ if has("only count takes a *") => "42883",                                            // undefined_function (`max(*)`)
+        _ if has(" lists to have the same length") => "22023",                                  // invalid_parameter_value (`map([1], [1, 2])`)
+        _ if has("subquery must return only one column") => "42601",                            // syntax_error (`SELECT (SELECT 1, 2)`, `1 IN (SELECT 1, 2)`: Postgres's own code)
+        _ if has("invalid unicode scalar value") => "22023", // invalid_parameter_value (`chr(-1)`)
+        _ if has("table name ") && has(" is given more than once") => "42712",                 // duplicate_alias (`FROM a, a`)
+        _ if has("column ") && has(" is given more than once") => "42701",                     // duplicate_column (`CREATE TABLE t (a INT, a INT)`)
+        _ if has("cannot cast type ") || has("cannot cast a list to type ") => "42846",                                               // cannot_coerce (`[1]::INT`)
+        _ if has("which is not a composite type") => "42809",                                   // wrong_object_type (`(1).a`)
+        _ if has("operator does not exist") || has("unary operator '") => "42883", // undefined_function (`1 = [1]`, `unlike`; `-'a'`)
+        _ if has("types ") && has("cannot be matched") || has("must be type boolean, not type") || has("cannot subscript type") => "42804", // datatype_mismatch (a CASE, UNION or ARRAY of two such types, `unlike`)
         _ if has("invalid function") || has("function") && (has("not found") || has("does not exist")) || has("no function ") => "42883", // undefined_function
         _ if has("table '") && has("not found") || has("no table ") || has("no table or view") || has("no view ") || has("relation") && has("does not exist") || has("invalid qualifier") => "42P01", // undefined_table
         _ if has("no schema ") || has("schema") && has("does not exist") => "3F000",            // invalid_schema_name
@@ -711,6 +759,7 @@ fn by_words(text: &str) -> &'static str {
         _ if t.starts_with("schema ") && has("already exists") => "42P06",                      // duplicate_schema
         _ if has("already exists") || has("exists already") => "42P07",                        // duplicate_table
         _ if has("multiple primary keys") => "42P16",                                          // invalid_table_definition
+        _ if has("ntile requires a positive integer") || has("argument of ntile must be greater") => "22014",
         _ if has("divide by zero") || has("division by zero") => "22012",                       // division_by_zero
         _ if has("field position must not be zero") => "22023",                                // invalid_parameter_value (split_part's field 0, Postgres's code)
         _ if has("unsupported date_trunc granularity") => "22023", // invalid_parameter_value (a unit date_trunc doesn't know; before the words a unit's own quoted text may carry)
@@ -719,10 +768,13 @@ fn by_words(text: &str) -> &'static str {
         _ if has("offset must be >=") => "2201X", // invalid_row_count_in_result_offset_clause
         _ if has("negative count not allowed") => "22011", // substring_error
         _ if has("invalid escape character in similar to") => "22025", // invalid_escape_sequence (`SIMILAR TO … ESCAPE` with more than one character)
+        _ if has("op any/all (array) requires array on right side") => "42809", // wrong_object_type (Postgres's own words and code)
+        _ if has(" lambda must return boolean, got ") => "42804", // datatype_mismatch (`list_filter(l, x -> x + 1)`)
         _ if has("invalid regex") || has("invalid regular expression") || has("did not compile") => "2201B", // invalid_regular_expression (a pattern the regex engine can't read: `~`, SIMILAR TO, regexp_*)
         _ if has("overflow") || has("out of range") || has("is out of bounds for sequence") => "22003", // numeric_value_out_of_range
         _ if has("can't cast value") || has("too large to store in a decimal") || has("too small to store in a decimal") || int_overflow_text(&t) => "22003", // (Arrow's words for a number that doesn't fit: a value cast to a narrower integer, a decimal's precision, digits that overflow an integer)
-        _ if has("csv error") => "22P04", // bad_copy_file_format (a file read as CSV is malformed: Arrow's words, e.g. a line with more fields than the schema has)
+        _ if has(" isn't a whole gzip file: ") || has(" isn't a whole zstd file: ") => "22P04", // bad_copy_file_format (`unpacked.rs`, told by another node)
+        _ if has("csv error") || has("json error") => "22P04", // bad_copy_file_format (a file read as CSV or JSON is malformed: Arrow's words, e.g. a line with more fields than the schema has)
         _ if nan_into_decimal(&t) => "0A000", // feature_not_supported (NaN into a decimal: the planner's own cast, as `casts::into` refuses it)
         _ if has("error parsing timestamp from") => "22007", // invalid_datetime_format (to_date, to_timestamp and their other names: text their format doesn't read)
         _ if has("cast error") || has("cannot cast") || has("can't cast") || has("invalid input syntax") || has("could not parse") || has("invalid input value for enum") => "22P02", // invalid_text_representation
@@ -753,15 +805,40 @@ fn by_words(text: &str) -> &'static str {
         _ if has("cannot infer common argument type") => "42883",                               // undefined_function (`ts > 5`: Postgres has no such operator)
         _ if has("cannot find column with position") => "42P10",                                // invalid_column_reference (`GROUP BY 9`)
         _ if has("was not provided a value") || has("no value found for placeholder") => "42P02", // undefined_parameter (`$1` sent with no value)
-        _ if has("non-boolean predicate") || (has("argument #") && has("must be a")) || has("incompatible inputs for union") => "42804", // datatype_mismatch (`WHERE 1`, `generate_series('a', 'b')`, a UNION of a boolean and a text)
-        _ if has("the subquery should only return one column") => "42601", // syntax_error (`(SELECT 1, 2)` as a value: Postgres's code)
-        _ if has("aggregate function calls cannot be nested") => "42803",                       // grouping_error (`sum(sum(x))`)
-        _ if has("unary operator 'not' requires a boolean") => "42804",                         // datatype_mismatch (`NOT id`)
-        _ if has("cannot coerce arithmetic expression") || has("cannot infer common argument type") || has("there isn't a common type to coerce") || has("unary operator '-' only supports") => "42883", // undefined_function (an operator over types it has none for: `now() + 1`, `id LIKE 'x'`)
-        _ if has("unnest() can only be applied to") => "42883",                                 // (`unnest(5)`)
+        _ if has("non-boolean predicate") || (has("argument #") || has(" argument must be a")) && has("must be a") => "42804", // datatype_mismatch (`WHERE 1`, `generate_series('a', 'b')`)
+        _ if has("arguments to grouping must be") => "42803",                                   // grouping_error (`GROUPING(x)` of what the GROUP BY hasn't: Postgres's words)
+        _ if BAD_VALUES.iter().any(|w| has(w)) => "22023",                                      // invalid_parameter_value (a function's own words for a value it can't use)
+        _ if given_wrong(&t) || takes(text) => "42883",                                       // undefined_function (a function's own words for arguments it doesn't take)
         _ if has("unsupported function argument type") => "42883",                              // undefined_function (a table function this build doesn't have, given arguments by name)
         _ => "XX000",                                                                          // internal_error
     }
+}
+
+/// What functions say, in lower case, of an argument of the right type whose value they can't use (`mask('abc', 'XY')`, a pattern, a time zone).
+const BAD_VALUES: &[&str] = &[
+    " is one character, not ", " isn't a time zone", "invalid xpath", "invalid xml document", " isn't taken: ", "the text isn't json", " is not valid hex", "failed to decode value using ",
+    ": the charsets are ", "invalid conversion type", "invalid escape string", ", so the group index ", " must have equal lengths", "step can't be 0 for function ", " expects desc or asc",
+    ": unknown format '", ": invalid xml", " isn't read here: ", " are read here", " isn't one spark takes",
+];
+
+/// Whether lowercase `t` is what a function says of arguments it doesn't take, in the many ways DataFusion's and ours do: too many or too few, or of
+/// another type. The engine's own faults speak of a plan, a file or a task.
+fn given_wrong(t: &str) -> bool {
+    let has = |w: &str| t.contains(w);
+    let of = |said: &[&str]| said.iter().any(|w| has(w));
+    has("function") && of(&[" requires ", "unsupported data type", " expects ", " only accepts ", "unexpected scalar type"])
+        || of(&["user-defined coercion failed", " is a number, not ", " expects list as first argument", "found unsupported return type ", "got an unexpected scalar type", "unexpected argument type", "unexpected first argument type", "unsupported data type ", "unsupported type for ", " is needed, not ", " only support unions", " expects array arguments", "expected a signed integer literal", "expected an integer value", "expected array<", " expects at least one argument", " expects the first argument to be ", " expects list/",
+            " requires the input expression plus ", " requires 0-th ", "'s struct has the fields ", "can't compare arrays of different types", " must be a union", "unnest() can only be applied to "])
+        || has(" requires at least ") && has(" argument")
+        || has(" requires ") && of(&[" arguments, got ", " argument, got ", " second argument to be ", " to be a non-empty constant string"])
+}
+
+/// Whether `said` says what a function `takes` (`round_even takes a number, not boolean`), and not what a table, a sequence, a step of the engine's or a
+/// statement does (`CREATE OR ALTER TABLE takes the table's columns`: a function's name is in small letters).
+pub(crate) fn takes(said: &str) -> bool {
+    let before = said.split_once(" takes ").map(|(before, _)| before.strip_suffix(')').and_then(|call| call.split_once('(')).map_or(before, |(name, _)| name)); // (`to_csv(struct) takes`)
+    let by = before.and_then(|b| b.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next());
+    by.is_some_and(|by| !["", "it", "It", "sequence", "pondra"].contains(&by) && !by.bytes().any(|b| b.is_ascii_uppercase()))
 }
 
 /// Whether lowercase `t` holds Arrow's words for digits (an optional sign) that overflow an integer type:
@@ -1191,6 +1268,7 @@ mod tests {
         assert_eq!(of("Cast error: Cannot cast string '4.4.5' to value of Decimal128(38, 10) type"), "22P02");
         assert_eq!(of("Cast error: Cannot cast string 'NaN' to value of Decimal128(5, 2) type"), "0A000"); // (a page's INSERT, `CAST('NaN' AS NUMERIC)`)
         assert_eq!(of("Arrow error: Csv error: incorrect number of fields for line 1, expected 0 got more than 0"), "22P04"); // (a read_csv over a file of blank lines: a malformed file, not a 500)
+        assert_eq!(of("External error: a.csv.gz isn't a whole gzip file: invalid gzip header"), "22P04");
         assert_eq!(super::of(&super::coded("40001", "could not serialize access due to concurrent update")), "40001");
         assert_eq!(super::of(&super::coded("3D000", "no database x (CREATE DATABASE x)")), "3D000"); // (USE of a database that isn't there)
         assert_eq!(super::named("invalid_catalog_name"), Some("3D000"));

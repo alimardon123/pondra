@@ -245,7 +245,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    kept (`old_rows::Kept`) only for the same table (the changed one, since it has its name: a new `{t}$deleted` looks like the one
    before a swap or a REFRESH) and purge, and where it holds no change past the read's own moment; it adds the
    changes after the last one listed, by the commit each was made in (`_version`), wherever they lie by now, in the log or in files.
-   `cargo test --lib old_rows::`, `a_changed_tables_old_rows_are_listed_once`, `a_changed_tables_list_grows`, `harness.py changes`.
+   An old row fails no condition of a read either: a query's filter and this one become one filter only as DataFusion pushes them down to
+   each other, and are written again then as one AND (`undecided::Together`), so a cast that fails on a deleted text is asked of the rows left.
+   A file's reader asks each condition by itself, so it is given none of them where one may fail beside this one (`optimize::fails_on_old_rows`).
+   `cargo test --lib old_rows::`, `a_changed_tables_old_rows_are_listed_once`, `a_changed_tables_list_grows`, `harness.py changes`,
+   `filters_that_came_together_are_one_and`, `tests/forms/old_rows_fail_nothing.slt`.
 601. **A file's word lists never leave out a row that may match** (`words::Segment::may`, `word_lists`, ADR-138): a scan reads fewer rows by them,
    and the filter stays above it. A word too long to list marks its stretch, which is always read. A list that is damaged, or whose
    rows don't add up to the file's, says nothing, and the file is read whole. What `ask` can't put as words that a row must hold (NOT, a

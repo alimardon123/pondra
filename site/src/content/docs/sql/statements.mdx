@@ -82,8 +82,10 @@ You can query it too, with an example of each statement: `SELECT * FROM pondra.s
 |---|---|---|
 | `ALTER CONNECTION` | changes a connection: ALTER CONNECTION [IF EXISTS] name SET (option = value, …) \| RESET (option, …) \| RENAME TO new_name | [CREATE CONNECTION](/pondra/sql/create-connection/) |
 | `ALTER DATABASE` | a branch refreshed from its base, a lake in memory moved to a folder, a database's protection | [CREATE DATABASE, SCHEMA and ATTACH](/pondra/sql/create-database/) |
+| `ALTER DEFAULT PRIVILEGES` | Postgres's rights on tables made later, which a grant on a schema gives | [CREATE USER, ROLE and GRANT](/pondra/sql/grant/) |
 | `ALTER INDEX` | renames an index | [CREATE INDEX, SEQUENCE and TYPE](/pondra/sql/create-index/) |
 | `ALTER MATERIALIZED VIEW IF EXISTS … RENAME`, `ALTER MATERIALIZED VIEW … RENAME` | renames a materialized view: its rows, state and readers go with it | [CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/) |
+| `ALTER MATERIALIZED VIEW IF EXISTS … SET SCHEMA`, `ALTER MATERIALIZED VIEW … SET SCHEMA` | moves a materialized view into another schema, its rows and its name kept (Postgres's) | [CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/) |
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … AFTER`, `ALTER MATERIALIZED VIEW … ALTER … AFTER`, `ALTER VIEW … ALTER COLUMN … AFTER`, `ALTER VIEW … ALTER … AFTER` | puts a view's column after another | [CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/) |
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … FIRST`, `ALTER MATERIALIZED VIEW … ALTER … FIRST`, `ALTER VIEW … ALTER COLUMN … FIRST`, `ALTER VIEW … ALTER … FIRST` | puts a view's column first in SQL's order | [CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/) |
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … RESET (`, `ALTER MATERIALIZED VIEW … ALTER … RESET (` | takes keys of what a materialized view's column means off | [COMMENT, tags and SHOW CREATE](/pondra/sql/comment/) |
@@ -103,6 +105,7 @@ You can query it too, with an example of each statement: `SELECT * FROM pondra.s
 | `ALTER SCHEMA … SET TAG`, `ALTER SCHEMA … SET TAGS`, `ALTER SCHEMA … UNSET` | tags a schema: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too) | [COMMENT, tags and SHOW CREATE](/pondra/sql/comment/) |
 | `ALTER SEQUENCE` | a sequence's options, its next value (RESTART) or its name | [CREATE INDEX, SEQUENCE and TYPE](/pondra/sql/create-index/) |
 | `ALTER SHARE` | a share's tables: ADD TABLE, REMOVE TABLE | [CREATE SHARE and RECIPIENT](/pondra/sql/create-share/) |
+| `ALTER TABLE IF EXISTS … SET SCHEMA`, `ALTER TABLE … SET SCHEMA` | moves a table into another schema, its rows and its name kept (Postgres's) | [ALTER TABLE](/pondra/sql/alter-table/) |
 | `ALTER TABLE … ALTER COLUMN … AFTER`, `ALTER TABLE … ALTER … AFTER` | puts a column after another in SQL's order | [ALTER TABLE](/pondra/sql/alter-table/) |
 | `ALTER TABLE … ALTER COLUMN … FIRST`, `ALTER TABLE … ALTER … FIRST` | puts a column first in SQL's order | [ALTER TABLE](/pondra/sql/alter-table/) |
 | `ALTER TABLE … ALTER COLUMN … RESET (`, `ALTER TABLE … ALTER … RESET (` | takes keys of what a table's column means off | [COMMENT, tags and SHOW CREATE](/pondra/sql/comment/) |
@@ -113,6 +116,7 @@ You can query it too, with an example of each statement: `SELECT * FROM pondra.s
 | `ALTER TYPE` | an enum's new label (ADD VALUE) or its name | [CREATE INDEX, SEQUENCE and TYPE](/pondra/sql/create-index/) |
 | `ALTER USER` | a user's password, superuser, sign-in and limits | [CREATE USER, ROLE and GRANT](/pondra/sql/grant/) |
 | `ALTER VIEW IF EXISTS … RENAME` | renames a view | [CREATE VIEW](/pondra/sql/create-view/) |
+| `ALTER VIEW IF EXISTS … SET SCHEMA`, `ALTER VIEW … SET SCHEMA` | moves a view into another schema, its rows and its name kept (Postgres's) | [CREATE VIEW](/pondra/sql/create-view/) |
 | `ALTER VIEW … ALTER COLUMN … RESET (`, `ALTER VIEW … ALTER … RESET (` | takes keys of what a view's column means off | [COMMENT, tags and SHOW CREATE](/pondra/sql/comment/) |
 | `ALTER VIEW … ALTER COLUMN … SET (`, `ALTER VIEW … ALTER … SET (` | what a view's column means: its label, synonyms, format, unit and instructions (semantic layer) | [COMMENT, tags and SHOW CREATE](/pondra/sql/comment/) |
 | `ALTER VIEW … ALTER COLUMN … SET TAG`, `ALTER VIEW … ALTER COLUMN … SET TAGS`, `ALTER VIEW … ALTER COLUMN … UNSET`, `ALTER VIEW … ALTER … SET TAG`, `ALTER VIEW … ALTER … SET TAGS`, `ALTER VIEW … ALTER … UNSET`, `ALTER VIEW … SET TAG`, `ALTER VIEW … SET TAGS`, `ALTER VIEW … UNSET` | tags a view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too) | [COMMENT, tags and SHOW CREATE](/pondra/sql/comment/) |

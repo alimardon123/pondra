@@ -17,7 +17,7 @@ The spec's `hand` names the hand-written method of a statement, and `sql_only` s
   python3 tools/statement_verbs.py --check   exit 1 when a file is stale, or the spec is wrong
 
 tools/statements_check.py runs the check, each method, and `uncovered()` against a node's `pondra.statements`: a new
-statement gets a method or a written reason, or CI fails.
+statement gets a method or a written reason, or CI fails. One that Pondra refuses by name needs neither.
 """
 import json, os, re, sys, textwrap
 
@@ -189,7 +189,7 @@ def family(statement):
 
 
 def uncovered(statements):
-    """Of `pondra.statements`' names, those with no method, no hand-written one and no reason."""
+    """Of the statements a node takes (`pondra.statements`), those with no method, no hand-written one and no reason."""
     given = spec()
     known = {family(s) for v in given["verbs"] for s in v["covers"]} | {family(s) for s in given["hand"]} | {family(s) for s in given["sql_only"]}
     return sorted({family(s) for s in statements} - known)

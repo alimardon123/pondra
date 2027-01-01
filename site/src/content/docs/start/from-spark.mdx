@@ -45,7 +45,9 @@ SELECT * FROM orders ORDER BY id;
 
 ## Change the imports
 
-Replace PySpark's import with Pondra's, and connect to a node. The rest of your code stays as it is.
+Replace PySpark's import with Pondra's. The rest of your code stays as it is. A session opened the usual way keeps its
+tables in memory; `.remote(…)` connects to a node, and `.config("spark.sql.warehouse.dir", "lake")`
+[keeps them in a folder](/pondra/guides/pyspark/#open-a-session).
 
 ```python
 # Was: from pyspark.sql import SparkSession, functions as F, Window
