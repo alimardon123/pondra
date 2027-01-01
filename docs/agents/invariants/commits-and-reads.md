@@ -104,7 +104,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    INSERT, claims a new term only if the latest term's `cluster/alive` mark is over 30 s old, or
    its claimer didn't answer the bell. A follower that has never reached its leader
    (`Cluster::heard`) waits for that too; only members that lost a leader they were talking to
-   use the 5 s lease.
+   use the 5 s lease. A node's term with no mark whose record is under 5 s old is being claimed (the mark is
+   written after the record): every look waits for its mark (`terms::held`), or nodes started together each took the
+   next term over the one that had begun to lead. `cargo test -p catalog a_term_being_claimed_is_not_free`.
    A one-off writer claims with an empty address, keeps its mark fresh while it works, and
    deletes it when done. Nodes and other writers wait for it; they never follow it. On the
    claimer's own machine nobody waits: a term names its lock file (invariant 370), and a free one
