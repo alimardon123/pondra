@@ -5161,6 +5161,35 @@ mod tests {
         crate::memory_lake::forget_memory(&lake.url);
     }
 
+    /// What the rows found by a key don't tell is read from the tables (invariant 687): a joined table's system column, a subquery over one
+    /// that is joined too, and a jsonb key, which is equal to a jsonb spelled otherwise.
+    #[tokio::test]
+    async fn a_view_reads_the_tables_where_a_lookup_cant_tell() {
+        let (app, marks) = lake_app().await;
+        let (lake, node) = (app.lake.clone(), crate::auth::Principal::node());
+        let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        run("CREATE TABLE p (id BIGINT, oid BIGINT, paid BIGINT, j JSONB); CREATE TABLE o (id BIGINT PRIMARY KEY, region TEXT); CREATE TABLE d (k JSONB PRIMARY KEY, n TEXT)").await;
+        run("INSERT INTO o VALUES (1, 'eu'), (2, 'us'); INSERT INTO d VALUES ('{\"a\": 1}', 'one'), ('2.0', 'two')").await;
+        let views = [
+            ("va", "SELECT o.region, count(*) AS n, max(o._updated_at) AS at FROM p JOIN o ON p.oid = o.id GROUP BY o.region"),
+            ("vb", "SELECT o.region, sum(p.paid * (SELECT count(*) FROM o)) AS s FROM p JOIN o ON p.oid = o.id GROUP BY o.region"),
+            ("vc", "SELECT o.region, count(*) FILTER (WHERE p.paid > (SELECT max(id) FROM o)) AS n FROM p JOIN o ON p.oid = o.id GROUP BY o.region"),
+            ("vd", "SELECT p.id, d.n FROM p JOIN d ON p.j = d.k"),
+        ];
+        for (name, query) in views {
+            run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
+        }
+        for sql in ["INSERT INTO p VALUES (1, 1, 2, '{\"a\": 1.0}')", "INSERT INTO p VALUES (2, 2, 100, '2'), (3, 1, 5, '{\"a\": 1}')", "UPDATE p SET paid = 7 WHERE id = 1", "INSERT INTO p VALUES (4, 3, 1, NULL)"] {
+            run(sql).await;
+            for (name, query) in views {
+                let (read, want) = (format!("SELECT * FROM {name} ORDER BY 1, 2"), run(&format!("{query} ORDER BY 1, 2")).await);
+                tasks_until(&app, &node, &read, &want).await; // (one that runs whole is worked out beside the writes)
+            }
+        }
+        marks.abort();
+        crate::memory_lake::forget_memory(&lake.url);
+    }
+
     /// A GROUP BY view of tables it joins (M18b): an INSERT, UPDATE or DELETE of a table it joins (an append one, a keyed
     /// one), as a change of its source, works the groups it touches out again in its commit. Views of sums and counts, of a
     /// max and min, of two joined tables, and of a LEFT JOIN each hold their query after every write and
@@ -6241,10 +6270,10 @@ mod tests {
             assert_eq!(run(&format!("SELECT count(*) FROM changes(plain) WHERE _version > {last}")).await, "0");
             assert_eq!(run(&format!("SELECT count(*) FROM changes(plain) WHERE _version < {last} AND k = 'a'")).await, "0", "its newest change is past the bound");
             // The followers read the same, a step to the head however far behind.
-            let lake = app.lake.clone();
+            let (lake, head) = (app.lake.clone(), app.lake.visible());
             let mut steps = Box::pin(crate::follow::steps(lake.clone(), "plain".into(), 0, crate::follow::Kind::Changes));
             let step = futures::StreamExt::next(&mut steps).await.unwrap().unwrap();
-            assert_eq!(step.to, lake.visible());
+            assert!((head..=lake.visible()).contains(&step.to), "{head} {}", step.to); // (the node's own logs commit beside it)
             assert_eq!(step.rows.iter().map(|b| b.num_rows()).sum::<usize>().to_string(), run("SELECT count(*) FROM changes(plain)").await);
             // What can't be told a group at a time is refused, saying what to write; so are its new rows, which it has none of.
             for (name, query, says) in [

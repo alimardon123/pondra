@@ -34,8 +34,11 @@ pub(crate) struct Table {
 
 impl Table {
     fn of(name: &str, meta: &TableMeta) -> Result<Table> {
-        let by_key = crate::serve::pointable(meta) && crate::txn::point_table(name, meta) && crate::serve::batched(meta, 1);
-        Ok(Table { name: name.to_string(), key: meta.key.clone(), columns: meta.sql_schema()?.fields().clone(), by_key })
+        let columns = meta.sql_schema()?.fields().clone();
+        // (a key is looked up by its bytes: not a jsonb's, whose 1.0 is a key's 1)
+        let plain = meta.key.iter().all(|k| columns.find(k).is_some_and(|(_, f)| !crate::sql_order::split(f)));
+        let by_key = plain && crate::serve::pointable(meta) && crate::txn::point_table(name, meta) && crate::serve::batched(meta, 1);
+        Ok(Table { name: name.to_string(), key: meta.key.clone(), columns, by_key })
     }
 }
 
@@ -62,10 +65,11 @@ pub(crate) async fn beside(lake: &Lake, sql: &str, source: &str) -> Result<Optio
 }
 
 /// How the rows of `tables` are found from a change's, in the order they are, by `plan`, a query over a plain join of them (below its
-/// GROUP BY, if it has one), each table a scan that `place` knows. None: one is read twice, isn't met by its whole key, or the change's
-/// rows are padded with NULLs, where its own absence gives rows.
+/// GROUP BY, if it has one), each table a scan that `place` knows. None: one is read twice, or by a subquery, isn't met by its whole key,
+/// or the change's rows are padded with NULLs, where its own absence gives rows.
 pub(crate) fn met(plan: &LogicalPlan, tables: &[Table], place: &dyn Fn(&LogicalPlan) -> Option<usize>) -> Option<Vec<Met>> {
-    if !tables.iter().all(|t| t.by_key) {
+    let asks = |n: &LogicalPlan| n.expressions().iter().any(crate::rules_of_change::holds_subquery);
+    if !tables.iter().all(|t| t.by_key) || crate::optimize::any_own_step(plan, &mut |n| asks(n)) {
         return None;
     }
     let below = crate::rerun::aggregate(plan).map_or(plan, |a| a.input.as_ref());

@@ -116,6 +116,7 @@ pub(crate) async fn run_in(plans: &Kept, lake: &Lake, source: &str, (s, rows): (
         None if registered(&ctx) == 0 => Some(Default::default()),
         None => beside(lake, sql, source).await?.filter(|t| registered(&ctx) == t.len() && t.iter().all(|t| ctx.table_exist(crate::query::table_ref(&t.name)).unwrap_or(false))).map(Arc::new),
     };
+    let mut reads = (Default::default(), None); // (how it reads the tables beside the rows, for the next time)
     if let Some(tables) = tables {
         {
             let state = ctx.state_ref();
@@ -127,19 +128,21 @@ pub(crate) async fn run_in(plans: &Kept, lake: &Lake, source: &str, (s, rows): (
             ctx.deregister_table(crate::query::table_ref(&t.name))?;
             ctx.register_table(crate::query::table_ref(&t.name), Arc::new(Fresh { table: i + 1, schema: Arc::new(Schema::new(t.columns.clone())) }))?;
         }
-        let plan = crate::engine::sql(&ctx, sql).await?.into_unoptimized_plan();
-        let (alone, steady) = (tables.is_empty(), steady(&plan));
-        let met = match &known {
-            Some((_, met)) => met.clone(),
-            None if alone => Some(Default::default()),
-            None => met(&plan, &tables, &place).filter(|_| steady).map(Arc::new),
+        // (a query that doesn't plan over these columns reads the tables themselves, whose system columns it may name)
+        let plan = crate::engine::sql(&ctx, sql).await.ok().map(|q| q.into_unoptimized_plan());
+        let (alone, steady) = (tables.is_empty(), plan.as_ref().is_some_and(steady));
+        let met = match (&known, &plan) {
+            (Some((_, met)), _) => met.clone(),
+            (None, None) => None,
+            (None, Some(_)) if alone => Some(Default::default()),
+            (None, Some(plan)) => met(plan, &tables, &place).filter(|_| steady).map(Arc::new),
         };
         if let (None, Some(met)) = (&given, &met) {
             if let Found::Rows(rows) = found(lake, &tables, Some(met), rows).await? {
                 given = Some(rows);
             }
         }
-        if let (Some(met), Some(given)) = (&met, &given) {
+        if let (Some(plan), Some(met), Some(given)) = (plan, &met, &given) {
             let physical = ctx.state().create_physical_plan(&prepare(plan)?).await?;
             let (task, ran) = (ctx.task_ctx(), renew(&physical, given)?);
             let out = datafusion::physical_plan::collect(ran.clone(), task.clone()).await?;
@@ -152,11 +155,13 @@ pub(crate) async fn run_in(plans: &Kept, lake: &Lake, source: &str, (s, rows): (
             }
             return Ok((ran.schema(), out));
         }
-        keep(plans, key.clone(), &tables, &met, None);
+        if met.is_some() {
+            reads = (tables, met); // (looked up the next time: these rows were too many, or others were written all the while)
+        }
         ctx = crate::query::session_for(lake, sql, source, None, &scope).await?; // (its tables as the lake has them)
     }
     if known.is_none() {
-        keep(plans, key, &Default::default(), &None, None); // (what it reads is told once)
+        keep(plans, key, &reads.0, &reads.1, None); // (what it reads is told once)
     }
     ctx.register_table(crate::query::table_ref(source), changed(s.clone(), rows.to_vec()))?;
     let plan = prepare(crate::engine::sql(&ctx, sql).await?.into_unoptimized_plan())?;

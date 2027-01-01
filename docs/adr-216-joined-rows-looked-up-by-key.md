@@ -27,7 +27,8 @@ A `SELECT … WHERE id = 1` doesn't plan either: its row is looked up by the key
    those are read as before.
 4. **Told once, from the query's own plan** (`looked_up::met`), and told again when a joined table has another shape: another column, key or type.
 5. **Read as before** otherwise: a joined table with no key, one met by part of its key, by an expression or by a column of another type; a table the query reads twice; a write
-   of more than 8,192 rows, beside which a plan costs little; a query that calls `now()` or `random()`.
+   of more than 8,192 rows, beside which a plan costs little; a query that calls `now()` or `random()`, that names a joined table's system column (`o._updated_at`), or
+   that asks a subquery, which reads its table whole; a key of jsonb, where `1.0` is equal to `1` and isn't its bytes.
 
 6. **A view of the join's rows reads its own rows by their ids,** those it holds of an UPDATE's or a DELETE's rows: its files that can hold them and its log, asked in one
    plan (`query::rows_by_id`), where a statement's read of the view was a join, and the view's scan planned inside it. More than 256 ids are joined as before.

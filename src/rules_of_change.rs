@@ -725,7 +725,7 @@ pub(crate) fn plain_join_node(p: &LogicalPlan, rows_of: Option<&str>) -> bool {
 }
 
 /// Does `e` hold a subquery (scalar, EXISTS or IN)? Yes when it can't be walked.
-fn holds_subquery(e: &Expr) -> bool {
+pub(crate) fn holds_subquery(e: &Expr) -> bool {
     crate::optimize::any_in(e, &mut |e| matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))
 }
 
