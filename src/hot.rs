@@ -985,7 +985,7 @@ async fn decode(lake: &Lake, file: &DataFile, fields: &[FieldRef], deletes: bool
     anyhow::ensure!(format.columns().is_some(), "{}: the hot tier decodes a file's columns, which the {} format's can't be", file.path, format.name()); // (before its bytes are read: it stays read from its file)
     let bytes = match &file.version {
         Some(version) => outside_bytes(lake, file, version, format, fields, cut.as_deref()).await?,
-        None => lake.object(&file.path).await?,
+        None => lake.object(&file.path).await?.into(),
     };
     let (gone, outside) = (if deletes && !file.deletes.is_empty() { crate::lake_scan::deleted_rows(lake, file).await? } else { vec![] }, file.version.is_some());
     let (fields, lineage) = (fields.to_vec(), file.lineage);
@@ -993,7 +993,7 @@ async fn decode(lake: &Lake, file: &DataFile, fields: &[FieldRef], deletes: bool
 }
 
 /// What `decode` reads of a file outside the lake, from its own store: the bytes its `fields` take, of this `version` of it.
-async fn outside_bytes(lake: &Lake, file: &DataFile, version: &crate::data_file::Version, format: &dyn crate::file_formats::TableFileFormat, fields: &[FieldRef], cut: Option<&[(u64, u64)]>) -> Result<bytes::Bytes> {
+async fn outside_bytes(lake: &Lake, file: &DataFile, version: &crate::data_file::Version, format: &dyn crate::file_formats::TableFileFormat, fields: &[FieldRef], cut: Option<&[(u64, u64)]>) -> Result<crate::file_formats::Parts> {
     let url = crate::scan::listed(&file.path)?;
     let of = crate::file_formats::Stored { store: lake.object_store(&url)?, path: url.prefix().clone(), bytes: file.bytes };
     let names: Vec<&str> = fields.iter().map(|f| f.name().as_str()).collect();
@@ -1014,7 +1014,7 @@ fn as_it_is(file: &DataType, table: &DataType) -> bool {
 /// `decode`'s reading, of a file's `bytes` (in `format`) whose rows `gone` are deleted; `cut`: only its rows a read of
 /// these byte ranges reads; `outside`: of a file outside the lake, whose columns are read only as they are (`as_it_is`).
 #[allow(clippy::too_many_arguments)]
-fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: bytes::Bytes, gone: &[u64], fields: &[FieldRef], lineage: Option<Lineage>, fits: impl FnOnce(usize) -> bool, cut: Option<&[(u64, u64)]>, outside: bool) -> Result<std::result::Result<Decoded, usize>> {
+fn read_columns(format: &dyn crate::file_formats::TableFileFormat, bytes: crate::file_formats::Parts, gone: &[u64], fields: &[FieldRef], lineage: Option<Lineage>, fits: impl FnOnce(usize) -> bool, cut: Option<&[(u64, u64)]>, outside: bool) -> Result<std::result::Result<Decoded, usize>> {
     let mut file = format.columns().with_context(|| format!("{}: the hot tier decodes files' columns, which this format's aren't", format.name()))?.open(bytes)?;
     if let Some(cut) = cut {
         file.within(cut)?;
@@ -2489,7 +2489,7 @@ pub(crate) mod tests {
         w.write(&batch).unwrap();
         w.close().unwrap();
         use crate::file_formats::Columns;
-        let b = crate::file_formats::parquet::PARQUET.open(bytes::Bytes::from(body)).unwrap();
+        let b = crate::file_formats::parquet::PARQUET.open(bytes::Bytes::from(body).into()).unwrap();
         for (c, name) in [(0usize, "i"), (1, "name"), (2, "flag")] {
             let decoded = size(&whole(vec![batch.column(c).clone()]));
             let guess = b.estimate(&[c]);
@@ -2521,7 +2521,7 @@ pub(crate) mod tests {
         let lineage = Some(Lineage { first: 100, version: 7, ms: 5 });
         let gone = [0u64, 5, 8_191, 8_192, 19_999];
 
-        let (rows, columns) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone(), &gone, &fields, lineage, |_| true, None, false).unwrap().unwrap();
+        let (rows, columns) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone().into(), &gone, &fields, lineage, |_| true, None, false).unwrap().unwrap();
         let out: Vec<Vec<ArrayRef>> = columns.iter().map(read).collect();
         let kept: Vec<i64> = (0..n).filter(|i| !gone.contains(&(*i as u64))).collect();
         assert_eq!(rows.iter().sum::<usize>(), kept.len());
@@ -2537,8 +2537,8 @@ pub(crate) mod tests {
         assert!(values(4).iter().all(|&v| v == 7));
         assert!(columns[0].ranges.is_some());
 
-        let guess = crate::file_formats::Columns::open(&crate::file_formats::parquet::PARQUET, body.clone()).unwrap().estimate(&[0, 1]);
-        match read_columns(&crate::file_formats::parquet::PARQUET, body, &gone, &fields, lineage, |_| false, None, false).unwrap() {
+        let guess = crate::file_formats::Columns::open(&crate::file_formats::parquet::PARQUET, body.clone().into()).unwrap().estimate(&[0, 1]);
+        match read_columns(&crate::file_formats::parquet::PARQUET, body.into(), &gone, &fields, lineage, |_| false, None, false).unwrap() {
             Err(estimate) => assert!(estimate > 0 && estimate <= guess, "{estimate} of {guess}"),
             Ok(_) => panic!("read though it doesn't fit"),
         }
@@ -2568,7 +2568,7 @@ pub(crate) mod tests {
         let mut all = vec![];
         for m in 0..members {
             let mine: Vec<(u64, u64)> = ranges.iter().copied().skip(m).step_by(members).collect();
-            let (_, out) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone(), &[], &fields, None, |_| true, Some(&mine), false)?.map_err(|e| anyhow::anyhow!("doesn't fit: {e}"))?;
+            let (_, out) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone().into(), &[], &fields, None, |_| true, Some(&mine), false)?.map_err(|e| anyhow::anyhow!("doesn't fit: {e}"))?;
             let held: Vec<i64> = read(&out[0]).iter().flat_map(|a| a.as_primitive::<Int64Type>().values().to_vec()).collect();
             let file = |bytes| crate::scan::File { key: key.clone(), size, rows: n as u64, partition: vec![], deleted: None, range: None, only: None, bytes: Some(bytes), stats: Arc::new(datafusion::common::Statistics::new_unknown(&schema)), modified: None, format: &crate::file_formats::parquet::PARQUET, groups: vec![], words: vec![] };
             let files = crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files: mine.iter().map(|&r| file(r)).collect(), adapter: None, row: None };

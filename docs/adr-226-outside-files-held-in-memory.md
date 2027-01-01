@@ -20,8 +20,8 @@ But every statement lists the files it names, and a listing says which version o
    another one loaded. What files were found to be (ADR-221) is kept by it too.
 5. **Only columns that are in the file as the table has them.** A text may be kept another way; any other difference (a time of 96 bits, a column declared as another type, a struct) is its
    reader's to settle, and the column stays read from the file. So is a file with more to it than its rows: a folder's values, deleted rows, columns by their ids.
-6. **The bytes of the asked columns alone are fetched** (`Columns::fetch`), into a buffer of the file's size whose other pages are never touched: a file outside the lake
-   may have five gigabytes and a thousand columns.
+6. **The bytes of the asked columns alone are fetched** (`Columns::fetch`) and held while they are decoded (`Parts`): a file outside the lake may have five gigabytes and a
+   thousand columns.
 7. **The lake's own tables come first** in the one budget (`State::room`). An outside file's columns take the room that is free, and that of other outside files unread for a minute. A
    table's take an outside file's whenever that was read, and when the node gives memory back, outside files' go first.
 

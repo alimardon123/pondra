@@ -1,6 +1,6 @@
 //! Parquet's entry: the format every table's files are in today, and the default.
 
-use super::{BlockIndex, Blocks, Columns, FileStats, Finished, Indexed, Listed, OpenFile, Page, Pages, Rows, Stored, TableFileFormat, TableWriter, Take};
+use super::{BlockIndex, Blocks, Columns, FileStats, Finished, Indexed, Listed, OpenFile, Page, Pages, Parts, Rows, Stored, TableFileFormat, TableWriter, Take};
 use anyhow::Context;
 use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use datafusion::parquet::arrow::async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder};
@@ -36,6 +36,8 @@ use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::file::writer::SerializedFileWriter;
 use datafusion::parquet::basic::{Compression, Encoding, Type as Physical, ZstdLevel};
 use datafusion::parquet::file::metadata::ParquetMetaData;
+use datafusion::parquet::errors::ParquetError;
+use datafusion::parquet::file::reader::{ChunkReader, Length};
 use datafusion::parquet::file::page_index::column_index::{ColumnIndex, ColumnIndexMetaData};
 use datafusion::parquet::file::page_index::offset_index::PageLocation;
 use datafusion::parquet::file::properties::WriterProperties;
@@ -524,19 +526,34 @@ impl AsyncFileReader for Reader {
 
 /// A file's columns are read from its bytes as the table is read: strings straight to views (see `read_schema`).
 impl Columns for Parquet {
-    fn open(&self, bytes: bytes::Bytes) -> Result<Box<dyn OpenFile>> {
+    fn open(&self, parts: Parts) -> Result<Box<dyn OpenFile>> {
         use datafusion::arrow::datatypes::DataType;
-        let file = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())?.schema().clone();
+        let file = ParquetRecordBatchReaderBuilder::try_new(parts.clone())?.schema().clone();
         let views = file.fields().iter().map(|f| match f.data_type() {
             DataType::Utf8 | DataType::LargeUtf8 => Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8View)),
             _ => f.clone(),
         });
         let hint = Arc::new(Schema::new_with_metadata(views.collect::<Vec<_>>(), file.metadata().clone()));
-        Ok(Box::new(Open(bytes.clone(), ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new().with_schema(hint))?, None)))
+        let meta = ArrowReaderMetadata::load(&parts, ArrowReaderOptions::new().with_schema(hint))?;
+        Ok(Box::new(Open(parts, meta, None)))
     }
 
-    fn fetch<'a>(&'a self, file: &'a Stored, e_tag: &'a str, columns: &'a [&'a str], within: Option<&'a [(u64, u64)]>) -> BoxFuture<'a, Result<bytes::Bytes>> { fetched(file, e_tag, columns, within).boxed() }
+    fn fetch<'a>(&'a self, file: &'a Stored, e_tag: &'a str, columns: &'a [&'a str], within: Option<&'a [(u64, u64)]>) -> BoxFuture<'a, Result<Parts>> { fetched(file, e_tag, columns, within).boxed() }
 }
+
+impl Length for Parts {
+    fn len(&self) -> u64 { self.size() }
+}
+
+impl ChunkReader for Parts {
+    type T = bytes::buf::Reader<bytes::Bytes>;
+
+    fn get_read(&self, start: u64) -> datafusion::parquet::errors::Result<Self::T> { self.at(start).map(bytes::Buf::reader).ok_or_else(|| unread(start)) }
+
+    fn get_bytes(&self, start: u64, length: usize) -> datafusion::parquet::errors::Result<bytes::Bytes> { self.at(start).filter(|b| b.len() >= length).map(|b| b.slice(..length)).ok_or_else(|| unread(start)) }
+}
+
+fn unread(start: u64) -> ParquetError { ParquetError::EOF(format!("the bytes from {start} on weren't read of this file")) }
 
 /// What one request of a file's tail asks for, in which its footer nearly always is.
 const TAIL: u64 = 64 << 10;
@@ -547,7 +564,7 @@ const TOGETHER: u64 = 16 << 20;
 const AT_ONCE: usize = 4;
 
 /// `Columns::fetch` of a Parquet file: its footer, and the named columns' chunks.
-async fn fetched(file: &Stored, e_tag: &str, columns: &[&str], within: Option<&[(u64, u64)]>) -> Result<bytes::Bytes> {
+async fn fetched(file: &Stored, e_tag: &str, columns: &[&str], within: Option<&[(u64, u64)]>) -> Result<Parts> {
     use futures::StreamExt;
     let tail = |n: u64| file.part(e_tag, Some(file.bytes.saturating_sub(n)..file.bytes));
     let mut end = tail(TAIL).await?;
@@ -561,7 +578,8 @@ async fn fetched(file: &Stored, e_tag: &str, columns: &[&str], within: Option<&[
     let groups = within.map(|w| groups_within(&meta, w));
     let groups = meta.row_groups().iter().enumerate().filter(|(i, _)| groups.as_ref().is_none_or(|g| g.contains(i)));
     let chunks = groups.flat_map(|(_, g)| g.columns()).filter(|c| c.column_path().parts().first().is_some_and(|root| columns.contains(&root.as_str())));
-    let mut chunks: Vec<(u64, u64)> = chunks.map(|c| c.byte_range()).collect();
+    let here = file.bytes - end.len() as u64;
+    let mut chunks: Vec<(u64, u64)> = chunks.map(|c| c.byte_range()).filter(|&(at, _)| at < here).collect(); // (a small file came whole)
     chunks.sort_unstable();
     let mut asked: Vec<std::ops::Range<u64>> = vec![];
     for (at, n) in chunks {
@@ -570,19 +588,14 @@ async fn fetched(file: &Stored, e_tag: &str, columns: &[&str], within: Option<&[
             _ => asked.push(at..at + n),
         }
     }
-    let mut out = vec![0u8; usize::try_from(file.bytes)?]; // (the system's zeros: a page of them takes memory once it is written)
-    let mut read = futures::stream::iter(asked).map(|r| async move { anyhow::Ok((r.start, file.part(e_tag, Some(r)).await?)) }).buffer_unordered(AT_ONCE);
-    let mut part = Some((file.bytes - end.len() as u64, end));
-    while let Some((at, bytes)) = part {
-        out.get_mut(at as usize..at as usize + bytes.len()).with_context(|| format!("{}: a column past the file's end", file.path))?.copy_from_slice(&bytes);
-        part = read.next().await.transpose()?;
-    }
-    drop(read);
-    Ok(out.into())
+    let read = futures::stream::iter(asked).map(|r| async move { anyhow::Ok((r.start, file.part(e_tag, Some(r)).await?)) }).buffer_unordered(AT_ONCE);
+    let mut parts: Vec<_> = read.try_collect().await?;
+    parts.push((here, end));
+    Ok(Parts::of(file.bytes, parts))
 }
 
 /// A file's bytes and their footer, and the row groups read of it (None: all).
-struct Open(bytes::Bytes, ArrowReaderMetadata, Option<Vec<usize>>);
+struct Open(Parts, ArrowReaderMetadata, Option<Vec<usize>>);
 
 impl OpenFile for Open {
     fn schema(&self) -> SchemaRef { self.1.schema().clone() }
@@ -1573,13 +1586,11 @@ mod tests {
         let (second, at) = (meta.metadata().row_group(1), |g: usize, c: usize| meta.metadata().row_group(g).column(c).byte_range());
         for (columns, within) in [(vec!["a", "c"], None), (vec!["b"], Some(vec![(start(second), bytes.len() as u64)])), (vec![], None)] {
             let got = PARQUET.fetch(&file, &e_tag, &columns, within.as_deref()).await?;
-            assert_eq!(got.len(), bytes.len());
+            assert_eq!(got.size(), bytes.len() as u64);
             for (g, c) in (0..2).flat_map(|g| (0..4).map(move |c| (g, c))) {
                 let (from, n) = at(g, c);
-                let (from, to) = (from as usize, (from + n) as usize);
                 let asked = columns.contains(&schema.field(c).name().as_str()) && (g == 1 || within.is_none());
-                let to = if c == 3 && g == 1 { to.min(bytes.len() - TAIL as usize) } else { to }; // (the tail came with the footer)
-                assert!(if asked { got[from..to] == bytes[from..to] } else { got[from..to].iter().all(|b| *b == 0) }, "{columns:?} group {g} column {c}: asked {asked}");
+                assert_eq!(got.get_bytes(from, n as usize).ok(), asked.then(|| bytes.slice(from as usize..(from + n) as usize)), "{columns:?} group {g} column {c}");
             }
             let mut open = PARQUET.open(got)?;
             if let Some(w) = &within {

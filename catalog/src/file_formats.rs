@@ -158,14 +158,38 @@ fn taken(block: &RecordBatch, places: &[(usize, usize)]) -> Result<RecordBatch> 
     Ok(datafusion::arrow::compute::concat_batches(&block.schema(), &parts)?)
 }
 
+/// A file's bytes, as many of them as were read: its size, and the parts there are of it, each with where it starts.
+#[derive(Clone)]
+pub struct Parts(u64, Vec<(u64, bytes::Bytes)>);
+
+impl From<bytes::Bytes> for Parts {
+    fn from(whole: bytes::Bytes) -> Parts { Parts(whole.len() as u64, vec![(0, whole)]) }
+}
+
+impl Parts {
+    /// Of a file of `size` bytes, `parts`.
+    pub fn of(size: u64, mut parts: Vec<(u64, bytes::Bytes)>) -> Parts {
+        parts.sort_by_key(|p| p.0);
+        Parts(size, parts)
+    }
+
+    pub fn size(&self) -> u64 { self.0 }
+
+    /// What is here from `at` on, as far as one part goes. None: nothing.
+    pub fn at(&self, at: u64) -> Option<bytes::Bytes> {
+        let mut before = self.1[..self.1.partition_point(|p| p.0 <= at)].iter().rev(); // (a file's tail may hold another part)
+        before.find(|(start, part)| at - start < part.len() as u64).map(|(start, part)| part.slice((at - start) as usize..))
+    }
+}
+
 /// A file's columns decoded from its bytes (`hot.rs`: a file's columns kept in memory, decoded one at a time).
 pub trait Columns: Sync + std::fmt::Debug {
-    /// `bytes`, a whole file, open for its columns: strings read as views (no copy of their bytes).
-    fn open(&self, bytes: bytes::Bytes) -> Result<Box<dyn OpenFile>>;
+    /// `file`, whole or what `fetch` brought of it, open for its columns: strings read as views (no copy of their bytes).
+    fn open(&self, file: Parts) -> Result<Box<dyn OpenFile>>;
     /// The bytes of `file` that `open`, and a `read` of its columns named `columns`, take (`within`: of the rows a scan of these byte
-    /// ranges reads), each in its place among zeros that are never touched: a file outside the lake may be of any size, and one of
-    /// its many columns asked for. All of the version `e_tag` of it. Every byte, where the format says no less.
-    fn fetch<'a>(&'a self, file: &'a Stored, e_tag: &'a str, _columns: &'a [&'a str], _within: Option<&'a [(u64, u64)]>) -> BoxFuture<'a, Result<bytes::Bytes>> { Box::pin(file.part(e_tag, None)) }
+    /// ranges reads): a file outside the lake may be of any size, and one of its many columns asked for. All of the version `e_tag`
+    /// of it. Every byte, where the format says no less.
+    fn fetch<'a>(&'a self, file: &'a Stored, e_tag: &'a str, _columns: &'a [&'a str], _within: Option<&'a [(u64, u64)]>) -> BoxFuture<'a, Result<Parts>> { Box::pin(async move { Ok(file.part(e_tag, None).await?.into()) }) }
 }
 
 /// A file open for its columns.
