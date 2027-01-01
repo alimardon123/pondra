@@ -1954,6 +1954,17 @@ mod tests {
             assert_eq!(run(typed.clone()).await, "200030000.0");
         }
         assert_eq!(held().await.len(), 2);
+        assert_eq!(run(format!("SELECT a.s, b.s FROM ({}) a(s), ({typed}) b(s)", sum.replace(", min(v)", ""))).await, "200030000 200030000.0", "both in one statement");
+        // (a column of another shape than a held one's stays in the file, and the ones beside it are held)
+        run(format!("COPY (SELECT n, {{'x': n}} AS s FROM ({rows})) TO '{at}/a.parquet'")).await;
+        settle("a.parquet");
+        let beside = format!("SELECT sum(n), sum(s.x) FROM '{at}/*.parquet'");
+        for _ in 0..3 {
+            assert_eq!(run(beside.clone()).await, "200010000 200010000");
+            held().await;
+        }
+        assert!(!plan(&format!("SELECT sum(n) FROM '{at}/*.parquet'")).await.contains("a.parquet"));
+        assert!(plan(&beside).await.contains("a.parquet"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2011,8 +2022,14 @@ mod tests {
         assert_eq!((hot.outside_held().len(), sum().await.unwrap()), (1, "501500".to_string()));
         secret("lister").await.unwrap();
         assert!(sum().await.is_err(), "refused, as the bucket refuses it");
+        // (a load reads through its own statement's store or none: another caller's may be in its place by then)
+        let key = hot.outside_held()[0].0.clone();
+        let word = key.split_once('@').unwrap().1.split_once(':').unwrap().0;
+        let opened = || crate::ext::opened_as(&app.lake, "s3://b/d/a.parquet", word);
+        assert!(word.len() == 16 && opened().is_err(), "{key}");
         secret("reader").await.unwrap();
         assert_eq!((hot.outside_held().len(), sum().await.unwrap()), (1, "501500".to_string()), "held for the first one still");
+        assert!(opened().is_ok());
     }
 
     /// A changed table's old rows are listed once for the reads that find the same ones (invariant 658): the list is another's after a

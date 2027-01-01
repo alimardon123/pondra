@@ -88,6 +88,9 @@ pub trait TableFileFormat: Sync + std::fmt::Debug {
     fn ranges(&self) -> bool { false }
 }
 
+/// How many ranges of one file are asked for at once (`Stored::parts`).
+const AT_ONCE: usize = 4;
+
 /// A file's bytes where they are, read by range: a lookup reads only a file's index and the blocks it needs.
 pub struct Stored {
     pub store: Arc<dyn datafusion::object_store::ObjectStore>,
@@ -98,10 +101,18 @@ pub struct Stored {
 impl Stored {
     /// Its bytes in `range` (None: all) in its version `e_tag`, which the answer that brings them names: a file that changed is refused.
     pub async fn part(&self, e_tag: &str, range: Option<Range<u64>>) -> Result<bytes::Bytes> {
-        let asked = datafusion::object_store::GetOptions { range: range.map(Into::into), if_match: Some(e_tag.to_string()), ..Default::default() };
+        let asked = datafusion::object_store::GetOptions { range: range.map(Into::into), ..Default::default() };
         let found = self.store.get_opts(&self.path, asked).await?;
-        anyhow::ensure!(found.meta.e_tag.as_deref() == Some(e_tag), "{}: changed since it was listed", self.path);
+        let bare = |tag: &str| tag.trim_matches('"').to_string(); // (Azure quotes it in an answer, and not in a listing)
+        anyhow::ensure!(found.meta.e_tag.as_deref().map(bare) == Some(bare(e_tag)), "{}: changed since it was listed", self.path);
         Ok(found.bytes().await?)
+    }
+
+    /// Those of `ranges` (`part`), each with where it starts, [`AT_ONCE`] asked for side by side.
+    pub async fn parts(&self, e_tag: &str, ranges: Vec<Range<u64>>) -> Result<Vec<(u64, bytes::Bytes)>> {
+        use futures::{StreamExt, TryStreamExt};
+        let asked = ranges.into_iter().map(|r| async move { anyhow::Ok((r.start, self.part(e_tag, Some(r)).await?)) });
+        futures::stream::iter(asked).buffer_unordered(AT_ONCE).try_collect().await
     }
 }
 
@@ -167,10 +178,13 @@ impl From<bytes::Bytes> for Parts {
 }
 
 impl Parts {
-    /// Of a file of `size` bytes, `parts`.
-    pub fn of(size: u64, mut parts: Vec<(u64, bytes::Bytes)>) -> Parts {
-        parts.sort_by_key(|p| p.0);
-        Parts(size, parts)
+    /// Of a file of `size` bytes, its last.
+    pub fn tail(size: u64, tail: bytes::Bytes) -> Parts { Parts(size, vec![(size.saturating_sub(tail.len() as u64), tail)]) }
+
+    /// These `more` beside them.
+    pub fn add(&mut self, more: Vec<(u64, bytes::Bytes)>) {
+        self.1.extend(more);
+        self.1.sort_by_key(|p| p.0);
     }
 
     pub fn size(&self) -> u64 { self.0 }
@@ -184,12 +198,12 @@ impl Parts {
 
 /// A file's columns decoded from its bytes (`hot.rs`: a file's columns kept in memory, decoded one at a time).
 pub trait Columns: Sync + std::fmt::Debug {
-    /// `file`, whole or what `fetch` brought of it, open for its columns: strings read as views (no copy of their bytes).
+    /// `file`, whole or its `footer` alone, open for its columns: strings read as views (no copy of their bytes).
     fn open(&self, file: Parts) -> Result<Box<dyn OpenFile>>;
-    /// The bytes of `file` that `open`, and a `read` of its columns named `columns`, take (`within`: of the rows a scan of these byte
-    /// ranges reads): a file outside the lake may be of any size, and one of its many columns asked for. All of the version `e_tag`
-    /// of it. Every byte, where the format says no less.
-    fn fetch<'a>(&'a self, file: &'a Stored, e_tag: &'a str, _columns: &'a [&'a str], _within: Option<&'a [(u64, u64)]>) -> BoxFuture<'a, Result<Parts>> { Box::pin(async move { Ok(file.part(e_tag, None).await?.into()) }) }
+    /// The bytes of `file` that `open` takes, of its version `e_tag`: a file outside the lake may be of any size, and one of its many
+    /// columns asked for, whose bytes are read once it is known that there is room for them (`OpenFile::lacks`). Every byte, where the
+    /// format says no less.
+    fn footer<'a>(&'a self, file: &'a Stored, e_tag: &'a str) -> BoxFuture<'a, Result<Parts>> { Box::pin(async move { Ok(file.part(e_tag, None).await?.into()) }) }
 }
 
 /// A file open for its columns.
@@ -200,6 +214,10 @@ pub trait OpenFile: Send {
     fn estimate(&self, columns: &[usize]) -> usize;
     /// Its columns at `columns`, in batches of `batch` rows (no columns: only how many rows each batch has).
     fn read(&self, columns: &[usize], batch: usize) -> Result<Box<dyn Iterator<Item = Result<RecordBatch>> + Send>>;
+    /// The ranges of its bytes that a `read` of its columns at `columns` takes and that aren't here yet (`add`).
+    fn lacks(&self, _columns: &[usize]) -> Vec<Range<u64>> { vec![] }
+    /// More of its bytes, each range's with where it starts.
+    fn add(&mut self, _more: Vec<(u64, bytes::Bytes)>) {}
     /// From now on only the rows a scan of these byte ranges of it reads (a spread query's share of a big file:
     /// `spmd::deal`), for `estimate` and `read` alike. A format that reads no file by ranges can't.
     fn within(&mut self, _ranges: &[(u64, u64)]) -> Result<()> { anyhow::bail!("this format reads no file by byte ranges") }

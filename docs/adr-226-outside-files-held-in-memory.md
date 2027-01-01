@@ -14,15 +14,18 @@ But every statement lists the files it names, and a listing says which version o
 1. **The hot columns hold a file outside the lake under its path, its version and the store it is read through** (`DataFile::version`, `hot::key`). The version is the
    listing's e-tag. A file with none or a weak one, or changed less than two seconds before it was listed, has no version and is read each time.
 2. **By the rules a table's files have:** the second scan of a file starts the load of the columns it asked for, once its query is over, one file at a time, and only
-   where there is room. (In a lake held in memory too, where a table's file is loaded after its first.)
-3. **Of that version and no other.** Each request of a load names the e-tag and the answer has to carry it, else what was read is thrown away.
-4. **Held for who may read it.** The store's secret, connection or cloud role is part of the key. One that may list a bucket, and not read a file, never gets from memory what
-   another one loaded. What files were found to be (ADR-221) is kept by it too.
+   where there is room. (In a lake held in memory too, where a table's file is loaded after its first.) Outside files have a turn of their own to fetch in: a table's load never waits
+   for a download.
+3. **Of that version and no other.** The answer to each request of a load has to name the e-tag, else what was read is thrown away.
+4. **Held for who may read it.** What the store was opened with (a secret, a connection, a cloud role) is part of the key, and a load reads through that store or not at all
+   (`ext::opened_as`): each caller's statement puts its own in the one place a bucket has. One that may list a bucket, and not read a file, never gets from memory what another one
+   loaded. What files were found to be (ADR-221) is kept by it too.
 5. **Only columns that are in the file as the table has them.** A text may be kept another way; any other difference (a time of 96 bits, a column declared as another type, a struct) is its
-   reader's to settle, and the column stays read from the file. So is a file with more to it than its rows: a folder's values, deleted rows, columns by their ids.
-6. **The bytes of the asked columns alone are fetched** (`Columns::fetch`) and held while they are decoded (`Parts`): a file outside the lake may have five gigabytes and a
-   thousand columns.
-7. **The lake's own tables come first** in the one budget (`State::room`). An outside file's columns take the room that is free, and that of other outside files unread for a minute. A
+   reader's to settle: that column stays read from the file, and is noted so (`Column::unread`). So is a file with more to it than its rows: a folder's values, deleted rows, columns by their ids.
+6. **First the footer, then the bytes of the asked columns alone** (`Columns::footer`, `OpenFile::lacks`), once it has said that there is room for what they decode to: a file outside the
+   lake may have five gigabytes and a thousand columns. They are held while they are decoded (`Parts`).
+7. **A file that can't be decoded ends its own load.** Anyone may have written it, so a panic over it is that load's error and not the node's, and that version isn't loaded again.
+8. **The lake's own tables come first** in the one budget (`State::room`). An outside file's columns take the room that is free, and that of other outside files unread for a minute. A
    table's take an outside file's whenever that was read, and when the node gives memory back, outside files' go first.
 
 ## Measured

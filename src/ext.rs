@@ -686,8 +686,9 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
     crate::ext_names::formats_into(lake, &ctx, &spec.format).await?; // (a format an installed extension adds: its part, step 15-6)
     let state = ctx.state();
     file_format(spec, &state)?; // (a format or an option no file is read by is refused before anything is registered)
+    let mut opened = vec![]; // (each store's root, and what this caller's was opened with)
     for u in &spec.urls {
-        register(lake, u, scope).await?;
+        opened.push((root(u), register(lake, u, scope).await?));
     }
     let undeclared = !spec.options.contains_key("columns");
     let found = crate::ext_names::listed(&state, spec, &lake_places(lake), |u| undeclared.then(|| crate::codes::coded("42P01", format!("no file matches {}", shown(lake, u))))).await?;
@@ -696,16 +697,16 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
     let typed = ["columns", "hive_types", "types"].iter().any(|o| spec.options.contains_key(*o)) && (crate::set::any() || crate::set::zone().is_some());
     let kept = (!typed && state.config().get_extension::<crate::ext_names::Formats>().is_none()).then(|| lake.state::<crate::seen_files::Kept>()).transpose()?;
     // (what one caller's keys found isn't told to another's, who may list the files and not read them)
-    let stores = lake.state::<Stores>()?;
-    let name = spec.urls.iter().fold(crate::ext_names::name(spec), |name, u| name + " " + &stores.opened(u));
+    let name = opened.iter().fold(crate::ext_names::name(spec), |name, (_, word)| name + " " + word);
     let (columns, files, settled) = match kept.as_ref().and_then(|k| k.of(&name, &found)) {
         Some(table) => table,
         None => {
             let (listed, asked) = (found.iter().map(|f| f.object.clone()).collect(), found.iter().map(|f| f.asked).min().unwrap_or(0));
             let mut table = found_to_be(&state, spec, found).await?;
             for f in &mut table.1 {
-                if let Some(v) = &mut f.version {
-                    v.store = stores.opened(&f.path);
+                let store = root(&f.path);
+                if let (Some(v), Some((_, word))) = (&mut f.version, opened.iter().rfind(|(root, _)| *root == store)) {
+                    v.store = word.clone();
                 }
             }
             kept.inspect(|k| k.put(name, listed, asked, &table));
@@ -781,19 +782,20 @@ fn root(url: &str) -> Option<String> {
 }
 
 /// DataFusion reads `url` through a store for its bucket, made with the secret covering it (or,
-/// for the node's owner, the node's own credentials). The lake's own bucket keeps its store.
-pub(crate) async fn register(lake: &Lake, url: &str, scope: &crate::rights::Scope) -> Result<()> {
+/// for the node's owner, the node's own credentials). The lake's own bucket keeps its store. Gives what that store was opened
+/// with, as a word of its own (`word`; "": a store that is every caller's).
+pub(crate) async fn register(lake: &Lake, url: &str, scope: &crate::rights::Scope) -> Result<String> {
     if is_blob(url) {
-        return register_blob(lake, url).await; // (before any secret is listed or covers it)
+        return register_blob(lake, url).await.map(|()| String::new()); // (before any secret is listed or covers it)
     }
     if crate::connections::named_in(url).is_some() {
         return connected(lake, url).await;
     }
-    let Some(root) = root(url).filter(|_| scheme(url).is_some_and(|s| s != "file" && s != "kafka")) else { return Ok(()) }; // (this machine's: DataFusion's own; a topic: a Kafka client's)
+    let Some(root) = root(url).filter(|_| scheme(url).is_some_and(|s| s != "file" && s != "kafka")) else { return Ok(String::new()) }; // (this machine's: DataFusion's own; a topic: a Kafka client's)
     let lake_root = self::root(&lake.url);
     let attached: Vec<Option<String>> = lake.attached.read().unwrap().iter().map(|(_, o)| self::root(&o.url)).collect();
     if lake_root.as_deref() == Some(root.as_str()) || attached.iter().any(|a| a.as_deref() == Some(root.as_str())) {
-        return Ok(()); // (a lake's bucket: its store, the SSD tier's)
+        return Ok(String::new()); // (a lake's bucket: its store, the SSD tier's)
     }
     let secrets = list(lake).await?;
     let secret = covering(&secrets, url, scope);
@@ -805,8 +807,9 @@ pub(crate) async fn register(lake: &Lake, url: &str, scope: &crate::rights::Scop
         None => crate::own_keys::made_with(scheme(url)),
     };
     let stores = lake.state::<Stores>()?;
+    let word = word(&made_with);
     if stores.with(&root).as_ref() == Some(&made_with) {
-        return Ok(());
+        return Ok(word);
     }
     let params = secret.as_ref().map(|(n, s)| open(n, s)).transpose()?;
     let to = if secret.as_ref().is_some_and(|(_, s)| s.temporary && !s.trusted) { For::Public } else { For::Files };
@@ -814,15 +817,14 @@ pub(crate) async fn register(lake: &Lake, url: &str, scope: &crate::rights::Scop
         crate::own_keys::look(&root, params.as_ref()).await;
     }
     let store = build(&url::Url::parse(&root)?, params.as_ref(), to)?;
-    lake.rt.register_object_store(&url::Url::parse(&root)?, Arc::new(crate::cache::CachedStore::files(store))); // (a file's ranges kept by its version)
-    stores.made(root, made_with);
-    Ok(())
+    stores.made(lake, root, made_with, store)?;
+    Ok(word)
 }
 
 /// What each of a lake's file stores was made with (`lake_state.rs`): a root's store (`register`), and a connection's
 /// (`connected`), registered in the lake's runtime, is made again when its secret or its definition changes.
 #[derive(Default)]
-pub struct Stores(Mutex<HashMap<String, String>>);
+pub struct Stores(Mutex<HashMap<String, (String, Arc<dyn object_store_df::ObjectStore>)>>);
 
 impl crate::lake_state::LakeState for Stores {
     const NAME: &'static str = "file_stores";
@@ -834,23 +836,36 @@ impl crate::lake_state::LakeState for Stores {
 
 impl Stores {
     /// What the store at `root` was made with, if it was made.
-    fn with(&self, root: &str) -> Option<String> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(root).cloned()
+    fn with(&self, root: &str) -> Option<String> { self.at(root).map(|(with, _)| with) }
+
+    fn at(&self, root: &str) -> Option<(String, Arc<dyn object_store_df::ObjectStore>)> { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(root).cloned() }
+
+    /// The store at `root` is `store` from now on, made with `with`.
+    fn made(&self, lake: &Lake, root: String, with: String, store: Arc<dyn object_store::ObjectStore>) -> Result<()> {
+        let store: Arc<dyn object_store_df::ObjectStore> = Arc::new(crate::cache::CachedStore::files(store)); // (a file's ranges kept by its version)
+        lake.rt.register_object_store(&url::Url::parse(&root)?, store.clone());
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root, (with, store));
+        Ok(())
     }
+}
 
-    /// What the store that `url` is read through was opened with, as a word of its own ("" for the node's: every caller's).
-    fn opened(&self, url: &str) -> String { root(url).and_then(|r| self.with(&r)).map_or_else(String::new, |with| crate::users::sha256(&with)[..16].to_string()) }
+/// What a store was made with, as the word it goes by where its files' columns are held (`hot::key`): no secret's own text.
+fn word(made_with: &str) -> String { crate::users::sha256(made_with)[..16].to_string() }
 
-    /// The store at `root` was made with `with`.
-    fn made(&self, root: String, with: String) {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root, with);
+/// The store that `url` is read through, if it is still the one that goes by `opened` (`register`'s word). Each caller's statements
+/// put the store of their own secret in its place: what is read for one of them later than in its statement asks for it so.
+pub(crate) fn opened_as(lake: &Lake, url: &str, opened: &str) -> Result<Arc<dyn object_store_df::ObjectStore>> {
+    match root(url).map(|r| anyhow::Ok(lake.state::<Stores>()?.at(&r))).transpose()?.flatten() {
+        Some((with, store)) if word(&with) == opened => Ok(store),
+        None if opened.is_empty() => lake.object_store(&crate::scan::listed(url)?),
+        _ => anyhow::bail!("{url}: another caller's store is in its place"),
     }
 }
 
 /// The store a connection's files are read and written through, `cn://drop`, made from its definition: its type's store for
 /// its url, signed with the secret it names, whose settings never leave the node (the caller needs no USAGE on it: the
 /// connection lends it, after READ or WRITE, `through`). Made again when the definition or the secret changes.
-async fn connected(lake: &Lake, url: &str) -> Result<()> {
+async fn connected(lake: &Lake, url: &str) -> Result<String> {
     use crate::connections::{find, key, Definition};
     let name = crate::connections::named_in(url).unwrap_or_default();
     let made = || format!("CREATE CONNECTION {name} TYPE s3 WITH (url = 's3://bucket/folder')");
@@ -870,15 +885,15 @@ async fn connected(lake: &Lake, url: &str) -> Result<()> {
     let made_with = format!("{}:{}", serde_json::to_string(&d)?, secret.as_ref().map_or("", |(_, s)| s.sealed.as_str()));
     let root = format!("{}://{name}", crate::connections::SCHEME);
     let stores = lake.state::<Stores>()?;
+    let word = word(&made_with);
     if stores.with(&root).as_ref() == Some(&made_with) {
-        return Ok(());
+        return Ok(word);
     }
     let params = secret.as_ref().map(|(n, s)| open(n, s)).transpose()?;
     let at = d.options.get("url").and_then(|u| u.as_str()).with_context(|| format!("connection {name} has no url ({})", made()))?;
     let store = opener(at, params.as_ref())?;
-    lake.rt.register_object_store(&url::Url::parse(&root)?, Arc::new(crate::cache::CachedStore::files(store)));
-    stores.made(root, made_with);
-    Ok(())
+    stores.made(lake, root, made_with, store)?;
+    Ok(word)
 }
 
 /// A blob URL's store, registered under `blob://` bare, which every blob's stand-in (`ext_names::stand_in`) is read through.
