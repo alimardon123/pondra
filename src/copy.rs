@@ -221,7 +221,7 @@ async fn undo(lake: &Lake, to: &str, tags: &[String]) -> Result<()> {
 /// The files under a folder (none if it isn't there).
 async fn listed(lake: &Lake, to: &str) -> Result<Vec<object_store_df::path::Path>> {
     let url = ListingTableUrl::parse(to)?;
-    let store = lake.rt.object_store(url.object_store())?;
+    let store = crate::ext::opened(lake, &url)?;
     match store.list(Some(url.prefix())).map_ok(|o| o.location).try_collect().await {
         Err(object_store_df::Error::NotFound { .. }) => Ok(vec![]),
         r => Ok(r?),
@@ -229,7 +229,7 @@ async fn listed(lake: &Lake, to: &str) -> Result<Vec<object_store_df::path::Path
 }
 
 async fn delete(lake: &Lake, to: &str, files: Vec<object_store_df::path::Path>) -> Result<()> {
-    let store = lake.rt.object_store(ListingTableUrl::parse(to)?.object_store())?;
+    let store = crate::ext::opened(lake, &ListingTableUrl::parse(to)?)?;
     store.delete_stream(futures::stream::iter(files.into_iter().map(Ok)).boxed()).try_collect::<Vec<_>>().await?;
     Ok(())
 }
