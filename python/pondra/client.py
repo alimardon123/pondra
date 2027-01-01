@@ -1146,8 +1146,8 @@ class Pondra(Statements):
             self._call("DELETE", f"/sessions/{self.session}")
         except Exception:
             pass  # (the node is gone, or never had one: an idle session ends by itself)
-        self.retry_secs = retry_secs
         p = getattr(self, "process", None)
+        self.retry_secs = 0 if p else retry_secs  # (the node this connection started is gone with it: nothing to wait for)
         if p and p.poll() is None:
             import subprocess
             p.stdin.close()

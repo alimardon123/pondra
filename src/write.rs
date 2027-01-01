@@ -403,7 +403,6 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             if rettl && m.kept_for.is_some() {
                 return Err(crate::codes::coded("0A000", format!("{name}: a TTL takes rows away without asking who names them, and a FOREIGN KEY that Pondra enforces names this table: DELETE FROM {name} the old rows, or make the key NOT ENFORCED")));
             }
-            let timed = if rettl { crate::views::given_a_ttl(lake, name, &m).await? } else { vec![] };
             let reprop = properties.as_ref().is_some_and(|p| *p != m.properties);
             let reretain = retention.is_some() && retention != m.retention_secs;
             let renamed = !key_name.is_empty() && !m.key.is_empty() && key_name != m.key_name; // (CREATE OR ALTER TABLE gives its key a name)
@@ -434,7 +433,9 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
                 kept = (puts, readers);
             }
             kept.0.append(&mut companion);
-            kept.0.extend(timed);
+            if rettl {
+                crate::views::given_a_ttl(lake, name, &m, &mut kept.0).await?;
+            }
             let stored = |c: &String| m.stored(c).unwrap_or(c).to_string();
             let cluster = cluster.map(|c| c.iter().map(stored).collect());
             let ttl = ttl.map(|(c, s)| (stored(&c), s));
@@ -5796,9 +5797,7 @@ fn not_by_inbox(stmt: &Stmt) -> Result<()> {
 /// view: filled, `App::settle`), and its notice told here (carried out on the leader, perhaps over HTTP).
 async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str, named: bool, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let lake = &app.lake;
-    if !named {
-        views_there(app, &ddls).await?;
-    }
+    let ddls = if named { ddls } else { views_together(app, ddls).await? };
     let mut out = j!({});
     for (i, mut d) in ddls.into_iter().enumerate() {
         ddl_door(lake, &mut d, by).await?;
@@ -5826,23 +5825,48 @@ pub(crate) async fn ddl_door(lake: &Lake, d: &mut crate::ddl::Ddl, by: &crate::a
     crate::constraints::named_here(lake, d).await // (a plain CHECK given no name: an AddCheck any leader reads)
 }
 
-/// Refuses `DROP VIEW a, nosuch` before `a` goes: each view is a commit of its own, where Postgres drops all of a list or none.
-/// (Not of a job its client named: sent again, the views it dropped the first time are gone, as its marks say.) A node that
-/// follows its leader looks again once it has what the leader committed.
-async fn views_there(app: &crate::app::App, ddls: &[crate::ddl::Ddl]) -> Result<()> {
-    let names: Vec<&String> = ddls.iter().filter_map(|d| if let crate::ddl::Ddl::DropView { name, .. } = d { Some(name) } else { None }).collect();
-    if names.len() < 2 || names.len() < ddls.len() {
-        return Ok(());
+/// The views of a `DROP VIEW a, b` in the order they go (`txn::drafted` carries them out as one, where all are plain views), and its
+/// refusal before the first goes: a materialized view's drop is a commit of its own, where Postgres drops all of a list or none. Refused: one that isn't there, and one that something outside the list reads. (Not of a
+/// job its client named: sent again, the views it dropped the first time are gone, as its marks say.) A node that follows its
+/// leader looks again once it has what the leader committed.
+pub(crate) async fn views_together(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>) -> Result<Vec<crate::ddl::Ddl>> {
+    if ddls.len() < 2 || !ddls.iter().all(|d| matches!(d, crate::ddl::Ddl::DropView { .. })) {
+        return Ok(ddls);
     }
-    for d in ddls {
-        let crate::ddl::Ddl::DropView { name, if_exists: false } = d else { continue };
-        let (None, own) = crate::ddl::resolve(&app.lake, name).await? else { continue };
-        if !crate::ddl::view_there(&app.lake, &own).await? {
+    let order = match views_ordered(&app.lake, &ddls).await {
+        Ok(order) => order,
+        Err(_) => {
             seen_here(app).await;
-            ensure!(crate::ddl::view_there(&app.lake, &own).await?, "no view {own}");
+            views_ordered(&app.lake, &ddls).await?
         }
+    };
+    Ok(order.into_iter().map(|i| ddls[i].clone()).collect())
+}
+
+/// `views_together`'s look at the lake as this node has it: the places of `ddls`, each after those that read it.
+async fn views_ordered(lake: &Lake, ddls: &[crate::ddl::Ddl]) -> Result<Vec<usize>> {
+    let mut here = vec![]; // (each view's name in this lake; None: another database's, or gone already where IF EXISTS says so)
+    for d in ddls {
+        let crate::ddl::Ddl::DropView { name, if_exists } = d else { continue };
+        here.push(match crate::ddl::resolve(lake, name).await? {
+            (None, own) if crate::ddl::view_there(lake, &own).await? => Some(own),
+            (None, own) => {
+                ensure!(*if_exists, "no view {own}");
+                None
+            }
+            _ => None,
+        });
     }
-    Ok(())
+    let all: Vec<String> = here.iter().flatten().cloned().collect();
+    let mut left = vec![];
+    for (i, name) in here.into_iter().enumerate() {
+        let readers = match &name {
+            Some(name) => crate::ddl::view_readers(lake, name, &all).await?,
+            None => vec![],
+        };
+        left.push((i, name.unwrap_or_default(), readers));
+    }
+    Ok(crate::ddl::readers_first(left))
 }
 
 /// `ALTER DATABASE b REFRESH` of a branch attached here is in this node's reads of it before it answers, as a write to it is

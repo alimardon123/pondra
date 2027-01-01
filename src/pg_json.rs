@@ -234,6 +234,7 @@ static FUNCTIONS: LazyLock<Vec<Arc<ScalarUDF>>> = LazyLock::new(|| {
         Arc::new(follows_json("json_object_field", two(), |_| DataType::Utf8, |a, n| field(a, n, Via::Arrow).map_err(fail)).with_aliases(["jsonb_object_field", "json_array_element"])),
         Arc::new(follows_json("jsonb_array_element", two(), |_| DataType::Utf8, |a, n| field(a, n, Via::Element).map_err(fail))),
         Arc::new(ScalarUDF::new_from_impl(ElementText { found: datafusion_functions_json::udfs::json_as_text_udf(), signature: two() })),
+        Arc::new(ScalarUDF::new_from_impl(Contains(datafusion_functions_json::udfs::json_contains_udf()))),
         Arc::new(follows_json("pondra_jsonb_subscript", two(), |_| DataType::Utf8, |a, n| field(a, n, Via::Subscript).map_err(fail))),
         Arc::new(follows_json("pondra_json_path", two(), |_| DataType::Utf8, |a, n| path(a, n, false).map_err(fail))),
         Arc::new(function("pondra_json_path_text", two(), |_| DataType::Utf8, |a, n| path(a, n, true).map_err(fail))),
@@ -534,6 +535,19 @@ impl ScalarUDFImpl for ElementText {
         })));
         Ok(if one { ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?) } else { ColumnarValue::Array(out) })
     }
+}
+
+/// `json_contains(doc, key…)`, functions-json's, worked out where it is written. It says false of a NULL document, so it is none of the
+/// fields DataFusion may move beside the scan, below an outer join (`placement`): a row with no match had NULL for it then, and
+/// `WHERE NOT json_contains(b.doc, 'k')` left that row out.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Contains(Arc<ScalarUDF>);
+
+impl ScalarUDFImpl for Contains {
+    fn name(&self) -> &str { self.0.name() }
+    fn signature(&self) -> &Signature { self.0.signature() }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> { self.0.return_type(args) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> { self.0.invoke_with_args(args) }
 }
 
 pub(crate) fn is_integer(d: &DataType) -> bool {

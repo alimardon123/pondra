@@ -242,6 +242,7 @@ pub(super) async fn keep(app: &crate::app::App, stmt: &Stmt, by: &crate::auth::P
     if ds.is_empty() {
         return Ok(None);
     }
+    let ds = &crate::write::views_together(app, ds.clone()).await?;
     writable("DDL")?;
     let tables = under(lake).await?;
     if follows(lake, &tables).await? {

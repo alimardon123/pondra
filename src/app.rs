@@ -1051,6 +1051,7 @@ impl App {
 
     /// `reindex`'s body, as its box polls it.
     async fn reindex_body(&self, name: &str, index: bool) -> anyhow::Result<Value> {
+        const LONG_KEPT: u64 = 600_000; // (ms: replaced files kept longer than this aren't waited for)
         let lake = &self.lake;
         let of = match crate::index::rebuilt(lake, name, index).await? {
             Ok(of) => of,
@@ -1059,6 +1060,7 @@ impl App {
         let (table, me) = (of.table.as_str(), self.members.me().to_string());
         let (mut work, mut rewritten) = (crate::tier::reindex::Work::default(), 0);
         let mut turn = crate::clock::Instant::now();
+        let mut waits = self.retain_ms <= LONG_KEPT; // (until a wait has shown that something else holds them)
         for nodes in [self.workers(), vec![me.clone()]] {
             let want = match of.asks(lake).await? {
                 Ok(want) => want,
@@ -1082,7 +1084,9 @@ impl App {
                 rewritten += landed;
                 idle = if landed > 0 { 0 } else { idle + 1 };
                 anyhow::ensure!(idle < 5, crate::codes::coded("40001", format!("REINDEX {name}: {table}'s files kept changing while they were copied; the {rewritten} it copied stay: run it again for the rest")));
-                self.between_rounds(table, &mut turn).await?;
+                if !work.done() {
+                    self.between_rounds(table, &mut turn, &mut waits).await?;
+                }
             }
         }
         let said = match rewritten {
@@ -1094,8 +1098,9 @@ impl App {
 
     /// What a REINDEX leaves room for between two rounds: a tier step each ten seconds for a table with changes (`due` leaves
     /// its folds and purges out while its files are copied), and the retention of the files it let go, of which an entry
-    /// names each: it waits while there are thousands.
-    async fn between_rounds(&self, table: &str, turn: &mut crate::clock::Instant) -> anyhow::Result<()> {
+    /// names each: it waits while there are thousands, as long as that frees them (`waits`). Where they are kept for hours, or
+    /// a reader, a clone or a pin holds them, it goes on: the entry then names a file for each one copied, until they go.
+    async fn between_rounds(&self, table: &str, turn: &mut crate::clock::Instant, waits: &mut bool) -> anyhow::Result<()> {
         const NAMED: usize = 4096;
         let key = crate::store::table_key(table);
         let entry = || self.lake.cat.get::<crate::store::TableMeta>(&key);
@@ -1106,14 +1111,15 @@ impl App {
             }
             *turn = crate::clock::Instant::now();
         }
-        let from = crate::clock::Instant::now();
-        while entry().await?.is_some_and(|m| m.replaced.len() > NAMED) {
-            anyhow::ensure!(from.elapsed() < Duration::from_secs(600), crate::codes::coded("55006", format!("REINDEX {table}: a reader, a clone or a pin still holds the files it replaced; what it copied stays: run it again for the rest")));
+        // (by then each file let go before the wait has had its retention: `retain` looks each ten seconds)
+        let (from, enough) = (crate::clock::Instant::now(), Duration::from_millis(self.retain_ms) + Duration::from_secs(30));
+        while *waits && entry().await?.is_some_and(|m| m.replaced.len() > NAMED) {
             {
                 let _upkeep = self.upkeep().await; // (it writes entries it read: under the lake's lock, as each round's does)
                 self.retain().await?;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
+            *waits = from.elapsed() < enough;
         }
         Ok(())
     }

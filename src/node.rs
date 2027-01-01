@@ -9514,6 +9514,84 @@ mod tests {
         .await
     }
 
+    /// A view of windows that go on, far behind rows that came late, runs whole for the first step (`rerun::step`) and then once more to the
+    /// end: each step that met late rows ran the whole query.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_far_behind_late_rows_run_whole_twice_at_most() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE t (id BIGINT, at BIGINT)").await;
+            run("INSERT INTO t VALUES (0, 100000)").await;
+            let sql = "SELECT id, at, sum(id) OVER (ORDER BY at, id) AS total FROM t";
+            run(&format!("CREATE MATERIALIZED VIEW totals AS {sql}")).await;
+            crate::jobs::start(&app, true, false, crate::jobs::Paces { quiet: std::time::Duration::from_secs(3600), round: None, every: None });
+            crate::rerun::refresh_here(&app.lake, "totals").await.unwrap();
+            let v: crate::views::View = app.lake.cat.get(&crate::views::view_key("totals")).await.unwrap().unwrap();
+            assert_eq!(v.rerun.as_ref().unwrap().top, Some(true));
+            run("ALTER MATERIALIZED VIEW totals SUSPEND").await;
+            let done = app.lake.visible();
+            for i in 0..18 {
+                run(&format!("INSERT INTO t SELECT n, 50000 - n FROM generate_series({0}, {0} + 299) g(n)", 1 + i * 300)).await; // (five steps of it)
+            }
+            crate::rerun::refresh_here(&app.lake, "totals").await.unwrap();
+            let commits = app.lake.segments_after(done).await.unwrap().iter().filter(|(_, s)| s.rows_of("totals") > 0).count();
+            assert_eq!(commits, 2, "the first step, and all the rest");
+            let all = async |of: &str| run(&format!("SELECT string_agg(x::VARCHAR, ',' ORDER BY x::VARCHAR) FROM ({of}) x")).await;
+            assert_eq!(all("SELECT * FROM totals").await, all(sql).await);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// First rows of a table that keeps no past (a GROUP BY view's) are worked out in one go however far behind they are, and so are those
+    /// of rows that join one: a step (`rerun::step`) read it as of a commit its files had passed, and each run failed for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_rows_of_a_table_that_keeps_no_past_take_no_steps() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE orders (buyer BIGINT, amount BIGINT)").await;
+            run("CREATE TABLE bid (buyer BIGINT, price BIGINT)").await;
+            run("CREATE MATERIALIZED VIEW gold AS SELECT buyer, sum(amount) AS total FROM orders GROUP BY buyer").await;
+            run("INSERT INTO orders SELECT n, n FROM generate_series(1, 600) g(n)").await;
+            run("INSERT INTO bid VALUES (1, 0)").await;
+            let views = [
+                ("beside", "SELECT b.price, g.total FROM bid b JOIN gold g ON b.buyer = g.buyer ORDER BY b.price DESC LIMIT 10"),
+                ("best", "SELECT buyer, total FROM gold ORDER BY total DESC LIMIT 10"),
+                ("each", "SELECT buyer, total FROM (SELECT *, row_number() OVER (PARTITION BY buyer ORDER BY total DESC) AS r FROM gold) WHERE r = 1"),
+            ];
+            crate::jobs::start(&app, true, false, crate::jobs::Paces { quiet: std::time::Duration::from_secs(3600), round: None, every: None });
+            for (name, sql) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+                crate::rerun::refresh_here(&app.lake, name).await.unwrap();
+                let v: crate::views::View = app.lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert_eq!(v.rerun.as_ref().unwrap().top, Some(true), "{name}");
+                run(&format!("ALTER MATERIALIZED VIEW {name} SUSPEND")).await;
+            }
+            for (table, behind) in [("bid", &views[..1]), ("orders", &views[1..])] {
+                let done = app.lake.visible();
+                for i in 0..3 {
+                    run(&format!("INSERT INTO {table} SELECT n, n * 1000 + {i} FROM generate_series(1, 600) g(n)")).await;
+                }
+                run("CHECKPOINT").await;
+                let gold: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("gold")).await.unwrap().unwrap();
+                assert!(gold.rows_at > done && !crate::past::as_of(&gold, done), "gold's files passed each step, and it keeps no past");
+                for (name, sql) in behind {
+                    crate::rerun::refresh_here(&app.lake, name).await.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+                    let all = async |of: &str| run(&format!("SELECT string_agg(x::VARCHAR, ',' ORDER BY x::VARCHAR) FROM ({of}) x")).await;
+                    assert_eq!(all(&format!("SELECT * FROM {name}")).await, all(sql).await, "{name}");
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// What makes a view due without a commit wakes the views' look (`rerun::LOOK`; 12-22: a REFRESH waited for the runner's
     /// next look, up to a second, over a run of 18 ms): with an hour of quiet between looks, a REFRESH runs at once, one asked
     /// while a run goes at its end, a view that follows a task once the task has ended, a view let go by RESUME, a view just
@@ -19036,6 +19114,22 @@ mod tests {
             }
             run("ALTER TABLE late TTL seen + INTERVAL '1 hour'").await;
             assert!(view("nth").await.rerun.unwrap().full.unwrap().timed, "a TTL's rows go as time passes");
+            // (one beside a column added: a view that reads `*` keeps the columns it has, in the same entry)
+            run("CREATE TABLE more (id BIGINT PRIMARY KEY, seen TIMESTAMP)").await;
+            run("CREATE MATERIALIZED VIEW star AS SELECT *, row_number() OVER (ORDER BY id) AS nth FROM more").await;
+            run("CREATE OR ALTER TABLE more (id BIGINT PRIMARY KEY, seen TIMESTAMP, extra BIGINT) TTL seen + INTERVAL '1 hour'").await;
+            assert!(view("star").await.rerun.unwrap().full.unwrap().timed);
+            run("INSERT INTO more VALUES (5, now()::TIMESTAMP, 7)").await;
+            let mut got = String::new();
+            for _ in 0..400 {
+                app.run_tasks().await.unwrap();
+                got = rows("SELECT id, nth FROM star").await;
+                if got.contains("| 5 ") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(got.contains("| 5 ") && !rows("SELECT * FROM star").await.contains("extra"), "{got}");
         }
         .await
     }
@@ -20279,6 +20373,26 @@ mod tests {
                 assert_eq!(blooms_in(&lake, &f.path).await, ["id"]);
                 assert!(f.deletes_added.iter().all(|(at, ..)| *at > 0), "no mark left of its coming out of a manifest");
             }
+
+            // (a big table whose replaced files are kept for a day: no round waits for them to go, and it ends)
+            let (a, retain_ms) = (app.clone(), 86_400_000);
+            let app = crate::app::App::new(crate::app::Parts {
+                lake: a.lake.clone(), members: a.members.clone(), log: a.log.clone(), seq: a.seq.clone(), lock: a.lock.clone(), retain_ms,
+                results: a.results.clone(), replica: a.replica.clone(), auth: a.auth.clone(), tables: a.tables.clone(), log_pass: a.log_pass.clone(),
+                merging: a.merging.clone(), folding: a.folding.clone(), turns: a.turns.clone(),
+            });
+            let mut meta = entry_of(&lake, "t").await;
+            let (now, one) = (crate::log::now_ms(), crate::store::DataFile { gone: meta.at, stats: Default::default(), sketch: Default::default(), nulls: None, ..files[0].clone() }); // (as `replaced` keeps one)
+            for i in 0..4200 {
+                let path = format!("t/let-go-{i}.parquet");
+                meta.garbage.push((path.clone(), now));
+                meta.replaced.push(crate::store::DataFile { path, ..one.clone() });
+            }
+            lake.cat.commit(vec![(crate::store::table_key("t"), crate::store::json(&meta))], &[]).await.unwrap();
+            run("CREATE INDEX t_c ON t (c)".into()).await;
+            let out = tokio::time::timeout(std::time::Duration::from_secs(300), app.reindex("t", false)).await.expect("it waits for no file kept longer");
+            assert_eq!(out.unwrap()["rewritten"], 180);
+            assert!(entry_of(&lake, "t").await.replaced.len() >= 4380, "each is named until it goes");
         }
         .await
     }
@@ -28390,9 +28504,9 @@ mod tests {
     }
 
     /// The catalog's records, but for the commit's number, the log's next one, the next row ids, its format (a table of a newer kind raises it for good, were
-    /// it but staged), the marks of what was sent, and what the audit log writes beside them (the segments and its table).
+    /// it but staged), the marks of what was sent, and what the audit log and the history write beside them (the segments and their tables).
     async fn records_of(app: &crate::app::App) -> std::collections::BTreeMap<String, String> {
-        let all = app.lake.cat.scan_raw("", "~").await.unwrap().into_iter().filter(|(k, _)| !matches!(k.as_str(), "c" | "n" | "b" | "format") && !k.contains("pondra$audit") && !k.starts_with("p/") && !k.starts_with("g/~") && !k.starts_with("s/") && !k.contains("/txn:"));
+        let all = app.lake.cat.scan_raw("", "~").await.unwrap().into_iter().filter(|(k, _)| !matches!(k.as_str(), "c" | "n" | "b" | "format") && !["pondra$audit", "pondra$history"].iter().any(|log| k.contains(log)) && !k.starts_with("p/") && !k.starts_with("g/~") && !k.starts_with("s/") && !k.contains("/txn:"));
         all.map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned())).collect()
     }
 
@@ -28411,6 +28525,7 @@ mod tests {
                 ("CREATE OR REPLACE VIEW w AS SELECT id + 10 AS id FROM a", "SELECT id FROM x", Some("1"), Some("11")),
                 ("DROP VIEW x", "SELECT id FROM x", Some("1"), None),
                 ("DROP VIEW x, w", "SELECT id FROM w", Some("1"), None),
+                ("DROP VIEW w, x", "SELECT id FROM x", Some("1"), None), // (the one that reads the other goes first)
                 ("ALTER VIEW w RENAME TO w2", "SELECT id FROM w2", None, Some("1")),
                 ("CREATE TYPE size AS ENUM ('s', 'm')", "SELECT 'm'::size", None, Some("m")),
                 ("ALTER TYPE mood ADD VALUE 'ok'", "SELECT 'ok'::mood", None, Some("ok")),

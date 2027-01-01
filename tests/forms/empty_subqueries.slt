@@ -589,3 +589,75 @@ DROP TABLE es_x
 
 statement ok
 DROP TABLE es_y
+
+# A subquery that can give no row at all (WHERE false), in a join's ON and in an UPDATE, a DELETE or a MERGE that joins: an IN of it is
+# false, a NOT IN true. Each was refused ("single expression required").
+statement ok
+CREATE TABLE es_a (id INT, v INT)
+
+statement ok
+CREATE TABLE es_b (id INT, v INT)
+
+statement ok
+INSERT INTO es_a VALUES (1, 1), (2, NULL), (3, 3)
+
+statement ok
+INSERT INTO es_b VALUES (1, 1), (2, 2), (4, 4)
+
+query I
+SELECT a.id FROM es_a a JOIN es_b b ON a.id = b.id AND a.v IN (SELECT v FROM es_b WHERE false) ORDER BY 1
+----
+
+query I
+SELECT a.id FROM es_a a JOIN es_b b ON a.id = b.id AND a.v NOT IN (SELECT v FROM es_b WHERE false) ORDER BY 1
+----
+1
+2
+
+query II
+SELECT a.id, b.id FROM es_a a LEFT JOIN es_b b ON a.id = b.id AND b.v IN (SELECT v FROM es_b WHERE v > NULL) ORDER BY 1
+----
+1 NULL
+2 NULL
+3 NULL
+
+query II
+SELECT a.id, b.id FROM es_a a LEFT JOIN es_b b ON a.id = b.id AND (EXISTS (SELECT 1 FROM es_b WHERE false) OR a.v IN (SELECT v FROM es_b)) ORDER BY 1
+----
+1 1
+2 NULL
+3 NULL
+
+statement ok
+UPDATE es_a SET v = 50 FROM es_b b WHERE es_a.id = b.id AND es_a.v IN (SELECT v FROM es_b WHERE false)
+
+statement ok
+DELETE FROM es_a USING es_b b WHERE es_a.id = b.id AND es_a.v IN (SELECT v FROM es_b WHERE false)
+
+statement ok
+MERGE INTO es_a USING es_b b ON es_a.id = b.id AND es_a.v IN (SELECT v FROM es_b WHERE false) WHEN MATCHED THEN DELETE
+
+query II
+SELECT * FROM es_a ORDER BY id
+----
+1 1
+2 NULL
+3 3
+
+statement ok
+UPDATE es_a SET v = 50 FROM es_b b WHERE es_a.id = b.id AND es_a.v NOT IN (SELECT v FROM es_b WHERE false)
+
+statement ok
+DELETE FROM es_a USING es_b b WHERE es_a.id = b.id AND b.v = 2 AND es_a.v NOT IN (SELECT v FROM es_b WHERE v > NULL)
+
+query II
+SELECT * FROM es_a ORDER BY id
+----
+1 50
+3 3
+
+statement ok
+DROP TABLE es_a
+
+statement ok
+DROP TABLE es_b

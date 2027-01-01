@@ -2694,23 +2694,30 @@ pub async fn can_follow(lake: &Lake, table: &str) -> Result<()> {
 }
 
 /// What the views of `table` (`meta`) take from a TTL it is given: those that run whole run as time passes too (`Full::timed`), as one
-/// made after it does: their entries, for its commit. Refused while a view is kept from each change of it, or joins it so
+/// made after it does: their entries, into `puts`, its commit's, from what it puts there of them already (`ddl::keep_readers`: a column added
+/// with the TTL). Refused while a view is kept from each change of it, or joins it so
 /// (`followable_tables`, `rules_of_change::chosen`: made after it, they run whole).
-pub(crate) async fn given_a_ttl(lake: &Lake, table: &str, meta: &TableMeta) -> Result<Vec<(String, Vec<u8>)>> {
-    let mut views = VIEWS.all(&lake.cat).await?;
+pub(crate) async fn given_a_ttl(lake: &Lake, table: &str, meta: &TableMeta, puts: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+    let views = VIEWS.all(&lake.cat).await?;
     if meta.taken_back || meta.looked_up {
         let kept: Vec<&str> = views.iter().filter(|(_, v)| (v.inline() && v.source == table) || v.looks_up.iter().any(|t| t == table)).map(|(name, _)| name.as_str()).collect();
         let them = kept.join(", ");
         ensure!(kept.is_empty(), coded("0A000", format!("{table}: a TTL takes rows away without a write, and {them} would go on counting them, kept from each write to {table}: DROP MATERIALIZED VIEW {them}, change the TTL, then make each again (it runs its whole query when {table} changes)")));
     }
-    let mut puts = vec![];
-    for (name, v) in &mut views {
-        if let Some(full) = v.rerun.as_mut().and_then(|r| r.full.as_mut()).filter(|f| !f.timed && f.reads.iter().any(|t| t == table)) {
-            full.timed = true;
-            puts.push((view_key(name), json(v)));
+    for (name, mut v) in views {
+        let key = view_key(&name);
+        let put = puts.iter().position(|(k, _)| *k == key);
+        if let Some(i) = put {
+            v = serde_json::from_slice(&puts[i].1)?;
+        }
+        let Some(full) = v.rerun.as_mut().and_then(|r| r.full.as_mut()).filter(|f| !f.timed && f.reads.iter().any(|t| t == table)) else { continue };
+        full.timed = true;
+        match put {
+            Some(i) => puts[i].1 = json(&v),
+            None => puts.push((key, json(&v))),
         }
     }
-    Ok(puts)
+    Ok(())
 }
 
 /// Another engine's change to `table` (`adopt`): refused, naming them, where views kept from each change follow it (a keyed
