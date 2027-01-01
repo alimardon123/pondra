@@ -7416,7 +7416,7 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
         }
         false => {
             // (beside the writes that wait for the lock too, where its rows are few: `together`)
-            let seat = match c.few() {
+            let seat = match c.few() && !takes_named(lake, &c).await.unwrap_or(true) {
                 true => crate::together::seat(lake, &tables, tables.clone()).await,
                 false => None,
             };
@@ -7427,6 +7427,7 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
             match landed {
                 Ok(None) => {
                     locks.done = Done::default();
+                    crate::landing::goes_on().await; // (nothing was written: a stop that waited for it stops it here)
                     let _guard = lock.lock().await;
                     match crate::locks::close(lake, &tables).await {
                         Ok(_gate) => crate::views::LOCKED.scope(true, write_changes(lake, seq, c, None, &mut locks.done)).await, // (its views' reworks: `views::derive`)
@@ -7454,6 +7455,18 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
         }
     }
     out
+}
+
+/// Does the transaction take rows of a table away, or change them, whose keys rows of another table may name? It looks for those with the
+/// lock its own: a row that names one may come beside it (`together`).
+async fn takes_named(lake: &Lake, c: &Commit) -> Result<bool> {
+    for (i, (t, _, old)) in c.tables.iter().enumerate() {
+        let some = c.rows.get(i).map_or(!old.is_empty(), |(_, old)| old.iter().any(|b| b.num_rows() > 0));
+        if some && lake.cat.meta(&table_key(t)).await?.is_some_and(|m| m.kept_for.is_some()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Most rows of a COMMIT whose locks are looked for one by one (`holds_its_rows`): many more take long to write, which a gate adds little to.

@@ -104,6 +104,7 @@ pub(crate) async fn in_turn<T, F: Future<Output = Result<T>>>(lake: &Lake, lock:
             if let Some(out) = seat.run(work()).await? {
                 return Ok(out);
             }
+            crate::landing::goes_on().await; // (nothing was written: a stop that waited for it stops it here)
         }
     }
     let _one = lock.lock().await;
@@ -140,7 +141,8 @@ pub(crate) async fn seat(lake: &Lake, tables: &[String], closes: Vec<String>) ->
     let (n, made) = waiting.join(&kin, Member { closes: closes.clone(), begin });
     if let Some(group) = made {
         let (lake, node) = (lake.arc(), lake.node.clone());
-        let work = async move { land(&lake, &seq, &lock, &kin, &group).await };
+        let open = Open { waiting, kin, group };
+        let work = async move { land(&lake, &seq, &lock, &open).await };
         // (a task of its own: the write that made the group may go away, its client gone, and the others' rows go in all the same)
         drop(node.tasks.spawn_node(crate::spawns::Vital::Own, crate::panics::door(&node, work)));
     }
@@ -177,16 +179,28 @@ impl Waiting {
     }
 }
 
+/// A group that takes writes until its task has the lock, and none once that task is gone: who waits in it goes by itself then.
+struct Open {
+    waiting: Arc<Waiting>,
+    kin: String,
+    group: Arc<Group>,
+}
+
+impl Open {
+    fn shut(&self) -> Vec<Member> { self.waiting.shut(&self.kin, &self.group) }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) { drop(self.shut()); }
+}
+
 impl Seat {
     /// `work`, in this place of its group, as under the lake's whole lock; `None` where it wrote nothing and is to run again, alone
     /// under the lock.
     pub(crate) async fn run<T>(self, work: impl Future<Output = Result<T>>) -> Result<Option<T>> {
         let out = SEAT.scope(Arc::new(self), crate::views::LOCKED.scope(true, work)).await;
         match out {
-            Err(e) if e.is::<Alone>() => {
-                crate::landing::goes_on().await; // (nothing was written: a stop that waited for it stops it here)
-                Ok(None)
-            }
+            Err(e) if e.is::<Alone>() => Ok(None),
             out => out.map(Some),
         }
     }
@@ -227,10 +241,9 @@ pub(crate) async fn handed(pending: &[Append], with: &With) -> Option<Result<Out
 }
 
 /// The group's turn of the lake's lock: its writes look at the lake side by side, and what they would commit goes in as one flush.
-async fn land(lake: &Lake, seq: &Sequencer, lock: &LakeLock, kin: &str, group: &Arc<Group>) {
+async fn land(lake: &Lake, seq: &Sequencer, lock: &LakeLock, open: &Open) {
     let _one = lock.lock().await;
-    let Ok(waiting) = lake.state::<Waiting>() else { return };
-    let members = waiting.shut(kin, group);
+    let members = open.shut();
     let closes: Vec<String> = members.iter().flat_map(|m| m.closes.clone()).collect::<BTreeSet<_>>().into_iter().collect();
     // (the tables they change stay closed to the appends of others until it is all in, as for a change by itself. Where one doesn't
     // close, each write is by itself, and hears why)
@@ -344,7 +357,10 @@ async fn written(lake: &Lake, a: &Append) -> Result<Vec<(String, Vec<ArrayRef>, 
         out.push((a.table.clone(), crate::rules::keys::spelled(&a.batch, &named.key)?, false));
     }
     for c in named.constraints.iter().filter(|c| c.is_checked_unique()) {
-        out.push((format!("{}\u{1}{}", a.table, c.name), kept(&a.batch, crate::rules::keys::spelled(&a.batch, &c.columns)?)?, true));
+        let values = crate::rules::keys::spelled(&a.batch, &c.columns)?;
+        // (a keyed table's rows that say a key is gone give a UNIQUE no value; a table with no key may have a column of that name)
+        let values = if named.key.is_empty() { values } else { kept(&a.batch, values)? };
+        out.push((format!("{}\u{1}{}", a.table, c.name), values, true));
     }
     Ok(out)
 }

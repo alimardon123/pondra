@@ -921,6 +921,7 @@ async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option
         Err(e) => [e.downcast::<Overtaken>()?.0],
         done => return done,
     };
+    crate::together::by_itself()?; // (its group holds the table closed: it would wait for itself)
     crate::landing::goes_on().await; // (nothing was written: a stop that waited for it stops it here)
     // (once more is enough: the doors' next rows for it wait. Its other writers are let through first, `locks::close`: one that
     // appends to it as this waits for them would wait for this)
@@ -2413,9 +2414,12 @@ pub(crate) async fn beside(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate
     let stored = lake.cat.meta(&table_key(&table)).await.ok()??;
     let few = match stmt {
         Stmt::Insert(_, q) | Stmt::InsertInto(_, _, q) => given(q),
-        Stmt::Merge(m) => m.upsert.as_ref().is_some_and(|u| u.query.len() <= 64 << 10 && u.rows.is_some_and(|(_, rows)| rows <= crate::together::FEW)),
-        // (one that takes a key that rows of another table may name looks for those, with the lock its own)
-        Stmt::Delete(..) if stored.kept_for.is_some() => false,
+        // (a conflict on columns that no enforced UNIQUE keeps is this write's to look for: the group compares what its rows give a UNIQUE)
+        Stmt::Merge(m) => m.upsert.as_ref().is_some_and(|u| u.query.len() <= 64 << 10 && u.rows.is_some_and(|(_, rows)| rows <= crate::together::FEW))
+            && m.conflict_sets(stored.logical_ref()).iter().all(|on| stored.logical_ref().constraints.iter().any(|c| c.is_checked_unique() && c.columns == *on))
+            && !(stored.kept_for.is_some() && m.upsert.as_ref().is_some_and(|u| u.update.is_some())),
+        // (one that may take a key that rows of another table name looks for those, with the lock its own: a row that names it may come beside it)
+        _ if stored.kept_for.is_some() => false,
         _ => crate::txn::point_change(lake, &table, &stored, stmt, scope).is_some(),
     };
     few.then(|| (vec![table.clone()], vec![table]))
