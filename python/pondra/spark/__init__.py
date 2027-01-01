@@ -20,6 +20,7 @@ import math
 import os
 import re
 import sys
+import threading
 import warnings
 import weakref
 
@@ -677,6 +678,9 @@ def _made(con):
               'and so does a session opened with .config("spark.sql.warehouse.dir", "lake").', file=sys.stderr)
 
 
+_OPENING = threading.RLock()
+
+
 class _Builder:
     """`SparkSession.builder`. With no place given the session's lake is in memory, as `pondra.connect()`'s is. `remote(url)`,
     `spark.pondra.lake` or Spark's own `spark.sql.warehouse.dir` names one that lasts."""
@@ -694,7 +698,7 @@ class _Builder:
         return self.config("spark.app.name", name)
 
     def enableHiveSupport(self):
-        return self  # (the lake is its own metastore)
+        return self.config("spark.sql.catalogImplementation", "hive")  # (the lake is its own metastore; one in memory says so, `create`)
 
     def config(self, key=None, value=None, conf=None, *, map=None):
         """One setting, or those of a dict (`map=`) or of a `SparkConf` (`conf=`)."""
@@ -708,13 +712,17 @@ class _Builder:
 
     def getOrCreate(self):
         """The session in use, given these settings too, or a new one."""
-        active = SparkSession._active
-        if active is None:
-            return self.create()
-        settings, place = self._settings(), _where(self.options)
+        with _OPENING:  # (two threads that ask at once get one session, not a lake in memory each)
+            active = SparkSession._active
+            if active is None:
+                return self.create()
+        settings, place, token = self._settings(), _where(self.options), self.options.get("spark.pondra.token")
         if place is not None and not _same_place(place, active._place):
             warnings.warn(f"a Spark session is open already, on {active._place or 'a lake in memory'}: getOrCreate() gives that one, not {place}. "
                           "Stop it first (spark.stop()) to open another", stacklevel=2)
+        if token is not None and token != active.con.token:
+            warnings.warn("a Spark session is open already, signed in with another token: getOrCreate() gives that one, with its rights. "
+                          "Stop it first (spark.stop()), or open another beside it (builder.create())", stacklevel=2)
         active._conf.update(settings)
         return active
 
@@ -722,6 +730,8 @@ class _Builder:
         """A new session, which becomes the one in use."""
         settings = self._settings()  # (one that is refused is refused before a node starts)
         SparkSession._active = SparkSession._opened(_where(self.options), self.options.get("spark.pondra.token"), settings)
+        if settings.get("spark.sql.catalogImplementation") == "hive":  # (a job that asks for Hive's tables expects them to last)
+            _made(SparkSession._active.con)
         return SparkSession._active
 
     def _settings(self):
@@ -890,6 +900,7 @@ class SparkSession:
             SparkSession._active = None
         for made in list(self._made):
             made.stop()
+            made.con.retry_secs = 0  # (said at once, not waited for)
         if self._of is not None and self in self._of._made:
             self._of._made.remove(self)
         self.con.close()
