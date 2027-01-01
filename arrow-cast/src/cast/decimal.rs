@@ -879,7 +879,7 @@ where
 {
     let array = array.as_primitive::<D>();
 
-    let div: D::Native = base.pow_checked(scale.unsigned_abs() as u32).map_err(|_| {
+    let tens: D::Native = base.pow_checked(scale.unsigned_abs() as u32).map_err(|_| {
         ArrowError::CastError(format!(
             "Cannot cast to {:?}. The scale {} causes overflow.",
             D::PREFIX,
@@ -887,84 +887,32 @@ where
         ))
     })?;
 
-    let mut value_builder = PrimitiveBuilder::<T>::with_capacity(array.len());
-
-    if scale < 0 {
-        match cast_options.safe {
-            true => {
-                for i in 0..array.len() {
-                    if array.is_null(i) {
-                        value_builder.append_null();
-                    } else {
-                        let v = array
-                            .value(i)
-                            .mul_checked(div)
-                            .ok()
-                            .and_then(<T::Native as NumCast>::from::<D::Native>);
-                        value_builder.append_option(v);
-                    }
-                }
+    let whole = |v: D::Native| match scale < 0 {
+        true => v.mul_checked(tens),
+        false => v.div_checked(tens),
+    };
+    // (Pondra: a value and a power of ten that 64 bits hold are divided there, and a
+    // value with no places not at all. 128 bits took four times as long)
+    let small = tens.to_i64().filter(|_| scale >= 0);
+    let quick = |v: D::Native| -> Option<T::Native> {
+        let (v, tens) = (v.to_i64()?, small?);
+        <T::Native as NumCast>::from(if scale == 0 { v } else { v / tens })
+    };
+    let out: PrimitiveArray<T> = match cast_options.safe {
+        true => array.unary_opt(|v| {
+            quick(v).or_else(|| whole(v).ok().and_then(<T::Native as NumCast>::from))
+        }),
+        false => array.try_unary(|v| {
+            if let Some(v) = quick(v) {
+                return Ok(v);
             }
-            false => {
-                for i in 0..array.len() {
-                    if array.is_null(i) {
-                        value_builder.append_null();
-                    } else {
-                        let v = array.value(i).mul_checked(div)?;
-
-                        let value =
-                            <T::Native as NumCast>::from::<D::Native>(v).ok_or_else(|| {
-                                ArrowError::CastError(format!(
-                                    "value of {:?} is out of range {}",
-                                    v,
-                                    T::DATA_TYPE
-                                ))
-                            })?;
-
-                        value_builder.append_value(value);
-                    }
-                }
-            }
-        }
-    } else {
-        match cast_options.safe {
-            true => {
-                for i in 0..array.len() {
-                    if array.is_null(i) {
-                        value_builder.append_null();
-                    } else {
-                        let v = array
-                            .value(i)
-                            .div_checked(div)
-                            .ok()
-                            .and_then(<T::Native as NumCast>::from::<D::Native>);
-                        value_builder.append_option(v);
-                    }
-                }
-            }
-            false => {
-                for i in 0..array.len() {
-                    if array.is_null(i) {
-                        value_builder.append_null();
-                    } else {
-                        let v = array.value(i).div_checked(div)?;
-
-                        let value =
-                            <T::Native as NumCast>::from::<D::Native>(v).ok_or_else(|| {
-                                ArrowError::CastError(format!(
-                                    "value of {:?} is out of range {}",
-                                    v,
-                                    T::DATA_TYPE
-                                ))
-                            })?;
-
-                        value_builder.append_value(value);
-                    }
-                }
-            }
-        }
-    }
-    Ok(Arc::new(value_builder.finish()))
+            let v = whole(v)?;
+            <T::Native as NumCast>::from(v).ok_or_else(|| {
+                ArrowError::CastError(format!("value of {:?} is out of range {}", v, T::DATA_TYPE))
+            })
+        })?,
+    };
+    Ok(Arc::new(out))
 }
 
 /// Cast a decimal array to a floating point array.
