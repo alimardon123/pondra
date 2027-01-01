@@ -350,6 +350,21 @@ pub fn left_out(name: &str, meta: &TableMeta) -> Option<String> {
     (!formats.is_empty()).then(|| format!("{name} isn't published as {}, though --publish asks for it: {}", formats.join(" or "), whys.join("; ")))
 }
 
+/// A stored type as its Parquet files hold it, whichever way it lies in memory: a text or bytes read as views, or with long
+/// offsets, and a dictionary's values (a table made from a file takes the type its reader gives). What a format's own names
+/// for types are asked of (`delta::schema_string`, `iceberg::fields`).
+pub(crate) fn held_as(t: &str) -> std::borrow::Cow<'_, str> {
+    match t {
+        "LargeUtf8" | "Utf8View" => "Utf8".into(),
+        "LargeBinary" | "BinaryView" => "Binary".into(),
+        t if t.starts_with("Dictionary(") => match t.parse() {
+            Ok(datafusion::arrow::datatypes::DataType::Dictionary(_, v)) => held_as(&v.to_string()).into_owned().into(),
+            _ => t.into(),
+        },
+        t => t.into(),
+    }
+}
+
 /// A Decimal128(p, s) column's precision and scale.
 pub(crate) fn decimal(t: &str) -> Option<(u8, i8)> {
     let (p, s) = t.strip_prefix("Decimal128(")?.strip_suffix(')')?.split_once(',')?;

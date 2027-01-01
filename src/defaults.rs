@@ -118,12 +118,12 @@ impl crate::rules::Host for Node<'_> {
     }
 
     // (the smaller: the snapshot is the session's lake's, `lake` may be another database's)
-    fn reads_at(&self) -> u64 { let now = self.lake.visible(); crate::txn::snapshot().map_or(now, |s| s.min(now)) }
+    fn reads_at(&self) -> u64 { let now = self.lake.visible(); crate::txn::checks_at().map_or(now, |s| s.min(now)) }
 
     /// A node behind its leader waits for what the leader has, and says whether it reads a later commit than `seen` now: a
     /// transaction's snapshot, or a leader's own catalog, has nothing to wait for.
     async fn caught_up(&self, seen: u64) -> Result<bool> {
-        if crate::txn::snapshot().is_some() || self.lake.cat.is_writer() {
+        if crate::txn::checks_at().is_some() || self.lake.cat.is_writer() {
             return Ok(false);
         }
         match self.lake.to.get() {
@@ -171,7 +171,7 @@ impl crate::rules::Host for Node<'_> {
         };
         let there = there.filter(|m| keys.iter().all(|k| m.logical_columns().iter().any(|(n, _)| n == k)));
         let Some(m) = there else { return Ok(datafusion::arrow::array::BooleanArray::from(vec![false; values.num_rows()])) };
-        match crate::txn::snapshot() {
+        match crate::txn::checks_at() {
             Some(at) => crate::constraints::held_of(self.lake, parent, &values, keys, at, false).await, // (its own rows laid over the table's)
             None => crate::constraints::held_now(self.lake, parent, &m, &values, keys, false).await,
         }

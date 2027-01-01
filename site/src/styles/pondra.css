@@ -28,29 +28,35 @@
   --sl-color-gray-5: #2F403A;
   --sl-color-gray-6: #1A2723;
   --sl-color-black: #0B1311;
+  --site-page: var(--sl-color-black);
   --site-frame: #12201C;
   --site-line: #1F2D29;
   --site-code: #0F1A17;
+  --site-answer: var(--pondra-accent-soft-dark);
+  --site-deep: #0F3A32;
   --sl-color-bg-inline-code: #1A2723;
   --sl-color-text: var(--sl-color-gray-1);
 }
 :root[data-theme='light'] {
-  --sl-color-accent-low: var(--pondra-accent-soft);
-  --sl-color-accent: var(--pondra-accent);
+  --sl-color-accent-low: #CFEBE1;
+  --sl-color-accent: color-mix(in srgb, var(--pondra-accent) 80%, var(--pondra-accent-strong));
   --sl-color-accent-high: var(--pondra-accent-strong);
-  --sl-color-white: #0F1F1B;
-  --sl-color-gray-1: #1A2C27;
-  --sl-color-gray-2: #2C403A;
-  --sl-color-gray-3: #50625D;
-  --sl-color-gray-4: #7F918B;
-  --sl-color-gray-5: #C4D5CF;
-  --sl-color-gray-6: #E8F0ED;
-  --sl-color-gray-7: #F1F6F4;
-  --sl-color-black: #FCFDFD;
-  --site-frame: #F1F6F4;
-  --site-line: #DCE7E3;
-  --site-code: #F6FAF9;
-  --sl-color-bg-inline-code: #EAF2EF;
+  --sl-color-white: #05231B;
+  --sl-color-gray-1: #0B2A22;
+  --sl-color-gray-2: #16382E;
+  --sl-color-gray-3: #2E4A40;
+  --sl-color-gray-4: #5E7C71;
+  --sl-color-gray-5: #A9C5B9;
+  --sl-color-gray-6: #DBE8E2;
+  --sl-color-gray-7: #E9F2EE;
+  --sl-color-black: #FBFDFC;
+  --site-page: #EDF5F1;
+  --site-frame: #E6F0EB;
+  --site-line: #C6DAD0;
+  --site-code: #FFFFFF;
+  --site-answer: #DFF0E8;
+  --site-deep: #0B4A3E;
+  --sl-color-bg-inline-code: #E2EEE8;
 }
 :root, :root[data-theme='light'] {
   --sl-color-bg-nav: var(--site-frame);
@@ -163,13 +169,16 @@ h1#_top { letter-spacing: -0.04em; font-weight: 600; line-height: 1.08; text-wra
   font: 500 0.8125rem/1.2 var(--__sl-font);
   color: var(--sl-color-gray-3);
 }
-.expressive-code [data-answer] { background: var(--sl-color-accent-low); box-shadow: none; }
+.expressive-code [data-answer] { background: var(--site-answer); box-shadow: none; }
 .expressive-code .copy button { opacity: 1; background: none; }
 .expressive-code .copy button:is(:hover, :focus-visible) { background: var(--sl-color-accent-low); }
 .expressive-code [data-answer] .copy { opacity: 0; transition: opacity 0.2s; }
 .expressive-code [data-answer]:is(:hover, :focus-within) .copy { opacity: 1; }
 .expressive-code .copy button div { opacity: 0; }
 .sl-markdown-content .expressive-code:has([data-kind]) + .expressive-code:has([data-answer]) { margin-top: -0.65rem; }
+
+/* (Dark letters on light look thinner than light ones on dark: a little more weight.) */
+:root[data-theme='light'] .expressive-code pre { font-weight: 500; }
 
 /* The switch between the APIs: choosing one changes every example, on every page. */
 starlight-tabs .tablist-wrapper [role='tablist'] { gap: 0.15rem; border: 0; padding: 0.25rem; width: max-content; background: var(--site-frame); border-radius: 0.8rem; box-shadow: inset 0 0 0 1px var(--site-line); }

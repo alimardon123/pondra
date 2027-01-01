@@ -217,12 +217,15 @@ fn refused(c: &ArrayRef, t: &DataType, e: ArrowError) -> DataFusionError {
     }
 }
 
+/// Arrow's words, with the types' names in SQL.
+fn arrows(e: ArrowError) -> String { crate::codes::words(&anyhow::Error::from(e)) }
+
 /// The refusal of text `c` that won't cast to `t`, by its first value the safe cast turns to NULL, as Postgres reads it:
 /// a text that overflows an integer type is 22003 with its value; a number that a decimal can't hold is 22003 (its size
 /// refused it: 99.95 rounds to 100.0 in a numeric(3, 1); 1e5 and inf are numbers too, as Rust reads them); other text is
 /// 22P02 with the type's name, and Arrow's words when the type has no name here.
 fn text_refusal(c: &ArrayRef, t: &DataType, e: ArrowError) -> DataFusionError {
-    let plain = || external(e.to_string(), "22P02");
+    let plain = move || external(arrows(e), "22P02");
     let Ok(texts) = cast(c, &DataType::Utf8) else { return plain() };
     let safe = CastOptions { safe: true, ..Default::default() };
     let Ok(safe_cast) = cast_with_options(&texts, t, &safe) else { return plain() };
@@ -266,7 +269,7 @@ fn has_nan(c: &ArrayRef) -> bool {
 }
 
 /// The refusal of a number that won't go into `t`: Postgres's range words for the integer types it has (smallint, integer,
-/// bigint, NaN and the infinities too), 22003 for a decimal, and Arrow's words, as 22003, for an integer Postgres has no
+/// bigint, NaN and the infinities too), 22003 for a decimal, and `arrows`, as 22003, for an integer Postgres has no
 /// type for (Int8, the unsigned ones). Any other target keeps Arrow's error.
 pub(crate) fn number_refusal(t: &DataType, e: ArrowError) -> DataFusionError {
     match t {
@@ -274,7 +277,7 @@ pub(crate) fn number_refusal(t: &DataType, e: ArrowError) -> DataFusionError {
         DataType::Int32 => external("integer out of range", "22003"),
         DataType::Int64 => external("bigint out of range", "22003"),
         t if t.is_decimal() => external("numeric field overflow", "22003"),
-        t if t.is_integer() => external(e.to_string(), "22003"),
+        t if t.is_integer() => external(arrows(e), "22003"),
         _ => e.into(),
     }
 }
@@ -779,6 +782,9 @@ fn postgres_float(a: &dyn Array, text: String) -> String {
     }
 }
 
+/// The spaces that array text may have around its items, ASCII's: any other space is the item's own.
+const SPACE: [char; 6] = [' ', '\t', '\n', '\r', '\x0B', '\x0C'];
+
 /// Does an item's text read back the same as a bare word in Postgres's array text: it is not empty, not NULL (any case), and
 /// holds no quote, backslash, brace, comma or ASCII white space (a vertical tab too).
 pub(crate) fn array_bare(t: &[u8]) -> bool {
@@ -830,16 +836,16 @@ fn quoted(t: &str, s: &mut String) {
 /// for now.
 pub fn list_literal(s: &str) -> anyhow::Result<Vec<Option<String>>> {
     let malformed = || crate::codes::coded("22P02", format!("malformed array literal: \"{s}\""));
-    let t = s.trim();
+    let t = s.trim_matches(SPACE);
     let bracketed = t.strip_prefix('[').and_then(|b| b.strip_suffix(']'));
     let body = t.strip_prefix('{').and_then(|b| b.strip_suffix('}')).or(bracketed).ok_or_else(malformed)?;
-    let mut rest = body.trim_start();
+    let mut rest = body.trim_start_matches(SPACE);
     let mut items = Vec::new();
     if rest.is_empty() {
         return Ok(items);
     }
     loop {
-        if rest.starts_with('{') || rest.starts_with('[') {
+        if rest.starts_with('{') || (bracketed.is_some() && rest.starts_with('[')) {
             return Err(crate::codes::coded("0A000", format!("nested array literals are not supported yet: \"{s}\"; write it as ARRAY[ARRAY[…], ARRAY[…]]")));
         }
         let (item, after) = match rest.chars().next() {
@@ -848,11 +854,11 @@ pub fn list_literal(s: &str) -> anyhow::Result<Vec<Option<String>>> {
             _ => bare_item(rest),
         }.ok_or_else(malformed)?;
         items.push(item);
-        let after = after.trim_start();
+        let after = after.trim_start_matches(SPACE);
         if after.is_empty() {
             return Ok(items);
         }
-        rest = after.strip_prefix(',').ok_or_else(malformed)?.trim_start();
+        rest = after.strip_prefix(',').ok_or_else(malformed)?.trim_start_matches(SPACE);
     }
 }
 
@@ -887,7 +893,7 @@ fn bare_item(s: &str) -> Option<(Option<String>, &str)> {
             _ => {}
         }
     }
-    let raw = s[..end].trim();
+    let raw = s[..end].trim_matches(SPACE);
     if raw.is_empty() {
         return None;
     }
@@ -1004,7 +1010,7 @@ impl Looks for TextCasts {
     /// Whether an expression casts to text, or is a cast an extension's reader takes. Its look, and the rule's skip, ask it of each
     /// expression.
     fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
-        to_text(e) || joins(e) || to_list(e) || self.0.iter().any(|r| (r.takes)(e))
+        to_text(e) || joins(e) || to_list(e) || is_cast_to_type(e) || self.0.iter().any(|r| (r.takes)(e))
     }
 }
 
@@ -1027,7 +1033,7 @@ impl AnalyzerRule for TextCasts {
             let schema = plan_schema(&plan)?;
             let compares = matches!(plan, LogicalPlan::Filter(_) | LogicalPlan::Join(_));
             let read = crate::optimize::named_exprs(plan, &mut |e| {
-                crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(as_deep(e, &schema)?.transform_data(|e| leafed(e, &schema, compares))?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
+                crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(typed(e, &schema)?.transform_data(|e| as_deep(e, &schema))?.transform_data(|e| leafed(e, &schema, compares))?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
             })?;
             if read.transformed { read.map_data(reschema) } else { Ok(read) }
         })
@@ -1311,7 +1317,8 @@ pub(crate) fn instead(from: &DataType, to: &DataType) -> &'static str {
 fn taken(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if let Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) = &e {
         let to = field.data_type();
-        if let Some(from) = expr.get_type(schema).ok().filter(|from| apart(from, to)) {
+        // (`day + 7`, planned as the sum of two whole numbers: the planner's own casts, whose field it names `days`)
+        if let Some(from) = expr.get_type(schema).ok().filter(|from| field.name() != "days" && apart(from, to)) {
             return Err(crate::codes::refused("42846", format!("cannot cast type {} to {}: {}", crate::type_names::name(&from), crate::type_names::name(to), instead(&from, to))));
         }
     }
@@ -1342,6 +1349,21 @@ fn called(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         }
         e => Transformed::no(e),
     })
+}
+
+/// Is `e` a call `cast_to_type(x, y)`, or `try_cast_to_type(x, y)`?
+fn is_cast_to_type(e: &Expr) -> bool { matches!(e, Expr::ScalarFunction(f) if f.args.len() == 2 && matches!(f.func.name(), "cast_to_type" | "try_cast_to_type")) }
+
+/// `cast_to_type(x, y)`, `x` as `y`'s type, as the cast it stands for, so that it rounds and reads its value as any cast does
+/// (DuckDB's too: `cast_to_type(1.5::DOUBLE, 5)` is 2). The simplifier would make it one past the rules that say how a cast does.
+fn typed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let Expr::ScalarFunction(mut f) = e else { return Ok(Transformed::no(e)) };
+    let tries = f.func.name() == "try_cast_to_type";
+    if f.args.len() != 2 || !(tries || f.func.name() == "cast_to_type") {
+        return Ok(Transformed::no(Expr::ScalarFunction(f)));
+    }
+    let (t, x) = (f.args[1].get_type(schema)?, Box::new(f.args.swap_remove(0)));
+    Ok(Transformed::yes(if tries { Expr::TryCast(TryCast::new(x, t)) } else { Expr::Cast(Cast::new(x, t)) }))
 }
 
 /// Is `e` a cast to text?
@@ -1608,7 +1630,7 @@ mod tests {
         let s: ArrayRef = Arc::new(StringArray::from(vec!["7"]));
         assert_eq!(into(&s, &DataType::Int64).unwrap().as_primitive::<Int64Type>().values().to_vec(), vec![7]);
         let big: ArrayRef = Arc::new(Int64Array::from(vec![300]));
-        assert!(refusal(&big, &DataType::Int8).1.contains("Can't cast value 300 to type Int8"));
+        assert!(refusal(&big, &DataType::Int8).1.contains("value 300 is out of range for type tinyint"));
     }
 
     /// The SQLSTATE and words of a refused cast, as a door gets them.
@@ -1671,7 +1693,7 @@ mod tests {
         assert_eq!(refusal(&word, &DataType::Date32), ("22P02", "invalid input syntax for type date: \"abc\"".to_string()));
         let at = DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None);
         assert_eq!(refusal(&word, &at), ("22P02", "invalid input syntax for type timestamp: \"abc\"".to_string()));
-        assert_eq!(refusal(&word, &DataType::Int8).0, "22P02", "a type with no name here keeps Arrow's words");
+        assert_eq!(refusal(&word, &DataType::Int8), ("22P02", format!("invalid input syntax for type tinyint: \"{}\"", word.as_string::<i32>().value(0))), "a type of DuckDB's");
     }
 
     /// A number that won't go into an integer type is 22003 with Postgres's range words (NaN and the infinities too);
@@ -1690,7 +1712,7 @@ mod tests {
         assert_eq!(refusal(&small, &DataType::Int16), ("22003", "smallint out of range".to_string()));
         assert_eq!(refusal(&int, &DataType::Decimal128(3, 1)), ("22003", "numeric field overflow".to_string()));
         assert_eq!(refusal(&int, &DataType::UInt8).0, "22003");
-        assert!(refusal(&int, &DataType::UInt8).1.contains("Can't cast value 99999999999 to type UInt8"));
+        assert!(refusal(&int, &DataType::UInt8).1.contains("value 99999999999 is out of range for type utinyint"));
     }
 
     /// Pondra's SQL rounds a cast's fraction and Spark SQL's casts cut it, as they arrive: casts of `pondra_truncate`
@@ -1702,7 +1724,8 @@ mod tests {
         spark.sql("SET datafusion.sql_parser.dialect = 'spark'").await.unwrap().collect().await.unwrap();
         let pondra = "SELECT CAST(2.7 AS INT), CAST(-2.7 AS BIGINT), CAST(2.5 AS INT)";
         let cut = "SELECT CAST(pondra_truncate(2.7) AS INT), CAST(pondra_truncate(-2.7) AS BIGINT), CAST(pondra_truncate(2.5) AS INT)";
-        for (ctx, sql, want) in [(&plain, pondra, ["3", "-3", "3"]), (&spark, pondra, ["3", "-3", "3"]), (&plain, cut, ["2", "-2", "2"])] {
+        let typed = "SELECT cast_to_type(1.5::DOUBLE, 5), cast_to_type(2.5::DOUBLE, 5), try_cast_to_type('x', 5)";
+        for (ctx, sql, want) in [(&plain, pondra, ["3", "-3", "3"]), (&spark, pondra, ["3", "-3", "3"]), (&plain, cut, ["2", "-2", "2"]), (&plain, typed, ["2", "2", ""])] {
             let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
             let got: Vec<String> = (0..3).map(|i| array_value_to_string(batches[0].column(i), 0).unwrap()).collect();
             assert_eq!(got, want, "{sql}");
@@ -1722,6 +1745,7 @@ mod tests {
             ("SELECT CAST(TIMESTAMP '2024-01-02 03:04:05.123456' AS VARCHAR)", "2024-01-02 03:04:05.123456"),
             ("SELECT CAST(CAST('2024-01-02 03:04:05.123456789' AS TIMESTAMP(9)) AS VARCHAR)", "2024-01-02 03:04:05.123456789"),
             ("SELECT CAST(arrow_cast(TIMESTAMP '2024-01-02 03:04:05.120', 'Timestamp(Millisecond, None)') AS VARCHAR)", "2024-01-02 03:04:05.12"),
+            ("SELECT cast_to_type(TIMESTAMP '2024-01-02 03:04:05.120', 'x')", "2024-01-02 03:04:05.12"),
             ("SELECT CAST(TIME '03:04:05.5' AS VARCHAR)", "03:04:05.5"),
             ("SELECT CAST(CAST('2024-01-02 03:04:05.5+00' AS TIMESTAMPTZ) AS VARCHAR)", "2024-01-02 03:04:05.5+00"),
             ("SELECT CAST(arrow_cast(CAST('2024-01-02 03:04:05.5+00' AS TIMESTAMPTZ), 'Timestamp(Microsecond, Some(\"+05:30\"))') AS VARCHAR)", "2024-01-02 08:34:05.5+05:30"), // (the instant at +00, written at +05:30)
@@ -1838,6 +1862,23 @@ mod tests {
             let c = batches[0].column(0);
             let got = if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() };
             assert_eq!(got, answer, "{sql}");
+        }
+    }
+
+    /// A text put in array text is read back as it was, whatever it begins with and whatever spaces it has.
+    #[test]
+    fn a_text_comes_back_from_array_text() {
+        let items = ["a", "[draft] one", "[", "a[1]", "\u{a0}b\u{a0}", "\u{3000}c", " d ", "{e}", "null", "", "f,\"g\\", "h\u{85}"];
+        let mut text = String::from("{");
+        for item in items {
+            array_quoted(item, &mut text);
+            text.push(',');
+        }
+        text.push_str(" NULL , bare }");
+        let want: Vec<_> = items.iter().map(|i| Some(i.to_string())).chain([None, Some("bare".into())]).collect();
+        assert_eq!(list_literal(&text).unwrap(), want, "{text}");
+        for nested in ["{{1},{2}}", "[[1], [2]]", "[{1}]"] {
+            assert_eq!(crate::codes::of(&list_literal(nested).unwrap_err()), "0A000", "{nested}");
         }
     }
 

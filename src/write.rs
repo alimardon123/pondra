@@ -177,7 +177,7 @@ pub(crate) async fn entry_for(lake: &Lake, name: &str, spec: &str, dropped: bool
     if !deferrable(spec)? {
         return Ok(None);
     }
-    let name = new_table(lake, name).await?;
+    let name = new_table(lake, name, None).await?;
     if !dropped && lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some() {
         return Err(already(&name)); // (before `table_def`, which would take it as the same definition sent again)
     }
@@ -199,11 +199,12 @@ fn table_def_as<'a>(lake: &'a Lake, name: &'a str, spec: &'a str, defer: bool, d
 
 /// `table_def_as`'s body, as its box polls it.
 async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dropped: bool) -> Result<Def> {
-    let name = &new_table(lake, name).await?; // (its schema exists; `public.t` is `t`; a staged name is checked by its table)
+    let parsed: TableSpec = crate::codes::body(spec.as_bytes(), r#"[["id", "Int64"], …] or {"columns": [["id", "Int64"], …], "key": ["id"]}"#)?;
+    let job = match &parsed { TableSpec::Full { made_by, .. } => made_by.as_deref(), TableSpec::Columns(_) => None };
+    let name = &new_table(lake, name, job).await?; // (its schema exists; `public.t` is `t`; a staged name is checked by its table)
     let owner = crate::sys::staged_for(name.as_str()).unwrap_or(name.as_str()); // (a staged table takes its folder and sequences' names from the table it replaces)
     ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(name)).await?.is_none(), "{name} is a view");
     let mut kept: (Vec<(String, Vec<u8>)>, Vec<String>) = Default::default(); // (what reads it by position, kept reading it as it did: `shown_as_stored`)
-    let parsed: TableSpec = crate::codes::body(spec.as_bytes(), r#"[["id", "Int64"], …] or {"columns": [["id", "Int64"], …], "key": ["id"]}"#)?;
     // (a CREATE sent again, whose first try made the table: its answer says so, `ctas`)
     let made_before = |m: &TableMeta| Def::Made(j!({"table": name, "publish": m.publish, "duplicate": true}));
     if let TableSpec::Full { table_format: Some(f), .. } = &parsed {
@@ -316,7 +317,12 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             let mut own = TableMeta::made(crate::store::Made { columns: columns.clone(), enums: enums.clone(), sql_types: sql_types.clone(), ..Default::default() });
             (own.key, own.constraints, own.ttl, own.merge) = (key.clone(), constraints.clone(), ttl.clone(), merge.clone());
             for c in constraints.iter_mut() {
+                if c.name.is_empty() {
+                    crate::constraints::unique_named(lake, owner, &own, c, false, &Default::default()).await?; // (one of a table it is LIKE: `Carried::unique`)
+                    own.constraints.push(c.clone());
+                }
                 crate::constraints::link_to(lake, owner, &own, c).await.map_err(definition)?;
+                crate::over::planned(&own, c).map_err(definition)?; // (a table made again with a column of another type)
                 c.held.unproven = false; // (a new table's rows all meet it: nothing is NOT VALID in a CREATE)
                 // (a transaction's table names itself by its hidden name, so its link follows each name it is given: `ddl::follow`)
                 if let Some((parent, _)) = c.references.as_mut().filter(|(p, _)| p == owner && c.on.is_some() && crate::sys::staged_in_txn(name, made_by.as_deref())) {
@@ -326,6 +332,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             if constraints.iter().any(|c| c.on.is_some()) {
                 crate::constraints::links_format(lake, constraints.iter().any(|c| c.is_held_link())).await?; // (an older node would write past them)
             }
+            crate::over::format(lake, &constraints).await?;
             // (a renamed table may still have this name's folder; a staged table's folder is its table's name, unless taken)
             // (a staged table replacing a live one takes that table's folder: its new files go beside the old one's (uuid
             // names), so the published copies stay where other engines read them)
@@ -396,6 +403,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             if rettl && m.kept_for.is_some() {
                 return Err(crate::codes::coded("0A000", format!("{name}: a TTL takes rows away without asking who names them, and a FOREIGN KEY that Pondra enforces names this table: DELETE FROM {name} the old rows, or make the key NOT ENFORCED")));
             }
+            let timed = if rettl { crate::views::given_a_ttl(lake, name, &m).await? } else { vec![] };
             let reprop = properties.as_ref().is_some_and(|p| *p != m.properties);
             let reretain = retention.is_some() && retention != m.retention_secs;
             let renamed = !key_name.is_empty() && !m.key.is_empty() && key_name != m.key_name; // (CREATE OR ALTER TABLE gives its key a name)
@@ -426,6 +434,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
                 kept = (puts, readers);
             }
             kept.0.append(&mut companion);
+            kept.0.extend(timed);
             let stored = |c: &String| m.stored(c).unwrap_or(c).to_string();
             let cluster = cluster.map(|c| c.iter().map(stored).collect());
             let ttl = ttl.map(|(c, s)| (stored(&c), s));
@@ -680,7 +689,7 @@ pub enum Stmt {
     Truncate(Vec<String>, Emptied),                      // TRUNCATE a, b, … [RESTART IDENTITY] [CASCADE]: each one's every row, as its DELETE (`truncate_each`)
     AddColumn(String, String, String, bool, Option<crate::ddl::Place>), // table, column, SQL type, IF NOT EXISTS, FIRST | AFTER b
     SetOptions(String, Vec<(String, String)>, bool),     // table, ALTER TABLE … SET (publish = 'delta', cluster_by = 'user', ttl = 'ts:3600'); the bool: TBLPROPERTIES (a key that isn't Pondra's is another engine's, kept)
-    AddKey(String, Vec<String>, String),                  // table, ALTER TABLE … ADD [CONSTRAINT n] PRIMARY KEY (its columns), n (empty: none given): made again as a keyed table (`replace::add_key`)
+    AddKey(String, Vec<String>, String, Option<crate::replace::Lost>), // table, ALTER TABLE … ADD [CONSTRAINT n] PRIMARY KEY (its columns), n (empty: none given), and the constraint dropped with it (`DROP CONSTRAINT m, ADD …`; no column: the table's own key, dropped alone): made again so (`replace::add_key`)
     AddFilled(String, Box<crate::ddl::Filled>, Option<crate::seq::Identity>, bool), // table, ADD COLUMN with a value for the rows there: NOT NULL, a DEFAULT, or an identity; IF NOT EXISTS (`replace::add_filled`)
     Retype(String, Box<crate::ddl::Retyped>),            // table, ALTER COLUMN … TYPE [USING expr] whose rows are written again (`replace::retyped`); the entry alone is `Ddl`, `entry_alone`
     Ddl(Vec<crate::ddl::Ddl>),                            // schemas, views, drops: the leader's (`ddl.rs`)
@@ -764,14 +773,17 @@ impl Stmt {
         }
     }
 
-    /// The table an INSERT, UPDATE, DELETE, MERGE or CREATE TABLE … AS writes (as the statement names it), and whether it
-    /// is only written (an INSERT's, a CREATE's: not read too). None for any other statement.
-    pub(crate) fn wrote(&self) -> Option<(String, bool)> {
-        match self {
-            Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Create(_) | Stmt::Define(..) => Some((self.table(), true)),
-            Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) => Some((self.table(), false)),
-            _ => None,
-        }
+    /// The tables the statement writes, changes or drops, as it names them, and whether it only does that: an UPDATE, a DELETE and a
+    /// MERGE read theirs too. None where it does so to no table (a view's statement, a function's).
+    pub(crate) fn wrote(&self) -> Option<(Vec<String>, bool)> {
+        let tables = match self {
+            Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Create(_) | Stmt::Define(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) | Stmt::CopyInto(..) => vec![self.table()],
+            Stmt::AddColumn(..) | Stmt::AddFilled(..) | Stmt::AddKey(..) | Stmt::Retype(..) | Stmt::SetOptions(..) => vec![self.table()],
+            Stmt::Truncate(tables, _) => tables.clone(),
+            Stmt::Ddl(all) => all.iter().flat_map(crate::ddl::Ddl::tables).collect(),
+            Stmt::CopyTo(..) | Stmt::Theirs | Stmt::UndropFile(_) | Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) | Stmt::Invalid(_) | Stmt::Refused(..) => vec![],
+        };
+        (!tables.is_empty()).then(|| (tables, !matches!(self, Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_))))
     }
 
     /// An UPDATE, DELETE, MERGE or checked INSERT as SQL again, for the leader to carry out (`change.rs`).
@@ -795,7 +807,7 @@ impl Stmt {
         match self {
             Stmt::Insert(_, q) => Stmt::Insert(table, q),
             Stmt::InsertInto(_, c, q) => Stmt::InsertInto(table, c, q),
-            Stmt::AddKey(_, key, named) => Stmt::AddKey(table, key, named),
+            Stmt::AddKey(_, key, named, gone) => Stmt::AddKey(table, key, named, gone),
             Stmt::AddFilled(_, f, identity, i) => Stmt::AddFilled(table, f, identity, i),
             Stmt::Retype(_, r) => Stmt::Retype(table, r),
             Stmt::Update(_, set, w) => Stmt::Update(table, set, w),
@@ -1007,7 +1019,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Ok(Some(Listed::Text(rest, expect, links))) => {
             return Some(match parse(&rest) {
                 Some(Stmt::Create(mut c)) => {
-                    crate::rules::create::carry(&mut c, &expect, &links);
+                    crate::rules::create::carry(&mut c, &crate::rules::create::Carried { expect, links, ..Default::default() });
                     Stmt::Create(c)
                 }
                 // (ALTER TABLE … ADD … FOREIGN KEY … ON VIOLATION …: the one constraint the change adds, told what it does)
@@ -1193,13 +1205,14 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             [ast::AlterTableOperation::SwapWith { table_name }] => Stmt::Ddl(vec![Ddl::Swap { name: object(&a.name), with: object(table_name) }]),
             // Snowflake's and Databricks' `ALTER TABLE t CLUSTER BY (a, b)`: `SET (cluster_by = 'a, b')`.
             [ast::AlterTableOperation::ClusterBy { exprs }] => Stmt::SetOptions(object(&a.name), vec![("cluster_by".into(), crate::text::list_of(&exprs.iter().flat_map(cluster_names).collect::<Vec<_>>()))], false),
-            // (an enforced PRIMARY KEY is how a table keeps its rows: the table is made again under it, `replace::add_key`)
-            [ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. }] if !crate::constraints::informational(&p.characteristics) => {
+            // (an enforced PRIMARY KEY is how a table keeps its rows: the table is made again under it, `replace::add_key`, without the
+            // constraint dropped beside it, `routines::alter_steps`)
+            [gone @ .., ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. }] if key_added(gone, p).is_some() => {
                 if let Err(e) = crate::rules::create::deferred(&p.characteristics) {
                     return Some(Stmt::of_error(&e, format!("{e:#}")));
                 }
                 match p.columns.iter().map(|i| match &i.column.expr { ast::Expr::Identifier(c) => Some(ident(c)), _ => None }).collect::<Option<Vec<_>>>() {
-                    Some(key) if !key.is_empty() => Stmt::AddKey(object(&a.name), key, p.name.as_ref().map(ident).unwrap_or_default()),
+                    Some(key) if !key.is_empty() => Stmt::AddKey(object(&a.name), key, p.name.as_ref().map(ident).unwrap_or_default(), key_added(gone, p).flatten()),
                     _ => Stmt::Invalid("ADD PRIMARY KEY: a key is on columns, named".into()),
                 }
             }
@@ -1326,6 +1339,41 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     })
 }
 
+/// Is an ALTER TABLE's action, with `beside` before it, the ADD of an enforced PRIMARY KEY `p` alone, or beside the DROP of the constraint
+/// it takes the place of? Then that one's name, if there is one. None: another statement (one said NOT ENFORCED is a fact, a constraint's
+/// own ADD). Asked too where an ALTER's actions are taken apart, which leaves these two together (`routines::alter_steps`).
+pub(crate) fn key_added(beside: &[ast::AlterTableOperation], p: &ast::PrimaryKeyConstraint) -> Option<Option<crate::replace::Lost>> {
+    if crate::constraints::informational(&p.characteristics) {
+        return None;
+    }
+    match beside {
+        [] => Some(None),
+        [ast::AlterTableOperation::DropConstraint { if_exists: false, name, drop_behavior }] => Some(Some(crate::replace::Lost { name: ident(name), cascade: *drop_behavior == Some(ast::DropBehavior::Cascade) })),
+        _ => None,
+    }
+}
+
+/// A DROP CONSTRAINT of the table's PRIMARY KEY, by which its rows are kept, is the table made again without one (`replace::add_key`, no
+/// column); of any other, and of a table this node doesn't see once it has read what its leader has (`seen_here`), the DDL it is.
+/// One sent again under the `job` that took the key off is that ALTER still, answered as a duplicate.
+async fn key_dropped(app: &crate::app::App, stmt: Stmt, job: Option<&str>) -> Result<Stmt> {
+    let Stmt::Ddl(ds) = &stmt else { return Ok(stmt) };
+    let [crate::ddl::Ddl::Constraint { table, change: crate::constraints::Change::Drop { name, cascade, .. } }] = &ds[..] else { return Ok(stmt) };
+    let (other, local) = crate::ddl::resolve(&app.lake, table).await?;
+    if other.is_some() {
+        return Ok(stmt);
+    }
+    let mut entry = crate::links::entry(&app.lake, &local).await?;
+    if !entry.as_ref().is_some_and(|m| crate::constraints::taken(&local, m, name)) {
+        seen_here(app).await; // (a node behind the leader: its table may be newer than this node has read)
+        entry = crate::links::entry(&app.lake, &local).await?;
+    }
+    Ok(match entry {
+        Some(m) if crate::constraints::is_key(&local, &m, name) || job.is_some_and(|j| crate::replace::made_again(&m, j)) => Stmt::AddKey(table.clone(), vec![], String::new(), Some(crate::replace::Lost { name: name.clone(), cascade: *cascade })),
+        _ => stmt,
+    })
+}
+
 /// An ALTER COLUMN … TYPE that the rows read as already (`ddl::reads_as`), and whose USING, if it has one, is the column itself or
 /// its cast to the type and changes no value (`ddl::narrowed` none), is the entry's change alone: `Ddl::AlterColumn` with
 /// `Change::Type`, as a widening has always been. Any other stays `Stmt::Retype`, whose rows are written again
@@ -1425,7 +1473,7 @@ pub fn sql_type(t: &ast::DataType) -> String {
     use ast::DataType as T;
     match t {
         T::Binary(_) | T::Varbinary(_) | T::Blob(_) | T::Bytes(_) => "BYTEA".into(),
-        T::JSON | T::JSONB => "VARCHAR".into(),
+        T::JSON | T::JSONB | T::Uuid => "VARCHAR".into(),
         T::Custom(name, args) if args.is_empty() && name.to_string().eq_ignore_ascii_case("variant") => "VARCHAR".into(),
         t if crate::seq::serial_type(t).is_some() => crate::seq::serial_type(t).unwrap_or_default().into(), // (an identity column: `create_spec`)
         t => t.to_string(),
@@ -1515,8 +1563,7 @@ pub(crate) async fn liked(c: &ast::CreateTable, from: &Lake, scope: &crate::righ
     }
     ensure!(c.query.is_none(), crate::codes::coded("42601", format!("CREATE TABLE {} (LIKE …) AS …: a query gives a table its columns, or LIKE does, not both", c.name)));
     let mut out = ast::CreateTable { columns: vec![], like: None, ..c.clone() };
-    let (mut expect, links) = carried(c)?;
-    let own = expect.len();
+    let mut what = carried(c)?;
     let listed = c.columns.iter().map(|col| Ok((like(col)?, Some(col)))).collect::<Result<Vec<_>>>()?;
     for (table, col) in whole.map(|l| (Some((l.clone(), Taken::default())), None)).into_iter().chain(listed) {
         let (Some((table, taken)), _) = (table, col) else {
@@ -1524,19 +1571,18 @@ pub(crate) async fn liked(c: &ast::CreateTable, from: &Lake, scope: &crate::righ
             continue;
         };
         let (of, serials) = definition_of(from, &table, taken, scope).await?;
+        let mut its = carried(&of)?;
         if taken.constraints {
-            expect.append(&mut carried(&of)?.0);
+            what.expect.append(&mut its.expect);
+        }
+        if taken.indexes {
+            what.unique.append(&mut its.unique);
         }
         let (columns, constraints) = like_that(of, taken, &|c| crate::parsed::expression(&crate::table_record::identity_default(serials.get(c)?)).ok());
         out.columns.extend(columns);
         out.constraints.extend(constraints);
     }
-    if expect.len() > own {
-        if let ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o) = &mut out.table_options {
-            o.retain(|o| !matches!(o, ast::SqlOption::KeyValue { key, .. } if key.value == crate::rules::create::CARRIED));
-        }
-        carry(&mut out, &expect, &links);
-    }
+    carry(&mut out, &what);
     Ok(Some(out))
 }
 
@@ -1560,6 +1606,10 @@ async fn definition_of(from: &Lake, table: &ast::ObjectName, taken: crate::rules
                 return Err(crate::codes::coded("0A000", format!("LIKE {name} INCLUDING INDEXES: {name} adds up the rows of a key as they come; use SHOW CREATE TABLE {name}, or EXCLUDING INDEXES")));
             }
             let mut c = read(&crate::objects::table_sql("t", &m))?;
+            // (a UNIQUE over expressions, or for some rows, has no words in a CREATE TABLE: carried)
+            let mut what = crate::rules::create::carried(&c)?;
+            what.unique = m.logical_ref().constraints.iter().filter(|k| k.over.is_some()).map(|k| crate::constraints::Constraint { name: String::new(), id: String::new(), ..k.clone() }).collect();
+            crate::rules::create::carry(&mut c, &what);
             let live = || m.list().columns.iter().filter(|c| !c.dropped);
             if other.is_none() {
                 return Ok((c, live().filter_map(|c| Some((c.name.clone(), c.identity.as_ref().filter(|i| i.serial)?.sequence.clone()))).collect()));
@@ -1876,10 +1926,13 @@ pub async fn drop_now(app: &crate::app::App, name: &str, purge: bool, by: &str) 
 
 /// DDL carried out at once, as `drop_now` carries out a DROP TABLE: a transaction's ALTER that must land before a statement
 /// that runs at once (`txn::made_at_once`), or the node's own work (`agent`): `pondra`'s, here or at the leader (`auth::NODE_USER`).
-pub async fn ddl_now(app: &crate::app::App, d: crate::ddl::Ddl) -> Result<Value> {
+pub async fn ddl_now(app: &crate::app::App, d: crate::ddl::Ddl) -> Result<Value> { ddl_asked(app, d, crate::auth::NODE_USER).await }
+
+/// `ddl_now`, for user `by`'s own statement (`Principal::user`), kept until now.
+pub(crate) async fn ddl_asked(app: &crate::app::App, d: crate::ddl::Ddl, by: &str) -> Result<Value> {
     match &app.seq {
-        None => post(&app.lake.node, &app.members.leader().addr, &ddl_for(&app.lake, d, None, Some(crate::auth::NODE_USER)).await).await,
-        Some(seq) => handle(&app.lake, seq, &app.lock, Request::Ddl(d, None, None)).await, // (as the leader takes a follower's)
+        None => post(&app.lake.node, &app.members.leader().addr, &ddl_for(&app.lake, d, None, Some(by)).await).await,
+        Some(seq) => handle(&app.lake, seq, &app.lock, Request::Ddl(d, None, Some(by.into()))).await, // (as the leader takes a follower's)
     }
 }
 
@@ -2464,7 +2517,7 @@ async fn held_together(app: &crate::app::App, stmt: &Stmt, by: &crate::auth::Pri
                 ds if ds.iter().any(|d| matches!(d, Ddl::DropTable { made_by: Some(_), .. })) => None, // (a CREATE TABLE … AS's own, after it failed: `Undo`)
                 [Ddl::AlterColumn { table, .. }] | [Ddl::RenameTable { name: table, .. }] => Some(alter_held(lake, table).await?),
                 [_] => Some(true),
-                ds => Some(ds.iter().all(|d| matches!(d, Ddl::DropTable { .. }))),
+                ds => Some(ds.iter().all(|d| matches!(d, Ddl::DropTable { .. })) || ds.iter().all(|d| matches!(d, Ddl::DropView { .. }))), // (all of it or none)
             });
         }
         _ => return Ok(Some(false)),
@@ -2738,7 +2791,7 @@ fn values_of(q: &mut ast::Query) -> Option<(&mut ast::Values, Option<Vec<String>
         ast::SetExpr::Values(v) => Some((v, None)),
         ast::SetExpr::Select(s) => {
             let [ast::TableWithJoins { relation: ast::TableFactor::Derived { subquery, alias: Some(alias), .. }, joins }] = s.from.as_mut_slice() else { return None };
-            if !joins.is_empty() || alias.name.value != "__pondra_v" {
+            if !joins.is_empty() || alias.name.value != crate::rules::rows::LISTED {
                 return None;
             }
             let ast::SetExpr::Values(v) = subquery.body.as_mut() else { return None };
@@ -3262,9 +3315,9 @@ impl<'a> Load<'a> {
                 (columns, df.select(picks)?, Some((m.rules()?, names)))
             }
             None => {
-                // (a new table takes the types the query gives as it runs, as `create_spec` does, its text as plain Utf8)
+                // (a new table takes the types the query gives as it runs, as `create_spec` does)
                 let fields = crate::zones::kept(crate::query::run_schema(ctx, df.logical_plan())?.fields().to_vec(), zone_of(ctx).as_deref());
-                let target: Vec<(String, DataType)> = fields.iter().map(|f| (f.name().clone(), if *f.data_type() == DataType::Utf8View { DataType::Utf8 } else { f.data_type().clone() })).collect();
+                let target: Vec<(String, DataType)> = fields.iter().map(|f| (f.name().clone(), crate::answer::stored(f.data_type()))).collect();
                 let picks = given.iter().zip(&target).map(|(c, (n, t))| cast_to(Expr::Column(c.clone()), t.clone()).alias(n)).collect::<Vec<_>>();
                 (target.iter().map(|(n, t)| (n.clone(), t.to_string())).collect(), df.select(picks)?, None)
             }
@@ -3386,7 +3439,7 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
     let new = match made {
         Some(made) => {
             // (its rows were written while the lock wasn't held: nothing took the name, its schema or its folder meanwhile)
-            if new_table(lake, &f.table).await? != f.table || entry.is_some() {
+            if new_table(lake, &f.table, made.made_by.as_deref()).await? != f.table || entry.is_some() {
                 return Err(already(&f.table));
             }
             ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&f.table)).await?.is_none(), crate::codes::coded("42809", format!("{} is a view", f.table)));
@@ -3588,10 +3641,15 @@ async fn new_folder(lake: &Lake, name: &str) -> Result<Option<String>> {
     Ok(crate::ddl::free_folder(lake, owner).await?.or_else(|| (owner != name).then(|| owner.to_string())))
 }
 
-/// A name a CREATE TABLE is made under: `ddl::new_name`'s, and a staged name's (`sys::staged`, which only a replace makes),
-/// checked by the table it is for.
-async fn new_table(lake: &Lake, name: &str) -> Result<String> {
+/// A name a CREATE TABLE is made under: `ddl::new_name`'s, and a staged name's (`sys::staged`), checked by the table it is for. One a
+/// transaction stages (`job`: `made_by`) may be in a schema of its own that nobody else has yet (`txn/drafted.rs`): its node found
+/// the schema, and its COMMIT asks for it again.
+async fn new_table(lake: &Lake, name: &str, job: Option<&str>) -> Result<String> {
     match crate::sys::staged_for(name) {
+        Some(table) if crate::sys::staged_in_txn(name, job) => {
+            crate::ddl::fine(table)?;
+            Ok(name.to_string())
+        }
         Some(table) => {
             crate::ddl::new_name(lake, table).await?;
             Ok(name.to_string())
@@ -3819,7 +3877,7 @@ async fn rewritten_on_node(app: &crate::app::App, stmt: &Stmt, job: &str, by: &c
     let mut undo = Undo(None);
     let mut armed = |staged: &str| undo.0 = Some((app.clone(), staged.to_string(), job.to_string(), by.clone()));
     let out = match stmt {
-        Stmt::AddKey(table, key, named) => Box::pin(crate::replace::add_key(&run, app, table, (key, named), job, &mut armed, by)).await,
+        Stmt::AddKey(table, key, named, gone) => Box::pin(crate::replace::add_key(&run, app, table, (key, named, gone.as_ref()), job, &mut armed, by)).await,
         Stmt::AddFilled(table, f, identity, if_not_exists) => Box::pin(crate::replace::add_filled(&run, app, table, f, identity.as_ref(), *if_not_exists, job, &mut armed, by)).await,
         Stmt::Retype(table, r) => Box::pin(crate::replace::retyped(&run, app, table, r, job, &mut armed, by)).await,
         _ => unreachable!("an ALTER that makes its table again"),
@@ -4432,7 +4490,7 @@ async fn started_again(app: &crate::app::App, out: &Value, counters: Vec<String>
 
 /// `stmt` with each time it keeps for others to read as the instant this session reads it at, as Postgres keeps a constant: one
 /// an ALTER … SET DEFAULT writes for a TIMESTAMPTZ column (as a CREATE TABLE's, `create_spec`), and those in a view's query, a
-/// CHECK, a grant's filter and a partial index's condition (`zones::Constants`). What keeps them, the leader or this transaction, isn't told the session's
+/// CHECK, a grant's filter, a partial index's condition and a UNIQUE's expressions (`zones::Constants`). What keeps them, the leader or this transaction, isn't told the session's
 /// zone, and who reads them is in another. (A routine's and a task's text is a program, read in the zone of whoever runs it.)
 async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal) -> Result<Stmt> {
     use crate::constraints::Change as Rule;
@@ -4453,7 +4511,17 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
     }
     let Stmt::Ddl(ds) = &mut stmt else { return Ok(stmt) };
     for d in ds {
-        let Some(zone) = crate::set::clock() else { break };
+        let zone = crate::set::clock();
+        if let Ddl::Constraint { table, change: Rule::Add(c, _) } = innermost(d) {
+            if c.over.is_none() {
+                continue;
+            }
+            let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue };
+            let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { continue };
+            unique_told(lake, &meta, c).await?;
+            continue;
+        }
+        let Some(zone) = zone else { break };
         match innermost(d) {
             Ddl::AlterColumn { table, column, change: Change::Default(Some(text)) } => {
                 let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue }; // (the ALTER says why)
@@ -4468,8 +4536,7 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
             | Ddl::Users(Right::Grant { on: On::Table(table), rows: Some(check), .. } | Right::Revoke { on: On::Table(table), rows: Some(check), .. }) => {
                 let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue };
                 let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { continue };
-                let columns = crate::answer::schema_of(meta.star().iter().map(|(c, t)| (c.as_str(), t.as_str())))?;
-                let columns = datafusion::common::DFSchema::try_from(columns.as_ref().clone())?;
+                let columns = columns_as_read(&meta)?;
                 if let Some(told) = Box::pin(condition_told(lake, &columns, check, &zone)).await {
                     *check = told;
                 }
@@ -4485,6 +4552,57 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
         }
     }
     Ok(stmt)
+}
+
+/// `c`, a UNIQUE over expressions of `meta`'s rows, with its times as the instants this session reads.
+async fn unique_told(lake: &Lake, meta: &TableMeta, c: &mut crate::table_record::Constraint) -> Result<()> {
+    let columns = columns_as_read(meta)?;
+    // (each in UTC's session too, under a name of its clock's that a plan reads as any other zone: a query of the table in another
+    // session says the same value, `zones::same_anywhere`)
+    let zone = crate::set::clock();
+    let zone = zone.as_deref().unwrap_or("Africa/Abidjan");
+    let mut told = BTreeMap::new();
+    for text in crate::over::texts(c) {
+        if let Some(t) = Box::pin(condition_told(lake, &columns, &text, zone)).await {
+            told.insert(text, t);
+        }
+    }
+    crate::over::said_by(c, &|text| told.get(text).cloned().unwrap_or_else(|| text.to_string()));
+    Ok(())
+}
+
+/// `stmt`, an upsert whose conflict is over expressions or some rows (`over::as_index`), with it said as its table's UNIQUE says it. None: any
+/// other statement. (Asked of a statement wherever it is parsed to be run: its text says what its client wrote.)
+pub(crate) fn target_told<'a>(lake: &'a Lake, stmt: &'a mut Stmt, scope: &'a crate::rights::Scope) -> Option<futures::future::BoxFuture<'a, Result<()>>> {
+    let Stmt::Merge(m) = stmt else { return None };
+    let table = m.target.clone();
+    let on = m.conflict_target()?;
+    let index = crate::over::as_index(on, &table)?;
+    Some(Box::pin(index_told(lake, on, table, index, scope)))
+}
+
+/// `on`, the target that asks for `index` of `table`: read by the passes that read a CREATE UNIQUE INDEX, its times this session's, and found
+/// by what it means (`over::meant`).
+async fn index_told(lake: &Lake, on: &mut Vec<String>, table: String, index: String, scope: &crate::rights::Scope) -> Result<()> {
+    let (other, name) = crate::ddl::resolve(lake, &table).await?;
+    let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { return Ok(()) }; // (none: its run says)
+    if crate::over::matched(on, &meta.logical_ref(), &table).is_ok() {
+        return Ok(());
+    }
+    let index = crate::front::expand(&crate::host::Asking::of(lake, scope), &crate::grouping::text(&index), &std::collections::HashMap::new()).await?;
+    if let Some(Stmt::Ddl(mut ds)) = parse(&index) {
+        if let Some(crate::ddl::Ddl::Constraint { change: crate::constraints::Change::Add(c, _), .. }) = ds.first_mut() {
+            unique_told(lake, &meta, c).await?;
+            *on = crate::over::meant(&meta.logical_ref(), c)?;
+        }
+    }
+    Ok(())
+}
+
+/// The columns of a table's entry as a condition over its rows reads them.
+fn columns_as_read(meta: &TableMeta) -> Result<datafusion::common::DFSchema> {
+    let columns = crate::answer::schema_of(meta.star().iter().map(|(c, t)| (c.as_str(), t.as_str())))?;
+    Ok(datafusion::common::DFSchema::try_from(columns.as_ref().clone())?)
 }
 
 /// `condition` (a CHECK's, a grant's filter) over a table's `columns`, its times as the instants a session in `zone` reads
@@ -4615,8 +4733,12 @@ async fn schema_there(lake: &Lake, name: &str) -> Result<bool> {
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let Some(stmt) = in_schemas_there(app, stmt).await? else { return Ok(j!({"exists": false})) };
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
-    let stmt = constants_told(&app.lake, stmt, by).await?;
+    let mut stmt = constants_told(&app.lake, stmt, by).await?;
+    if let Some(told) = target_told(&app.lake, &mut stmt, &by.scope) {
+        told.await?;
+    }
     let stmt = entry_alone(app, stmt, job.as_deref()).await?; // (an ALTER of a type the entry carries alone is a DDL, kept by a transaction as one)
+    let stmt = key_dropped(app, stmt, job.as_deref()).await?;
     // DDL in an open transaction runs at once, as a commit of its own (ADR-067 §7); the notice follows its success. A
     // CREATE TABLE … AS's steps run at once too (`at_once`), so they are not kept.
     // (a CREATE TABLE in a transaction, and the DROP TABLE of one it made: the transaction's own until COMMIT)
@@ -5066,10 +5188,16 @@ async fn by_leader_body(app: &crate::app::App, stmt: Stmt, sql: String, job: Str
     let waits = !crate::txn::open() && crate::txn::leader_needed(app).is_ok();
     match WAITS.scope(waits, at_its_leader(app, stmt, &sql, &job, files, by)).await {
         Err(e) if waits && crate::codes::of(&e) == "55P03" => {
-            let again = || parse(&sql).context("not a write");
-            match Box::pin(crate::txn::narrow(crate::txn::placed(app, &again()?, Some(job.clone()), files, by))).await {
+            let again = async || {
+                let mut stmt = parse(&sql).context("not a write")?;
+                if let Some(told) = target_told(&app.lake, &mut stmt, &by.scope) {
+                    told.await?;
+                }
+                anyhow::Ok(stmt)
+            };
+            match Box::pin(crate::txn::narrow(crate::txn::placed(app, &again().await?, Some(job.clone()), files, by))).await {
                 // (or one that a transaction can't hold: its rows pass what one keeps in memory. Nothing of it was written)
-                Err(e) if e.is::<crate::locks::Wide>() || matches!(crate::codes::of(&e), "0A000" | "53200") => at_its_leader(app, again()?, &sql, &job, files, by).await,
+                Err(e) if e.is::<crate::locks::Wide>() || matches!(crate::codes::of(&e), "0A000" | "53200") => at_its_leader(app, again().await?, &sql, &job, files, by).await,
                 out => out,
             }
         }
@@ -5535,8 +5663,18 @@ impl Request {
     }
 }
 
+/// Whose rights the leader carries out what a node sent it with: the node's own, for user `name` where it says whose statement it is
+/// (the node they asked has checked theirs).
+pub(crate) fn asker(name: Option<String>) -> crate::auth::Principal {
+    let node = crate::auth::Principal::node();
+    match name {
+        Some(name) => node.for_user(name),
+        None => node,
+    }
+}
+
 /// Leader: record one request (from the inbox, or a `pondra sql` leading for a moment). What it plans is the node's own
-/// (`Principal::node()`): a guest's request through the inbox, which its own node planned for its asker, or the program's.
+/// (`asker`): a guest's request through the inbox, which its own node planned for its asker, or the program's.
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
 pub fn handle<'a>(lake: &'a Lake, seq: &'a Sequencer, lock: &'a crate::lake_lock::LakeLock, req: Request) -> futures::future::BoxFuture<'a, Result<Value>> {
     Box::pin(handle_body(lake, seq, lock, req))
@@ -5544,7 +5682,7 @@ pub fn handle<'a>(lake: &'a Lake, seq: &'a Sequencer, lock: &'a crate::lake_lock
 
 /// `handle`'s body, as its box polls it.
 async fn handle_body(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLock, req: Request) -> Result<Value> {
-    let by = &crate::auth::Principal::node();
+    let by = &asker(None);
     if crate::backup::frozen(lake) && !crate::backup::allowed(&req) {
         return Err(crate::backup::refused(Some(&lake.url))); // (a backup takes its runs and its clones' pins: ADR-070)
     }
@@ -5560,10 +5698,7 @@ async fn handle_body(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::Lake
         }
         Request::Ddl(d, job, asked) => {
             // (whose statement it is, where it says so: whoever writes the bucket's inbox owns the lake, invariant 18)
-            let by = &match asked {
-                Some(name) => by.clone().for_user(name),
-                None => by.clone(),
-            };
+            let by = &asker(asked);
             ddl_here(lake, seq, lock, d, by, job.as_deref()).await
         }
         Request::Change(c) => {
@@ -5639,6 +5774,7 @@ fn not_by_inbox(stmt: &Stmt) -> Result<()> {
         return Err(crate::codes::coded("0A000", "COPY INTO needs the lake's leader, which is alive but doesn't answer from here: load the files with INSERT INTO … SELECT … FROM '…' instead"));
     }
     let rewrites = match stmt {
+        Stmt::AddKey(_, key, ..) if key.is_empty() => Some("DROP CONSTRAINT of a PRIMARY KEY"),
         Stmt::AddKey(..) => Some("ADD PRIMARY KEY"),
         Stmt::AddFilled(..) => Some("ADD COLUMN with NOT NULL, a DEFAULT or an identity"),
         Stmt::Retype(..) => Some("ALTER COLUMN … TYPE, whose rows are written again,"),
@@ -5665,9 +5801,7 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
     }
     let mut out = j!({});
     for (i, mut d) in ddls.into_iter().enumerate() {
-        crate::attach_at::into(lake, &d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
-        crate::branch::door(lake, &mut d, by).await?;
-        crate::constraints::named_here(lake, &mut d).await?; // (a plain CHECK given no name: an AddCheck any leader reads)
+        ddl_door(lake, &mut d, by).await?;
         let done = match &d {
             // (CREATE OR REPLACE MATERIALIZED VIEW: its new view is made, filled outside the lock, and swapped in, in steps)
             crate::ddl::Ddl::Replacing { then, .. } if matches!(**then, crate::ddl::Ddl::CreateMaterialized { .. }) => {
@@ -5683,6 +5817,13 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
         told(&out);
     }
     Ok(out)
+}
+
+/// What a DDL statement passes before it is carried out or sent to the leader.
+pub(crate) async fn ddl_door(lake: &Lake, d: &mut crate::ddl::Ddl, by: &crate::auth::Principal) -> Result<()> {
+    crate::attach_at::into(lake, d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
+    crate::branch::door(lake, d, by).await?;
+    crate::constraints::named_here(lake, d).await // (a plain CHECK given no name: an AddCheck any leader reads)
 }
 
 /// Refuses `DROP VIEW a, nosuch` before `a` goes: each view is a commit of its own, where Postgres drops all of a list or none.
@@ -6566,7 +6707,7 @@ mod section {
             }
             Some(Stmt::AddColumn(t, c, ty, quiet, at)) => format!("add column {t} {c} {ty} {quiet} {}", serde_json::to_string(at).unwrap_or_default()),
             Some(Stmt::SetOptions(t, o, _)) => format!("set options {t} {o:?}"),
-            Some(Stmt::AddKey(t, key, named)) => format!("add key {t} {key:?} {named}"),
+            Some(Stmt::AddKey(t, key, named, gone)) => format!("add key {t} {key:?} {named}{}", gone.as_ref().map_or(String::new(), |g| format!(" in place of {}", g.name))),
             Some(Stmt::AddFilled(t, f, identity, quiet)) => format!("add filled {t} {} {identity:?} {quiet}", serde_json::to_string(f).unwrap_or_default()),
             Some(Stmt::Retype(t, r)) => format!("retype {t} {}", serde_json::to_string(r).unwrap_or_default()),
             Some(Stmt::Ddl(d)) => format!("ddl {}", serde_json::to_string(d).unwrap_or_default()),
@@ -6647,7 +6788,7 @@ mod section {
             ("ALTER DATABASE b RENAME TO c", "expected SET near rename (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (approval = true | false), SET (self_approval = true | false), SET (binding = 'object' | 'name') or RESET (binding), SET (default_table_format = … | default_file_format = …) or RESET (default_table_format, default_file_format))"),
             ("ALTER DATABASE b SET (protected = maybe)", "protected is true or false (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (approval = true | false), SET (self_approval = true | false), SET (binding = 'object' | 'name') or RESET (binding), SET (default_table_format = … | default_file_format = …) or RESET (default_table_format, default_file_format))"),
             ("ALTER DATABASE b SET (approval = maybe)", "approval is true or false (ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (approval = true | false), SET (self_approval = true | false), SET (binding = 'object' | 'name') or RESET (binding), SET (default_table_format = … | default_file_format = …) or RESET (default_table_format, default_file_format))"),
-            ("ALTER VIEW v RENAME w", "expected TO near w (ALTER [MATERIALIZED] VIEW v RENAME TO w)"),
+            ("ALTER VIEW v RENAME w", "expected TO near w (ALTER [MATERIALIZED] VIEW v RENAME TO w, or ALTER TABLE | [MATERIALIZED] VIEW v SET SCHEMA s)"),
             ("ALTER MATERIALIZED VIEW m DETACH now", "unexpected words near now (ALTER MATERIALIZED VIEW v DETACH)"),
             ("CREATE TABLE c CLONE", "expected a name at the end (CREATE TABLE c [SHALLOW] CLONE t)"),
             ("ALTER TASK", "ALTER TASK name SUSPEND | RESUME"),
@@ -6808,7 +6949,7 @@ mod tests {
         let key = table_key("t");
         let mut m = lake.cat.get::<TableMeta>(&key).await?.context("no t")?;
         let references = Some(("t".to_string(), vec!["id".to_string()]));
-        m.constraints = vec![crate::table_record::Constraint { name: "up".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["Boss".into()], references, full: false, index: false, enforced: false, on: Some(on), id: "up1".into(), held: Default::default() }];
+        m.constraints = vec![crate::table_record::Constraint { name: "up".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["Boss".into()], references, full: false, index: false, enforced: false, on: Some(on), id: "up1".into(), held: Default::default(), over: None }];
         lake.cat.commit(vec![(key, json(&m))], &[]).await?;
         Ok(())
     }

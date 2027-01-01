@@ -9,6 +9,7 @@ const SLOTS: usize = 1 << 10;
 
 /// The answers of a function of whole numbers, the last of them in the slot that a number's last bits name: days beside each other have
 /// a slot each, nearly three years of them.
+#[derive(Debug, Clone)]
 pub struct Kept(Box<[(i64, i64); SLOTS]>);
 
 impl Kept {
@@ -37,6 +38,7 @@ const CHANGES: i64 = i64::MIN;
 const FURTHEST: i64 = 16 * 3_600;
 
 /// A zone's clock. Moments and clock times are counted in seconds from 1970, and so are its offsets, east of UTC.
+#[derive(Debug, Clone)]
 pub struct Clock {
     zone: Tz,
     moments: Kept,

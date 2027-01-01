@@ -197,9 +197,9 @@ fn series(args: Vec<Expr>, options: &ConfigOptions) -> Vec<Expr> {
     if let [start, stop, step] = &mut types[..] {
         let texts = [&*start, &*stop].map(crate::zones::worded);
         if texts == [true, true] && matches!(step, DataType::Interval(_)) {
-            *start = DataType::Timestamp(TimeUnit::Nanosecond, options.execution.time_zone.as_deref().map(Arc::from));
+            *start = DataType::Timestamp(TimeUnit::Microsecond, options.execution.time_zone.as_deref().map(Arc::from));
         } else if texts != [false, false] {
-            [start, stop].into_iter().filter(|t| crate::zones::dated(t)).for_each(|t| *t = DataType::Timestamp(TimeUnit::Nanosecond, None));
+            [start, stop].into_iter().filter(|t| crate::zones::dated(t)).for_each(|t| *t = DataType::Timestamp(TimeUnit::Microsecond, None));
         }
     }
     let Some(wanted) = crate::duck_lists::series_types(&types) else { return args };

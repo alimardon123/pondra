@@ -237,6 +237,7 @@ fn instant_of(us: i64, zone: Zone) -> Result<i64> {
 }
 
 /// `wall_of` and `instant_of` in one zone, for each row of a column: what its rules say is asked once for the rows near each other.
+#[derive(Debug, Clone)]
 struct Rows {
     zone: Zone,
     clock: Option<Clock>,
@@ -574,7 +575,8 @@ impl ScalarUDFImpl for Shift {
 }
 
 /// What moves an instant, a count of `unit`s since 1970, by an interval, or back by it (`minus`), as `Shift` says.
-struct Shifted {
+#[derive(Debug, Clone)]
+pub(crate) struct Shifted {
     rows: Rows,
     unit: TimeUnit,
     minus: bool,
@@ -583,7 +585,13 @@ struct Shifted {
 }
 
 impl Shifted {
-    fn of(&mut self, v: i64, by: IntervalMonthDayNano) -> Result<i64> {
+    /// Of microseconds, on the clock of a zone by its name; UTC's where there is none.
+    pub(crate) fn in_zone(name: Option<&str>) -> Result<Shifted> {
+        let zone = name.map_or(Ok(Zone::Fixed(0)), session)?;
+        Ok(Shifted { rows: Rows::of(zone), unit: TimeUnit::Microsecond, minus: false, months: None })
+    }
+
+    pub(crate) fn of(&mut self, v: i64, by: IntervalMonthDayNano) -> Result<i64> {
         // (whole microseconds, and the nanoseconds past them)
         let (us, past) = match self.unit {
             TimeUnit::Second => (v.checked_mul(MICROS_PER_SEC), 0),
@@ -599,7 +607,8 @@ impl Shifted {
             us = self.rows.instant(day.checked_mul(MICROS_PER_DAY).and_then(|us| us.checked_add(wall.rem_euclid(MICROS_PER_DAY))).ok_or_else(out_of_range)?)?;
         }
         if by.days != 0 {
-            let wall = self.rows.wall(us)?.checked_add(way * i64::from(by.days) * MICROS_PER_DAY).ok_or_else(out_of_range)?;
+            let days = (way * i64::from(by.days)).checked_mul(MICROS_PER_DAY).ok_or_else(out_of_range)?;
+            let wall = self.rows.wall(us)?.checked_add(days).ok_or_else(out_of_range)?;
             us = self.rows.instant(wall)?;
         }
         let past = past + way * by.nanoseconds.rem_euclid(1_000);
@@ -1160,6 +1169,43 @@ pub fn reads_no_clock(e: &Expr, schema: &DFSchema) -> bool {
         e => e.get_type(schema).map_or(true, |t| zoned(leaf(&t))),
     };
     matches!(e, Expr::Column(_)) || !crate::optimize::any_in(e, &mut |e| clocked(e))
+}
+
+/// Whether `e`, an index's over `schema`'s columns, analyzed in UTC, is what it is in any session's zone, as Postgres asks of one
+/// (IMMUTABLE): a TIMESTAMPTZ in it is only compared with others, chosen among them, or read on the clock of a zone it names, and a text
+/// that it reads as one names its own.
+#[cfg(feature = "lake")]
+pub(crate) fn same_anywhere(e: &Expr, schema: &DFSchema) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    let is = |e: &Expr| e.get_type(schema).is_ok_and(|t| zoned(leaf(&t)));
+    let takes = |e: &Expr| {
+        let mut any = false;
+        let _ = e.apply_children(|x| {
+            any |= is(x); // (what is below it is asked by itself)
+            Ok(TreeNodeRecursion::Continue)
+        });
+        any
+    };
+    let reads = |e: &Expr| {
+        let utc = Zone::Fixed(0);
+        match e {
+            Expr::Column(_) | Expr::Literal(..) | Expr::Alias(_) | Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::Case(_) | Expr::Between(_) | Expr::InList(_) => false,
+            Expr::BinaryExpr(b) if compares(&b.op) => false,
+            Expr::BinaryExpr(b) if b.op == Operator::Minus => is(&b.left) != is(&b.right),
+            Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) if is(e) => match expr.as_ref() {
+                Expr::Literal(v, _) => v.try_as_str().flatten().is_some_and(|s| instant_text(s, utc).is_some()),
+                from => !is(from),
+            },
+            Expr::ScalarFunction(f) => match f.func.name() {
+                "coalesce" | "nullif" | "greatest" | "least" => false,
+                "pondra_at_time_zone" => !matches!(f.args.as_slice(), [_, Expr::Literal(..)]),
+                name if name.starts_with("to_timestamp") || name == "from_unixtime" => true,
+                _ => is(e) || f.args.iter().any(is),
+            },
+            e => is(e) || takes(e),
+        }
+    };
+    !crate::optimize::any_in(e, &mut |e| reads(e))
 }
 
 /// `fields`, a query's or a CREATE TABLE's as they are planned in a session whose zone is `zone` (`elsewhere`; None: one in

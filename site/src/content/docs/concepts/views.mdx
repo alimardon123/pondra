@@ -175,12 +175,13 @@ Every other query can be a view too:
 - a top N (`ORDER BY … LIMIT`), after an `UPDATE` or a `DELETE`
 - a subquery over its own table, or over another one when there is no `GROUP BY`
 - a filter on `now()`, a table's changes (`changes(t)`), its past (`t AT (…)`), a file, or another lake
+- a table with a [`TTL`](/pondra/guides/expire/#what-happens-to-views), alone or joined, since its rows go without a write
 - a join of another materialized view, unless that view is kept from each change by rows and stands first
 
 The query runs again after a commit changes a table it reads. Its runs take at most a tenth of the time, so a query of
 50 ms is current within half a second, and one of 10 s within 100 s. Once the tables have been still for a second it
-runs at once, so the last rows of a burst don't wait. A view that reads `now()`, a past, changes, files or another
-lake also runs once a minute.
+runs at once, so the last rows of a burst don't wait. A view that reads `now()`, a table with a `TTL`,
+a past, changes, files or another lake also runs once a minute.
 
 A top N is kept from the added rows for as long as rows are only added:
 
@@ -257,7 +258,7 @@ as its `CREATE` says before `AS`:
 | Words | When it moves |
 |---|---|
 | `SCHEDULE '1 minute'` | at most once a minute, with a minute of commits worked out together |
-| `SCHEDULE 'cron 0 2 * * * Asia/Samarkand'` | at each tick, if a table it reads has changed or it reads `now()` |
+| `SCHEDULE 'cron 0 2 * * * Asia/Samarkand'` | at each tick, if a table it reads has changed, or it reads `now()` or a table with a `TTL` |
 | `AFTER load_orders, load_prices` | once each task has ended well in one run of their graph, so nobody reads half a load |
 
 - `CREATE` runs the view once, whatever it says, so it answers at once.

@@ -408,6 +408,7 @@ class Pondra(Statements):
     _inproc = None  # (what sends its requests to a node in this process, `inprocess.opener`; none: they go over HTTP)
     _in_transaction = False  # (inside `with con.transaction():`)
     position = None  # where a subscription resumes (None: no mark yet)
+    _unkept = False  # (a Spark session on a lake in memory nobody asked for: its first table says so, `spark._made`)
 
     def __init__(self, url="http://127.0.0.1:8080", token=None, producer=None, timeout=300, headers=None, job=None, echo=True, user=None, password=None, ca=None, retry_secs=60):
         """`url`: a node, or several (a list, or separated by commas): any of a cluster's nodes
@@ -1117,7 +1118,20 @@ class Pondra(Statements):
         failed = json.loads(self._call("GET", "/stats")).get("move_failed")  # (a move that failed: the lake stays in memory)
         if failed:
             raise RuntimeError(f"the lake stays in memory: {failed}")
+        self._unkept = False
         self._new_session(self.session)  # (the node that held the session is gone with the move)
+
+    def _another(self):
+        """Another connection to the same node, signed in as this one is, with a session of its own (`SparkSession.newSession`)."""
+        if self._inproc:
+            from . import inprocess
+            db = inprocess._connection(self.token)
+        else:  # (a node started beside this process stops with the connection that started it)
+            db = Pondra(self.urls, self.token, timeout=self.timeout, headers=self._headers, ca=self._ca, retry_secs=self.retry_secs)
+            db.token, db._basic = self.token, self._basic  # (never a token `pondra login` kept)
+            db.owner = getattr(self, "owner", None)
+        db.echo, db._unkept = self.echo, self._unkept
+        return db
 
     def close(self):
         """End this connection's session (its temporary tables and views), and close the node
