@@ -396,7 +396,6 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             if rettl && m.kept_for.is_some() {
                 return Err(crate::codes::coded("0A000", format!("{name}: a TTL takes rows away without asking who names them, and a FOREIGN KEY that Pondra enforces names this table: DELETE FROM {name} the old rows, or make the key NOT ENFORCED")));
             }
-            let timed = if rettl { crate::views::given_a_ttl(lake, name, &m).await? } else { vec![] };
             let reprop = properties.as_ref().is_some_and(|p| *p != m.properties);
             let reretain = retention.is_some() && retention != m.retention_secs;
             let renamed = !key_name.is_empty() && !m.key.is_empty() && key_name != m.key_name; // (CREATE OR ALTER TABLE gives its key a name)
@@ -427,7 +426,9 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
                 kept = (puts, readers);
             }
             kept.0.append(&mut companion);
-            kept.0.extend(timed);
+            if rettl {
+                crate::views::given_a_ttl(lake, name, &m, &mut kept.0).await?;
+            }
             let stored = |c: &String| m.stored(c).unwrap_or(c).to_string();
             let cluster = cluster.map(|c| c.iter().map(stored).collect());
             let ttl = ttl.map(|(c, s)| (stored(&c), s));

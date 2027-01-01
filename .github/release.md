@@ -47,6 +47,7 @@ Mended next, in 0.92.0. Each is rare, and nothing stored is lost by any of them.
 - A `UNION` of two STRUCTs with different fields keeps the fields of one of them. Give both the same fields.
 - A length inside a list's type isn't kept: `ARRAY['abc']::VARCHAR(2)[]` holds `abc`.
 - JSON inside a list, a struct or a map is written as a text by `to_json`.
+- `WHERE NOT json_contains(b.doc, 'k')` over `a LEFT JOIN b` leaves out the rows of `a` with no match in `b`. `NOT coalesce(json_contains(b.doc, 'k'), false)` keeps them.
 - After an HTTP client goes away in the middle of an `UPDATE`, other writes of those rows can answer 40001 (try again) for up to a minute.
 - Totals over a join that meets a row several times count it once for each, as in every SQL database. A warning says so where a foreign key tells it.
 

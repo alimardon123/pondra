@@ -9315,6 +9315,52 @@ mod tests {
         .await
     }
 
+    /// First rows of a table that keeps no past (a GROUP BY view's) are worked out in one go however far behind they are, and so are those
+    /// of rows that join one: a step (`rerun::step`) read it as of a commit its files had passed, and each run failed for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_rows_of_a_table_that_keeps_no_past_take_no_steps() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE orders (buyer BIGINT, amount BIGINT)").await;
+            run("CREATE TABLE bid (buyer BIGINT, price BIGINT)").await;
+            run("CREATE MATERIALIZED VIEW gold AS SELECT buyer, sum(amount) AS total FROM orders GROUP BY buyer").await;
+            run("INSERT INTO orders SELECT n, n FROM generate_series(1, 600) g(n)").await;
+            run("INSERT INTO bid VALUES (1, 0)").await;
+            let views = [
+                ("beside", "SELECT b.price, g.total FROM bid b JOIN gold g ON b.buyer = g.buyer ORDER BY b.price DESC LIMIT 10"),
+                ("best", "SELECT buyer, total FROM gold ORDER BY total DESC LIMIT 10"),
+                ("each", "SELECT buyer, total FROM (SELECT *, row_number() OVER (PARTITION BY buyer ORDER BY total DESC) AS r FROM gold) WHERE r = 1"),
+            ];
+            crate::jobs::start(&app, true, false, crate::jobs::Paces { quiet: std::time::Duration::from_secs(3600), round: None, every: None });
+            for (name, sql) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+                crate::rerun::refresh_here(&app.lake, name).await.unwrap();
+                let v: crate::views::View = app.lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert_eq!(v.rerun.as_ref().unwrap().top, Some(true), "{name}");
+                run(&format!("ALTER MATERIALIZED VIEW {name} SUSPEND")).await;
+            }
+            for (table, behind) in [("bid", &views[..1]), ("orders", &views[1..])] {
+                let done = app.lake.visible();
+                for i in 0..3 {
+                    run(&format!("INSERT INTO {table} SELECT n, n * 1000 + {i} FROM generate_series(1, 600) g(n)")).await;
+                }
+                run("CHECKPOINT").await;
+                let gold: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("gold")).await.unwrap().unwrap();
+                assert!(gold.rows_at > done && !crate::past::as_of(&gold, done), "gold's files passed each step, and it keeps no past");
+                for (name, sql) in behind {
+                    crate::rerun::refresh_here(&app.lake, name).await.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+                    let all = async |of: &str| run(&format!("SELECT string_agg(x::VARCHAR, ',' ORDER BY x::VARCHAR) FROM ({of}) x")).await;
+                    assert_eq!(all(&format!("SELECT * FROM {name}")).await, all(sql).await, "{name}");
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// What makes a view due without a commit wakes the views' look (`rerun::LOOK`; 12-22: a REFRESH waited for the runner's
     /// next look, up to a second, over a run of 18 ms): with an hour of quiet between looks, a REFRESH runs at once, one asked
     /// while a run goes at its end, a view that follows a task once the task has ended, a view let go by RESUME, a view just
@@ -18787,6 +18833,22 @@ mod tests {
             }
             run("ALTER TABLE late TTL seen + INTERVAL '1 hour'").await;
             assert!(view("nth").await.rerun.unwrap().full.unwrap().timed, "a TTL's rows go as time passes");
+            // (one beside a column added: a view that reads `*` keeps the columns it has, in the same entry)
+            run("CREATE TABLE more (id BIGINT PRIMARY KEY, seen TIMESTAMP)").await;
+            run("CREATE MATERIALIZED VIEW star AS SELECT *, row_number() OVER (ORDER BY id) AS nth FROM more").await;
+            run("CREATE OR ALTER TABLE more (id BIGINT PRIMARY KEY, seen TIMESTAMP, extra BIGINT) TTL seen + INTERVAL '1 hour'").await;
+            assert!(view("star").await.rerun.unwrap().full.unwrap().timed);
+            run("INSERT INTO more VALUES (5, now()::TIMESTAMP, 7)").await;
+            let mut got = String::new();
+            for _ in 0..400 {
+                app.run_tasks().await.unwrap();
+                got = rows("SELECT id, nth FROM star").await;
+                if got.contains("| 5 ") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(got.contains("| 5 ") && !rows("SELECT * FROM star").await.contains("extra"), "{got}");
         }
         .await
     }
