@@ -21751,6 +21751,9 @@ mod tests {
                     let file = format!("<Key>{folder}/1.parquet</Key><LastModified>2024-01-01T00:00:00.000Z</LastModified><ETag>&quot;one&quot;</ETag><Size>{}</Size>", bytes.len());
                     return ([(header::CONTENT_TYPE, "application/xml")], format!("<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated><KeyCount>1</KeyCount><Contents>{file}</Contents></ListBucketResult>")).into_response();
                 }
+                if !req.uri().path().ends_with("/1.parquet") {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
                 let n = bytes.len();
                 let (from, to) = match said(header::RANGE).trim_start_matches("bytes=").split_once('-') {
                     Some(("", last)) => (n - last.parse::<usize>().unwrap().min(n), n),
