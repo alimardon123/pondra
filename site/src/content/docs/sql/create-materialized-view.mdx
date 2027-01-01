@@ -680,6 +680,9 @@ ALTER MATERIALIZED VIEW per_minute SET (lateness = '1 minute');
 
 `RESET (lateness)` takes it back to none. What the view has kept stays as it is.
 
+Over a join, the first table's rows move the watermark, and a row of the joined table counts in every
+window that is still open: see [windows over a join](/pondra/guides/windows/#windows-over-a-join).
+
 ### Idle time
 
 `idle` moves the watermark on with the clock once no newer row has come for that long. The last window of a
@@ -821,7 +824,7 @@ at once with the rows there are now. After that it moves on the schedule.
 ### Cron and tasks
 
 - `SCHEDULE 'cron 0 2 * * * UTC'` moves the view at each tick. A tick does nothing if no table it reads has
-  changed, unless the query calls `now()`.
+  changed, unless the query calls `now()` or reads a table with a `TTL`.
 - `AFTER load_orders` moves the view once each listed task has ended well, so readers never see half a load.
   A view that follows a task is never moved by a commit alone.
 - `ALTER MATERIALIZED VIEW v SUSPEND` holds the view still until `ALTER MATERIALIZED VIEW v RESUME`. A view

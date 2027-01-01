@@ -103,11 +103,9 @@ pub(crate) fn read(w: &mut crate::words::Words) -> anyhow::Result<Stmt> {
         };
         let name = w.name()?;
         let mut renamed = w.clone();
-        if renamed.is("rename") && renamed.is("to") {
-            if let Ok(to) = renamed.name() {
-                if renamed.done().is_ok() {
-                    return Ok(Stmt::Ddl(vec![Ddl::Sequence(Change::Alter { name, declared: vec![], restart: None, rename: Some(to), if_exists })]));
-                }
+        if let Ok(to) = crate::core_statements::renamed_to(&mut renamed, &name) {
+            if renamed.done().is_ok() {
+                return Ok(Stmt::Ddl(vec![Ddl::Sequence(Change::Alter { name, declared: vec![], restart: None, rename: Some(to), if_exists })]));
             }
         }
         let mut owned = w.clone();
@@ -125,7 +123,7 @@ pub(crate) fn read(w: &mut crate::words::Words) -> anyhow::Result<Stmt> {
         }
         return Ok(match crate::rules::create::options_in(w.rest_upper(), true) {
             Ok((declared, None)) if declared.is_empty() => {
-                Stmt::Invalid(format!("ALTER SEQUENCE {name}: what to change (RESTART [WITH n], INCREMENT BY n, MINVALUE n, MAXVALUE n, START WITH n, CACHE n, [NO] CYCLE, AS type, RENAME TO name)"))
+                Stmt::Invalid(format!("ALTER SEQUENCE {name}: what to change (RESTART [WITH n], INCREMENT BY n, MINVALUE n, MAXVALUE n, START WITH n, CACHE n, [NO] CYCLE, AS type, RENAME TO name, SET SCHEMA name)"))
             }
             Ok((declared, restart)) => Stmt::Ddl(vec![Ddl::Sequence(Change::Alter { name, declared, restart, rename: None, if_exists })]),
             Err(e) => invalid(e),
@@ -209,13 +207,16 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             };
             if let Some(to) = rename {
                 ensure!(s.owned.is_none(), crate::codes::coded("42809", format!("sequence {name} numbers {}: it is named with its table", s.owned.unwrap_or_default())));
+                let said = to;
+                let (_, to) = crate::ddl::rename_names(lake, &name, &said).await?; // (a bare name stays in the sequence's schema, as a table's does)
+                if crate::ddl::in_place(&name, &said, &to) {
+                    return Ok(j!({"sequence": name, "renamed": to}));
+                }
                 if let Some((t, c)) = used_by(lake, &name).await? {
                     bail!(crate::codes::coded("2BP01", format!("cannot rename sequence {name}: {t}.{c} takes its DEFAULT from it by name")));
                 }
-                let (_, to) = crate::ddl::rename_names(lake, &name, &to).await?; // (a bare name stays in the sequence's schema, as a table's does)
                 ensure!(!relation(lake, &to).await? && lake.cat.get::<Sequence>(&key(&to)).await?.is_none(), "relation \"{to}\" already exists");
-                let ack = submit(lake, Op::Rename { name: name.clone(), to: to.clone() }).await?;
-                followed(lake, &[(name.clone(), to.clone())], &[ack]).await;
+                renamed(lake, &name, &to, vec![]).await?;
                 return Ok(j!({"sequence": name, "renamed": to}));
             }
             let all = [s.declared.clone(), declared.clone()].concat();
@@ -243,7 +244,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             }
             // (each looked at before the first goes, as Postgres drops all of a list or none)
             for name in &dropped {
-                submit(lake, Op::Drop { name: name.clone() }).await?;
+                gone(lake, name).await?;
             }
             let mut out = j!({"sequence": dropped.join(", "), "dropped": !dropped.is_empty()});
             if !missing.is_empty() {
@@ -424,7 +425,25 @@ pub(crate) async fn make_way(lake: &Lake, name: &str) -> Result<()> {
     let to = free(lake, name, 1).await?;
     let mut puts = vec![];
     renumbered(lake, name, &to, &mut puts, &[]).await?;
-    commit(lake, puts, &[], &[(name.to_string(), to)]).await
+    renamed(lake, name, &to, puts).await
+}
+
+/// The sequence `name` is called `to`, which none is, from the commit of `puts` on, and the grants on it say so (ADR-202).
+async fn renamed(lake: &Lake, name: &str, to: &str, mut puts: Vec<(String, Vec<u8>)>) -> Result<()> {
+    puts.extend(crate::users::sequence_followed(lake, name, Some(to)).await?);
+    commit(lake, puts, &[], &[(name.to_string(), to.to_string())]).await?;
+    crate::users::forget(lake);
+    Ok(())
+}
+
+/// The sequence `name` goes, after the grants on it: one that is made later under its name is no one's (ADR-202), whatever fails between.
+async fn gone(lake: &Lake, name: &str) -> Result<()> {
+    let puts = crate::users::sequence_followed(lake, name, None).await?;
+    if !puts.is_empty() {
+        lake.cat.commit(puts, &[]).await?;
+        crate::users::forget(lake);
+    }
+    submit(lake, Op::Drop { name: name.to_string() }).await.map(drop)
 }
 
 /// The dropped tables kept for UNDROP that count in the sequence `a` count in `b`, and those in `b` in `a`, once `puts` is
@@ -570,7 +589,7 @@ pub async fn drop_owned(lake: &Lake, meta: &TableMeta, swaps: &[(String, String)
     }
     for name in owned {
         if !used.contains(&name) && lake.cat.get::<Sequence>(&key(&name)).await?.is_some_and(|s| s.owned.is_some()) {
-            submit(lake, Op::Drop { name }).await?;
+            gone(lake, &name).await?;
         }
     }
     Ok(())
@@ -864,6 +883,22 @@ pub async fn next(lake: &Lake, name: &str, n: usize, scope: &crate::rights::Scop
         at.moved(*last, false).kept(&session);
     }
     Ok(out)
+}
+
+/// A sequence committed as `CREATE SEQUENCE` leaves it, where no leader runs to make it.
+#[cfg(test)]
+pub(crate) async fn made(lake: &Lake, name: &str) -> Result<()> {
+    let s = Sequence { object_id: Default::default(), declared: vec![], last: 0, called: false, version: 0, owned: None };
+    lake.cat.commit(vec![(key(name), crate::store::json(&s))], &[]).await.map(drop)
+}
+
+/// The sequence `name` as the catalog calls it, of this database. Refused where there is none (42P01).
+pub(crate) async fn called(lake: &Lake, name: &str) -> Result<String> { Ok(ours(lake, name).await?.0) }
+
+/// The tables that the numbers of the sequence `name` are for: the one it belongs to, and each whose DEFAULT takes from it.
+pub(crate) async fn tables(lake: &Lake, name: &str) -> Result<Vec<String>> {
+    let (name, s) = ours(lake, name).await?;
+    Ok(table_of(&s).map(str::to_string).into_iter().chain(takers(lake, &name).await?).collect())
 }
 
 /// `n` values of `at` in order, out of this node's block of it, refilled at its leader as it runs out.
@@ -1350,8 +1385,8 @@ pub(crate) async fn row(lake: &Lake, name: &str, scope: &crate::rights::Scope) -
     let Some((name, s)) = there(lake, name).await? else { return Ok(None) }; // (one that went with its table)
     let s = crate::txn::own_counter(lake, &name, |own| own.clone())?.unwrap_or(s);
     let taking = if scope.whole() { vec![] } else { takers(lake, &name).await? };
-    ensure!(read_by(scope, None, table_of(&s).into_iter().chain(taking.iter().map(String::as_str))),
-        crate::codes::coded("42501", format!("permission denied for sequence {name}: it is read by whoever holds a privilege on a table that takes values from it")));
+    ensure!(read_by(scope, Some(&name), None, table_of(&s).into_iter().chain(taking.iter().map(String::as_str))),
+        crate::codes::coded("42501", format!("permission denied for sequence {name}: it is read by whoever holds a privilege on a table that takes values from it, or SELECT on it")));
     let number = |n: i64| Arc::new(Int64Array::from(vec![n])) as ArrayRef;
     let row = RecordBatch::try_from_iter([("last_value", number(s.last)), ("log_cnt", number(0)), ("is_called", Arc::new(BooleanArray::from(vec![s.called])) as ArrayRef)])?;
     Ok(Some(Arc::new(datafusion::datasource::MemTable::try_new(row.schema(), vec![vec![row]])?)))
@@ -1359,7 +1394,10 @@ pub(crate) async fn row(lake: &Lake, name: &str, scope: &crate::rights::Scope) -
 
 /// Do `scope`'s rights let it read where a sequence stands whose values go into `tables` (`row`): a scope that reads the whole
 /// lake, or one that holds any privilege on one of them? What `has_sequence_privilege` says of SELECT. `db`: as `moved_by`'s.
-pub(crate) fn read_by<'a>(scope: &crate::rights::Scope, db: Option<&str>, tables: impl IntoIterator<Item = &'a str>) -> bool {
+pub(crate) fn read_by<'a>(scope: &crate::rights::Scope, sequence: Option<&str>, db: Option<&str>, tables: impl IntoIterator<Item = &'a str>) -> bool {
+    if granted(scope, sequence, db, &[crate::rights::Action::Select]) {
+        return true;
+    }
     scope.whole() || tables.into_iter().any(|t| db.map_or_else(|| scope.knows(t), |db| scope.knows_named(&format!("{db}.{t}"))))
 }
 
@@ -1384,9 +1422,10 @@ async fn set(lake: &Lake, name: &str, value: i64, called: bool, scope: &crate::r
 
 /// A sequence moves for a writer only (11-09 audit H1): a token of role Write or more, a superuser, or a user who may
 /// INSERT or UPDATE a table that takes values from it (`takers`), and UPDATE one for `setval` (`set`), which can make
-/// later rows take values already taken, as Postgres asks UPDATE on the sequence for it. A user granted only SELECT, a
-/// read token, and a scope that asks for no one never move one. Nor does a caller at a door that reads only
-/// (`Principal::reading`, `Scope::reads_only_door`), whoever it is, nor a transaction that reads only (`txn::reads_only`).
+/// later rows take values already taken, as Postgres asks UPDATE on the sequence for it; or who was granted that on the
+/// sequence itself (`granted`: USAGE, UPDATE). A user granted only SELECT, a read token, and a scope that asks for no one
+/// never move one. Nor does a caller at a door that reads only (`Principal::reading`, `Scope::reads_only_door`), whoever
+/// it is, nor a transaction that reads only (`txn::reads_only`).
 /// The node's own work moves it too: its scope is a whole admin's (`defaults::Node::of_node`), which meets the READ ONLY
 /// transaction check like any other (a read-only transaction refuses the node's work too).
 ///
@@ -1420,33 +1459,44 @@ async fn may_move(lake: &Lake, at: &Meant, set: bool, scope: &crate::rights::Sco
             return Err(crate::backup::refused(Some(&home.url)));
         }
     }
-    if moved_by(scope, at.db(), set, table_of(&at.s)) {
+    if moved_by(scope, Some(&at.name), at.db(), set, table_of(&at.s)) {
         return Ok(());
     }
     if scope.whole() {
         return Err(refused("a writer's: this token reads only"));
     }
-    if moved_by(scope, at.db(), set, takers(at.home(lake), &at.name).await?.iter().map(String::as_str)) {
+    if moved_by(scope, None, at.db(), set, takers(at.home(lake), &at.name).await?.iter().map(String::as_str)) {
         return Ok(());
     }
-    let grant = if set { "UPDATE" } else { "INSERT or UPDATE" };
-    Err(refused(&format!("for whoever may {grant} a table that takes values from it")))
+    let (grant, own) = if set { ("UPDATE", "UPDATE") } else { ("INSERT or UPDATE", "USAGE") };
+    let own = if at.other.is_some() { String::new() } else { format!(", or was granted {own} on it") }; // (another database's own grants aren't asked)
+    Err(refused(&format!("for whoever may {grant} a table that takes values from it{own}")))
 }
 
 /// Do `scope`'s rights let it move a sequence whose values go into `tables` (the one it belongs to and its `takers`), by `setval`
 /// where `set`, else by `nextval`? What `may_move` asks, and what `has_sequence_privilege` says (UPDATE is `setval`'s). `db`: the
 /// tables are of the database attached here under this name, by whose tables' names here the grants are read (`Scope::holds`).
-pub(crate) fn moved_by<'a>(scope: &crate::rights::Scope, db: Option<&str>, set: bool, tables: impl IntoIterator<Item = &'a str>) -> bool {
+pub(crate) fn moved_by<'a>(scope: &crate::rights::Scope, sequence: Option<&str>, db: Option<&str>, set: bool, tables: impl IntoIterator<Item = &'a str>) -> bool {
     use crate::rights::{may_scoped, Action, Object};
     if scope.whole() {
         return scope.writer();
     }
     let asks: &[Action] = if set { &[Action::Update] } else { &[Action::Insert, Action::Update] };
+    if granted(scope, sequence, db, asks) {
+        return true;
+    }
     let may = |t: &str, a: Action| match db {
         None => may_scoped(scope, a, Object::Table(t)).is_ok(),
         Some(db) => a.privilege().is_some_and(|p| scope.holds(&p, &format!("{db}.{t}"), true).is_some()),
     };
     tables.into_iter().any(|t| asks.iter().any(|a| may(t, *a)))
+}
+
+/// Does a grant on `sequence` itself, or on its schema's sequences, let `scope`, a user's, do one of `asks` to it? A database attached
+/// here (`db`) has its own.
+fn granted(scope: &crate::rights::Scope, sequence: Option<&str>, db: Option<&str>, asks: &[crate::rights::Action]) -> bool {
+    let may = |s: &str| asks.iter().any(|a| crate::rights::may_scoped(scope, *a, crate::rights::Object::Sequence(s)).is_ok());
+    !scope.whole() && db.is_none() && sequence.is_some_and(may)
 }
 
 /// The table a sequence belongs to (`OWNED BY`, an identity column's), as the catalog names it.
@@ -1706,8 +1756,7 @@ mod tests {
     /// A lake with a sequence `s` committed as `CREATE SEQUENCE` leaves it (no table it goes with).
     async fn lake_with_s(dir: &std::path::Path) -> anyhow::Result<Arc<Lake>> {
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let s = Sequence { object_id: Default::default(), declared: vec![], last: 0, called: false, version: 0, owned: None };
-        lake.cat.commit(vec![(super::key("s"), crate::store::json(&s))], &[]).await?;
+        super::made(&lake, "s").await?;
         Ok(lake.arc())
     }
 
@@ -1726,7 +1775,7 @@ mod tests {
                 let at = super::Meant { other: None, name: "s".into(), s };
                 let said = said(super::may_move(&lake, &at, set, &scope).await);
                 // (`has_sequence_privilege`'s answer is the same, but for a door that reads only: it says what the rights are)
-                assert_eq!(super::moved_by(&scope, None, set, super::table_of(&at.s)), said == "ok" || scope.reads_only_door(), "{said}");
+                assert_eq!(super::moved_by(&scope, Some("s"), None, set, super::table_of(&at.s)), said == "ok" || scope.reads_only_door(), "{said}");
                 said
             }
         };

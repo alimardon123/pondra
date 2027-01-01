@@ -202,7 +202,7 @@ same.
 ```python
 from pondra.spark import SparkSession, functions as F, Window   # was: from pyspark.sql import …
 
-spark = SparkSession.builder.remote("pondra://node:8080").getOrCreate()   # or .master("local[*]"): a local lake
+spark = SparkSession.builder.remote("pondra://node:8080").getOrCreate()   # with no remote: a lake in memory (ADR-225)
 df = (spark.table("sales.orders")
       .where(F.col("amount") > 100)
       .withColumn("net", F.col("amount") * 0.9)

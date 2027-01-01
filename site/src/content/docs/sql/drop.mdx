@@ -124,6 +124,8 @@ A list of names drops all of them in one commit, or none of them. If one name is
 ### Drop only what is there
 
 `IF EXISTS` skips a name that isn't there, and drops the others. A notice says which names it skipped.
+The kinds of object that Postgres has and Pondra hasn't are never there: a dump's `DROP TRIGGER IF EXISTS` or
+`DROP DOMAIN IF EXISTS` gives the same notice, and the script goes on.
 
 **When to use it:** a script runs again and again, and a table may already be gone from the last run.
 

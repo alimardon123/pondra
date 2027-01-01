@@ -144,7 +144,7 @@ pub(crate) fn created(s: &ast::Statement) -> Result<Stmt> {
     Ok(match s {
         ast::Statement::CreateIndex(c) if c.unique => match crate::constraints::unique_index(c) {
             Ok(d) => Stmt::Ddl(vec![d]),
-            Err(e) => Stmt::Invalid(format!("{e:#}")),
+            Err(e) => Stmt::of_error(&e, format!("{e:#}")),
         },
         ast::Statement::CreateIndex(c) => match create(c.clone()) {
             Ok(c) => Stmt::Ddl(vec![crate::ddl::Ddl::Index(c)]),
@@ -336,7 +336,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 }
             }
             for (t, name) in uniques {
-                crate::constraints::apply(lake, &t, crate::constraints::Change::Drop { name, if_exists: false }).await?;
+                crate::constraints::apply(lake, &t, crate::constraints::Change::Drop { name, if_exists: false, cascade: false }).await?;
             }
             lake.cat.commit(vec![], &gone.iter().map(|n| key(n)).collect::<Vec<_>>()).await?;
             let mut out = j!({"index": gone.first(), "dropped": gone});
@@ -501,9 +501,9 @@ fn together(indexes: &[Index], meta: &TableMeta) -> Result<Indexed> {
 }
 
 /// The indexes on table `table`: by the records that name them (`ddl::indexes_on`), or, in a lake a guest leads (`pondra
-/// sql`), which keeps no records, from every index.
+/// sql`), which keeps no records, and for who reads a draft, whose indexes none names, from every index.
 async fn on(lake: &Lake, table: &str) -> Result<Vec<Index>> {
-    if lake.node.life.one_off() && !lake.cat.records_kept() {
+    if !lake.cat.records_kept() && (lake.node.life.one_off() || lake.cat.draft().is_some()) {
         return Ok(crate::records::Of::<Index>::new("ix/").all(&lake.cat).await?.into_iter().map(|(_, i)| i).filter(|i| i.table == table).collect());
     }
     let mut out = vec![];
@@ -560,7 +560,7 @@ pub(crate) async fn taken_but(lake: &Lake, name: &str, gone: &[String]) -> Resul
 }
 
 /// The index a name resolves to in this lake.
-async fn find(lake: &Lake, name: &str) -> Result<Option<(String, Index)>> {
+pub(crate) async fn find(lake: &Lake, name: &str) -> Result<Option<(String, Index)>> {
     let (other, local) = crate::ddl::resolve(lake, name).await?;
     ensure!(other.is_none(), crate::codes::coded("0A000", format!("{name} is an attached lake's index: change it from a node of that lake")));
     Ok(lake.cat.get::<Index>(&key(&local)).await?.map(|i| (local, i)))
@@ -568,7 +568,7 @@ async fn find(lake: &Lake, name: &str) -> Result<Option<(String, Index)>> {
 
 /// An expression with each column it names put another way (`to`: SQL's name to the stored one,
 /// kept quoted, or back to SQL's as it is written), or the first column `to` refuses.
-fn rewrite(text: &str, quoted: bool, to: &dyn Fn(&str) -> Result<String>) -> Result<String> {
+pub(crate) fn rewrite(text: &str, quoted: bool, to: &dyn Fn(&str) -> Result<String>) -> Result<String> {
     let mut e = crate::parsed::expression(text)?;
     let mut failed = None;
     let _ = crate::walk::visit_expressions_mut(&mut e, |x| {
@@ -608,6 +608,23 @@ fn columns(text: &str) -> Vec<String> {
     out
 }
 
+/// The indexes on table `name` as a rewrite of it leaves them (`replace::replace`): of columns stored under the names SQL gives them in its
+/// entry before it, `old`.
+pub(crate) async fn rewritten(lake: &Lake, name: &str, old: &TableMeta) -> Result<Vec<(String, Vec<u8>)>> {
+    let (all, mut puts) = (crate::records::Of::<Index>::new("ix/"), vec![]);
+    for (index, mut i) in all.all(&lake.cat).await?.into_iter().filter(|(_, i)| i.table == name) {
+        if i.columns().iter().all(|c| old.name_of(c) == c) {
+            continue;
+        }
+        for text in i.keys.iter_mut().map(|k| &mut k.expr).chain(&mut i.predicate) {
+            *text = rewrite(text, true, &|c| Ok(old.name_of(c).to_string()))?;
+        }
+        i.include.iter_mut().for_each(|c| *c = old.name_of(c).to_string());
+        puts.push(all.put(&index, &i));
+    }
+    Ok(puts)
+}
+
 /// The column a key is, if it is one and not an expression.
 fn plain(text: &str) -> Option<String> {
     match crate::parsed::expression(text) {
@@ -624,6 +641,9 @@ fn in_sql(text: &str, meta: Option<&TableMeta>) -> String {
 /// Each of its keys in SQL's names, without the operator class and order said after it.
 pub fn keys_sql(i: &Index, meta: Option<&TableMeta>) -> Vec<String> { i.keys.iter().map(|k| shown(&in_sql(&k.expr, meta))).collect() }
 
+/// Its WHERE in SQL's names, if it is over some of its table's rows.
+pub fn rows_sql(i: &Index, meta: Option<&TableMeta>) -> Option<String> { i.predicate.as_ref().map(|p| in_sql(p, meta)) }
+
 /// The statement that makes it, in SQL's names (`index` and `table` as they are to be written).
 pub fn create_sql(index: &str, table: &str, i: &Index, meta: Option<&TableMeta>) -> String {
     let sql = |c: &str| crate::objects::ident(meta.map_or(c, |m| m.name_of(c)));
@@ -639,15 +659,15 @@ pub fn create_sql(index: &str, table: &str, i: &Index, meta: Option<&TableMeta>)
     if !i.with.is_empty() {
         out += &format!(" WITH ({})", i.with.join(", "));
     }
-    if let Some(p) = &i.predicate {
-        out += &format!(" WHERE ({})", in_sql(p, meta));
+    if let Some(p) = rows_sql(i, meta) {
+        out += &format!(" WHERE {}", shown(&p));
     }
     out
 }
 
 /// A key as written back: an expression that isn't a column or a call goes in parentheses, as
 /// Postgres writes it (`lower(email)`, `(a + b)`).
-fn shown(expr: &str) -> String {
+pub(crate) fn shown(expr: &str) -> String {
     let bare = crate::parsed::expression(expr).is_ok_and(|e| matches!(e, ast::Expr::Identifier(_) | ast::Expr::Function(_)));
     if bare { expr.to_string() } else { format!("({expr})") }
 }

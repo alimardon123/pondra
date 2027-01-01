@@ -184,20 +184,14 @@ fn take(cs: &[char], i: &mut usize, want: char) -> bool {
 const MAX_WIDTH: usize = 1 << 20;
 
 /// The width and the justification of a directive. A `*` width comes from an argument
-/// (taken before the value); a negative one means left-justified. A `*N$` width names its
-/// argument, but still takes the next one in turn, so the server gives the value after it
-/// (`%*1$s` with 5, ab prints ab, padded to 5). A NULL width is 0.
+/// (taken before the value, which follows it: `%*1$s` with 5, ab prints ab, padded to 5); a
+/// negative one means left-justified. A NULL width is 0.
 fn width_of(spec: &Spec, args: &[Option<&str>], seq: &mut usize) -> Result<(usize, bool), String> {
     let (width, left) = match spec.width {
         Width::None => (0, spec.left),
         Width::Num(n) => (n, spec.left),
         Width::Star(pos) => {
-            let turn = arg(args, None, seq)?;
-            let text = match pos {
-                Some(_) => arg(args, pos, &mut 0)?,
-                None => turn,
-            };
-            let Some(text) = text else {
+            let Some(text) = arg(args, pos, seq)? else {
                 return Ok((0, spec.left));
             };
             let w: i64 = text
@@ -213,17 +207,12 @@ fn width_of(spec: &Spec, args: &[Option<&str>], seq: &mut usize) -> Result<(usiz
     Ok((width, left))
 }
 
-/// The argument for a directive: the one it names, else the next in turn.
+/// The argument for a directive: the one it names, after which the next in turn is the one that follows it, else the
+/// next in turn.
 /// None (NULL) is a valid value, so the result is an Option of an Option.
 fn arg<'a>(args: &[Option<&'a str>], pos: Option<usize>, seq: &mut usize) -> Result<Option<&'a str>, String> {
-    let idx = match pos {
-        Some(n) => n - 1,
-        None => {
-            let k = *seq;
-            *seq += 1;
-            k
-        }
-    };
+    let idx = pos.map_or(*seq, |n| n - 1);
+    *seq = idx + 1;
     args.get(idx)
         .copied()
         .ok_or_else(|| "too few arguments for format()".to_string())
@@ -381,6 +370,9 @@ pub(crate) fn array_literals(stmt: &mut ast::Statement) -> anyhow::Result<bool> 
     }
 }
 
+/// The longest array literal whose items are planned each as a value of its own, in bytes.
+const LONG: usize = 256;
+
 /// The rewrite `array_literals` makes, in one walk over the statement.
 struct ArrayLiterals {
     found: bool,
@@ -390,7 +382,8 @@ impl ast::VisitorMut for ArrayLiterals {
     type Break = anyhow::Error;
 
     fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<anyhow::Error> {
-        let Some((text, data_type)) = array_text(e) else { return ControlFlow::Continue(()) };
+        // (a long one stays a text cast, which reads it whole as the statement's constants are worked out, `long_lists`; not one of moments)
+        let Some((text, data_type)) = array_text(e).filter(|(text, t)| text.len() <= LONG || of_moments(t)) else { return ControlFlow::Continue(()) };
         match array_of(&text, &data_type) {
             Ok(made) => {
                 *e = made;
@@ -408,6 +401,14 @@ fn array_text(e: &ast::Expr) -> Option<(String, ast::DataType)> {
         ast::Expr::Cast { kind: ast::CastKind::Cast | ast::CastKind::DoubleColon, expr, data_type, .. } if is_array(data_type) => Some((quoted(expr)?.to_string(), data_type.clone())),
         ast::Expr::TypedString(typed) if is_array(&typed.data_type) => Some((text_of(&typed.value.value)?.to_string(), typed.data_type.clone())),
         _ => None,
+    }
+}
+
+/// Is `t` a list of TIMESTAMPTZ, each of whose texts the session's zone reads (`long_lists::zoned`)?
+fn of_moments(t: &ast::DataType) -> bool {
+    match t {
+        ast::DataType::Array(ast::ArrayElemTypeDef::SquareBracket(t, _) | ast::ArrayElemTypeDef::AngleBracket(t) | ast::ArrayElemTypeDef::Parenthesis(t)) => crate::long_lists::zoned(t) || of_moments(t),
+        _ => false,
     }
 }
 

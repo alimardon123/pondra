@@ -163,6 +163,21 @@ impl std::task::Wake for HandsOver {
     }
 }
 
+/// Said by a step that may hold its thread a while with no wait in it (a statement's parse, its plan), just before it: another
+/// thread of the runtime wakes and watches the sockets and the timers. A tokio worker watches them where it parks, and one
+/// that an event wakes runs what came of it itself. With nothing else to run it wakes no other, so while it planned one
+/// statement the node answered nobody, its other threads parked (12-27, 4 cores: a point read of 0.4 ms took up to 120 ms
+/// beside plans of 120 ms). Two empty tasks: the worker keeps the last it spawned for itself (its LIFO slot), and the one
+/// before it, or what stood there, goes to the queue, which wakes a parked worker. It finds little to run, and parks where
+/// the sockets are watched. On a page or a runtime of one thread there is no other to wake, and a program's own thread that waits
+/// for its answer (in process, no task) watches nothing.
+pub fn long_step() {
+    if tokio::task::try_id().is_some() && tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread) {
+        tokio::spawn(std::future::ready(()));
+        tokio::spawn(std::future::ready(()));
+    }
+}
+
 /// `start`, a plan's run starting (`query::gather`), with the queries' runtime entered where [`off_node`] would send its
 /// partition tasks there. DataFusion spawns them where it runs, so started with it entered they are that runtime's tasks
 /// at once, each without a wait for it on the node's runtime: such a wait was a task there whose end woke a parked thread
@@ -214,6 +229,9 @@ pub fn runtime() -> tokio::runtime::Builder {
     let mut b = tokio::runtime::Builder::new_multi_thread();
     let stack = if cfg!(debug_assertions) { 64 << 20 } else { 8 << 20 };
     b.enable_all().thread_stack_size(stack).thread_keep_alive(std::time::Duration::from_secs(1)).max_blocking_threads(most);
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() == 1) {
+        b.worker_threads(2); // (on one core too a second thread answers while the first plans, `long_step`: the system shares the core)
+    }
     b
 }
 
@@ -811,5 +829,33 @@ mod tests {
         }
         assert_eq!(live.load(SeqCst), 0, "none runs after the end");
         assert!(tasks.started.lists.iter().all(|l| l.lock().unwrap().tasks.is_empty()), "an ended list keeps none");
+    }
+
+    /// A task that holds its thread is no reason for another's timer to wait, where a thread is free (`long_step`): in most of
+    /// nine rounds, as a machine under load may be late for one. (With no `long_step` the thread whose park ended for the long
+    /// task was the one that watched the timers, and every other's waited for it.)
+    #[test]
+    fn a_long_step_leaves_the_watch_to_another_thread() {
+        use std::time::{Duration, Instant};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        let soon = rt.block_on(async {
+            let mut soon = 0;
+            for _ in 0..9 {
+                let other = tokio::spawn(async {
+                    let from = Instant::now();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    from.elapsed()
+                });
+                let long = tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    long_step();
+                    std::thread::sleep(Duration::from_millis(200));
+                });
+                soon += usize::from(other.await.unwrap() < Duration::from_millis(120));
+                long.await.unwrap();
+            }
+            soon
+        });
+        assert!(soon > 4, "{soon} of 9 timers fired while a task held its thread");
     }
 }

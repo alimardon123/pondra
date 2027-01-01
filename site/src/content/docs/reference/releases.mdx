@@ -9,6 +9,23 @@ Each release's changes are listed here, newest first. When you upgrade, read the
 pass. [Upgrade without stopping](/pondra/guides/upgrades/) gives the steps, and the table of which release can
 open which lake format.
 
+## 0.92
+
+What follows is what you may have to change when you come from 0.91.
+
+- **A Spark session with no place given is in memory.** `SparkSession.builder.getOrCreate()` made or opened the folder
+  `./lake`. It now keeps its tables in memory, as `pondra.connect()` does, and says so at the first one. To open the
+  folder you have, write `.config("spark.sql.warehouse.dir", "lake")`. That setting did nothing in 0.91, so a job that
+  sets it now keeps its tables there, and one that names a place Pondra can't use, such as `hdfs://`, is refused
+  ([Open a session](/pondra/guides/pyspark/#open-a-session)).
+- **Make each materialized view of a table with a `TTL` again.** A view kept from each change went on counting rows that
+  were past their time to live. A new one runs its whole query when the table changes, and once a minute. The views from
+  before keep their old way until you drop them and make them again. This holds for a view that joins such a table too.
+  Setting a `TTL` is refused while a view is kept from each change of the table, and the message says what to do
+  ([Let old rows expire](/pondra/guides/expire/#what-happens-to-views)).
+- **`format()` counts on from a named argument.** After `%2$s`, a plain `%s` takes the third value, as in Postgres. It took
+  the next one that no plain mark had taken.
+
 ## 0.91
 
 What follows is what you may have to change when you come from 0.90.
@@ -30,9 +47,14 @@ What follows is what you may have to change when you come from 0.90.
 - **JSON shows a `TIMESTAMPTZ` on the session's clock.** `to_json`, `row_to_json`, `json_agg` and the others wrote it in
   UTC in every session. Where a session has set its time zone, `"2024-03-01T00:00:00+00:00"` is now
   `"2024-03-01T05:30:00+05:30"`: the same instant.
+- **A type that you name for a file's column reads its values as a cast does.** With `types` or `columns`, a number in a JSON
+  file is refused for a `TIMESTAMP`, where `1700000000` was a moment in January 1970, and a `TIME` written `093000` is
+  09:30. Read the number as a `BIGINT` and write `to_timestamp(n)`.
 - **An interval's unit cuts what is smaller**, as in Postgres: `INTERVAL '1.5' DAY` is one day, where it was a day and a half.
 - **A list of dates goes by whole months.** `range(DATE '2024-01-31', DATE '2024-06-30', INTERVAL 1 MONTH)` has the last day
   of February, and each step starts from the one before it.
+- **A series of times goes over a clock change, and past the year 2262.** `generate_series` in a session's time zone ended
+  at a midnight that the zone's clock skips. Each time is now the one before it, moved by the step, as in Postgres.
 - **A `ROLLBACK` undoes what its transaction did to its session's temporary tables**, views, functions and secrets. It kept
   them before. `CREATE TEMP TABLE` in a transaction no longer says that it ran at once.
 - **A key of `pondra.toml` that isn't known is refused**, and the error names the one it means. `[branch]` describes

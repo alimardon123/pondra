@@ -706,7 +706,10 @@ pub(crate) fn carried(sql: &str) -> Option<Vec<crate::statement::Carried>> {
             let end = (when + 1..as_at).find(|&j| toks[j].3 && is_word(toks.get(j), "with") && matches!(toks.get(j + 1), Some((Token::LParen, ..)))).unwrap_or(as_at);
             out.push(part(&toks, when + 1, end, true)?);
         }
-        out.push(part(&toks, as_at + 1, toks.len(), false)?);
+        out.push(match toks.get(as_at + 1)?.0 {
+            Token::DollarQuotedString(_) | Token::SingleQuotedString(_) => routine_body(sql, &toks[as_at..], true)?.2,
+            _ => part(&toks, as_at + 1, toks.len(), false)?,
+        });
         return Some(out);
     }
     let body = routine_body(sql, &toks, what == Keyword::PROCEDURE);
@@ -856,9 +859,38 @@ pub(crate) fn bind_numbered(sql: &str, params: &HashMap<String, Value>) -> Optio
     if crate::vars::uses(sql) || crate::languages::calls(sql) || makes_code(sql) || crate::text::hint(sql).is_some() {
         return None;
     }
-    let value = |n: usize| written_in(params.get(&n.to_string())?).ok();
-    let edits = crate::text::numbered(sql).into_iter().map(|(r, n)| Some((r.start, r.end, value(n)?))).collect::<Option<Vec<_>>>()?;
+    let value = |at: usize, n: usize| match params.get(&n.to_string())? {
+        v @ Value::Array(_) if unnested(&sql.as_bytes()[..at]) => {
+            let mut list = literal(v).ok()?;
+            crate::long_lists::alone(&mut list); // (a bulk write's thousand values: one text to read, not a thousand)
+            Some(crate::text::print(&put(&list)))
+        }
+        v => written_in(v).ok(),
+    };
+    let edits = crate::text::numbered(sql).into_iter().map(|(r, n)| Some((r.start, r.end, value(r.start, n)?))).collect::<Option<Vec<_>>>()?;
     (!edits.is_empty()).then(|| crate::text::spliced(sql, edits)).flatten()
+}
+
+/// Is what comes after `before` an argument of `unnest(…)`, alone, in brackets or cast (`unnest($1::int[], CAST($2 AS text[]))`)?
+/// Looked for no farther back than a long call goes.
+fn unnested(before: &[u8]) -> bool {
+    let mut closed = 0;
+    for i in (before.len().saturating_sub(4096)..before.len()).rev() {
+        match before[i] {
+            b')' => closed += 1,
+            b'(' if closed > 0 => closed -= 1,
+            b'(' => {
+                let head = before[..i].trim_ascii_end();
+                let name = head.rsplit(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).next().unwrap_or_default();
+                if !(name.is_empty() || name.eq_ignore_ascii_case(b"cast")) {
+                    return name.eq_ignore_ascii_case(b"unnest");
+                }
+            }
+            b'\'' | b'"' | b';' => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A select's columns that use a parameter or a variable, and have no name, named as written
@@ -1679,7 +1711,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
 /// first, then it). The parts run as one where they can (`run_steps`). None: `sql` is neither.
 async fn steps(app: &App, sql: &str, who: Who, job: Option<&str>) -> Result<Option<Vec<(String, Option<String>)>>> {
     let parts = match verb(sql) {
-        v if v.eq_ignore_ascii_case("alter") => alter_steps(sql),
+        v if v.eq_ignore_ascii_case("alter") => unrested(&app.lake, sql, alter_steps(sql)).await?,
         // (a DROP SCHEMA … CASCADE with nothing outside to drop is one step, its own DROP: that one goes to `write::parse`, not here again)
         v if v.eq_ignore_ascii_case("drop") => {
             // (sent again when some of its steps had run: what it names and isn't there went then)
@@ -1822,12 +1854,55 @@ fn alter_steps(sql: &str) -> Option<Vec<(String, Option<String>)>> {
     if a.operations.len() < 2 && !a.operations.iter().any(adds_reference) {
         return None;
     }
-    let ops = std::mem::take(&mut a.operations);
-    Some(ops.into_iter().flat_map(split_reference).map(|op| {
-        let mut one = a.clone();
-        one.operations = vec![op];
+    let mut steps: Vec<Vec<ast::AlterTableOperation>> = vec![];
+    for op in std::mem::take(&mut a.operations).into_iter().flat_map(split_reference) {
+        // (`DROP CONSTRAINT t_pkey, ADD PRIMARY KEY (…)`: one step, whose copy of the rows makes both)
+        match (&op, steps.last_mut()) {
+            (ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. }, Some(last)) if crate::write::key_added(last, p).is_some() => last.push(op),
+            _ => steps.push(vec![op]),
+        }
+    }
+    if steps.len() < 2 {
+        return None;
+    }
+    Some(steps.into_iter().map(|operations| {
+        let one = ast::AlterTable { operations, ..a.clone() };
         (crate::text::sql(&Statement::AlterTable(one)), None) // (`sql`: a default of `- -3` would otherwise read back as a comment)
     }).collect())
+}
+
+/// `DROP CONSTRAINT k CASCADE` among the actions of an ALTER TABLE (`steps`, one each; None: `sql` is one action): the FOREIGN KEYs that
+/// rest on `k` go before it, each by its own table's ALTER, as a DROP TABLE … CASCADE drops those that name the table.
+async fn unrested(lake: &Lake, sql: &str, steps: Option<Vec<(String, Option<String>)>>) -> Result<Option<Vec<(String, Option<String>)>>> {
+    if !crate::text::contains_ci(sql, "cascade") {
+        return Ok(steps);
+    }
+    let mut out = vec![];
+    for (step, notice) in steps.unwrap_or_else(|| vec![(sql.to_string(), None)]) {
+        let mut stmts = crate::parsed::once(&step).unwrap_or_default();
+        let [Statement::AlterTable(a)] = &mut stmts[..] else {
+            out.push((step, notice));
+            continue;
+        };
+        let table = crate::ddl::local(lake, &object(&a.name)); // (None: another lake's, whose own path takes it)
+        let again = matches!(&a.operations[..], [gone @ .., ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. }] if crate::write::key_added(gone, p).is_some());
+        for op in &mut a.operations {
+            let ast::AlterTableOperation::DropConstraint { name, drop_behavior: behavior @ Some(ast::DropBehavior::Cascade), .. } = op else { continue };
+            let Some(table) = &table else { continue };
+            let Some(m) = crate::links::entry(lake, table).await? else { continue };
+            // (the table made again without it: they go in the commit that puts it there, `replace::Rewrite::cascade`)
+            if crate::constraints::is_key(table, &m, &crate::text::ident(name)) || again {
+                continue;
+            }
+            let gone = crate::txn::unlinked(table);
+            let mut keys = crate::links::rest_on(lake, table, &m, &crate::text::ident(name)).await?;
+            keys.retain(|k| !gone.contains(k));
+            views_reading(lake, table, keys, "reads", 0, &mut out).await?;
+            *behavior = None;
+        }
+        out.push((crate::text::sql(&stmts[0]), notice));
+    }
+    Ok((out.len() > 1).then_some(out))
 }
 
 /// `DROP TABLE t CASCADE` / `DROP VIEW v CASCADE` / `DROP MATERIALIZED VIEW m CASCADE` / `DROP FUNCTION f CASCADE` (and
@@ -2502,6 +2577,25 @@ mod tests {
     use super::*;
     use crate::expander::named_apart;
     use crate::text::args;
+
+    /// A list given for a parameter that `unnest` makes rows of is written as one text, and stands as an array anywhere else.
+    #[test]
+    fn a_long_list_that_is_unnested_is_bound_as_one_text() {
+        for before in ["SELECT unnest(", "SELECT * FROM UNNEST ($1::int[], ", "FROM unnest(CAST($1 AS INT[]), CAST(", "FROM unnest(($1)::numeric(10, 2)[], ("] {
+            assert!(unnested(before.as_bytes()), "{before}");
+        }
+        for before in ["", "SELECT ", "id = ANY(", "INSERT INTO t VALUES (1, ", "SELECT unnest($1), array_length(", "unnest('(', "] {
+            assert!(!unnested(before.as_bytes()), "{before}");
+        }
+        let ids: Vec<i64> = (1..=20).collect();
+        let params = HashMap::from([("1".to_string(), serde_json::json!(ids)), ("2".to_string(), serde_json::json!(vec![r#"it's, \ "q""#; 20]))]);
+        let sql = bind_numbered("INSERT INTO t SELECT * FROM unnest($1::int[], $2::text[]) WHERE x <> ALL($1)", &params).unwrap();
+        let ids = ids.iter().map(i64::to_string).collect::<Vec<_>>();
+        assert!(sql.starts_with(&format!("INSERT INTO t SELECT * FROM unnest((CAST('{{{}}}' AS BIGINT[]))::int[], (CAST('{{", ids.join(","))), "{sql}");
+        let words = r#""it''s, \\ \"q\"""#; // (the text's own quotes and backslash, inside the statement's)
+        assert!(sql.contains(&format!("(CAST('{{{}}}' AS TEXT[]))::text[]", [words; 20].join(","))), "{sql}");
+        assert!(sql.ends_with(&format!(" WHERE x <> ALL(([{}]))", ids.join(", "))), "{sql}");
+    }
 
     /// Every own procedure an extension adds keeps its names in one of `KEPT`'s lists, so a build without its part refuses a
     /// user's procedure under them too (`create`): one added later with a list of its own would leave a lean build free to

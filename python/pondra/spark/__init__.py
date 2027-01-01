@@ -1,7 +1,7 @@
 """PySpark's names over Pondra's frames: a PySpark job moves by changing its imports (ADR-023).
 
     from pondra.spark import SparkSession, functions as F, Window   # was: from pyspark.sql import …
-    spark = SparkSession.builder.remote("pondra://node:8080").getOrCreate()   # or .master("local[*]")
+    spark = SparkSession.builder.remote("pondra://node:8080").getOrCreate()   # with no remote: a lake in memory
     df = spark.table("orders").where(F.col("amount") > 100).groupBy("user").agg(F.sum("amount"))
     df.show(); df.toPandas(); df.write.mode("overwrite").saveAsTable("top")
 
@@ -17,8 +17,10 @@ import copy
 import inspect
 import itertools
 import math
+import os
 import re
 import sys
+import warnings
 import weakref
 
 from .. import client as _client
@@ -634,31 +636,96 @@ class Row(tuple):
 
 # ---------------------------------------------------------------- the session
 
+_SCHEMES = {"s3": "s3", "s3a": "s3", "s3n": "s3", "gs": "gs", "az": "az", "abfs": "abfs", "abfss": "abfss"}  # (a bucket's, as Hadoop and as we write it)
+
+
+def _warehouse(at):
+    """The lake `spark.sql.warehouse.dir` names: a folder (`file:/…` too), or a bucket's URL."""
+    at = os.fspath(at)
+    scheme, sep, rest = at.partition(":/")
+    if not sep or len(scheme) < 2:  # (`C:/lake` is a folder)
+        return at
+    if scheme.lower() == "file":
+        return "/" + rest.lstrip("/")
+    if scheme.lower() not in _SCHEMES:
+        raise ValueError(f"spark.sql.warehouse.dir={at}: tables aren't kept at {scheme}: here. Give a folder or a bucket (s3://, gs://, az://), "
+                         "or leave it out to keep them in memory")
+    return f"{_SCHEMES[scheme.lower()]}:/{rest}"
+
+
+def _where(options):
+    """The place a builder's options name: a node's address, a folder or a bucket. None: none of them."""
+    for key in ("spark.remote", "spark.pondra.lake"):
+        if options.get(key):
+            at = os.fspath(options[key])
+            if key == "spark.remote" and re.fullmatch(r"local(\[.*\])?", at):  # (Spark Connect's word for a session on this machine)
+                continue
+            return re.sub(r"^(pondra|sc)://", "http://", at)
+    return _warehouse(options["spark.sql.warehouse.dir"]) if options.get("spark.sql.warehouse.dir") else None
+
+
+def _same_place(a, b):
+    folder = lambda p: p if p is None or "://" in p or p == ":memory:" else os.path.abspath(p)
+    return folder(a) == folder(b)
+
+
+def _made(con):
+    """A table was made: on a lake in memory nobody asked for, that is said once, with how to keep it."""
+    if con._unkept:
+        con._unkept = False
+        print('pondra: this Spark session is in memory only, so its tables are gone when it ends. spark.con.save("lake") keeps them in a folder, '
+              'and so does a session opened with .config("spark.sql.warehouse.dir", "lake").', file=sys.stderr)
+
+
 class _Builder:
+    """`SparkSession.builder`. With no place given the session's lake is in memory, as `pondra.connect()`'s is. `remote(url)`,
+    `spark.pondra.lake` or Spark's own `spark.sql.warehouse.dir` names one that lasts."""
+
     def __init__(self):
-        self.url, self.options = None, {}
+        self.options = {}
 
     def remote(self, url):
-        self.url = url.replace("pondra://", "http://").replace("sc://", "http://")
-        return self
+        return self.config("spark.remote", url)
 
     def master(self, m):
-        return self  # (`local[*]`: a lake here, `spark.pondra.lake` or ./lake)
+        return self.config("spark.master", m)  # (kept for whoever asks: the node here uses this machine's cores)
 
-    def appName(self, _):
-        return self
+    def appName(self, name):
+        return self.config("spark.app.name", name)
 
-    def config(self, key=None, value=None, **_):
-        if key:
-            self.options[key] = value
+    def enableHiveSupport(self):
+        return self  # (the lake is its own metastore)
+
+    def config(self, key=None, value=None, conf=None, *, map=None):
+        """One setting, or those of a dict (`map=`) or of a `SparkConf` (`conf=`)."""
+        given = dict(map or {})
+        if conf is not None:
+            given.update(conf.getAll())
+        if key is not None:
+            given[key] = value
+        self.options.update(given)
         return self
 
     def getOrCreate(self):
-        if SparkSession._active is None:
-            token = self.options.get("spark.pondra.token")
-            con = _client.connect(self.url, token) if self.url else _client.connect(self.options.get("spark.pondra.lake", "lake"), token=token)
-            SparkSession._active = SparkSession(con)
+        """The session in use, given these settings too, or a new one."""
+        active = SparkSession._active
+        if active is None:
+            return self.create()
+        settings, place = self._settings(), _where(self.options)
+        if place is not None and not _same_place(place, active._place):
+            warnings.warn(f"a Spark session is open already, on {active._place or 'a lake in memory'}: getOrCreate() gives that one, not {place}. "
+                          "Stop it first (spark.stop()) to open another", stacklevel=2)
+        active._conf.update(settings)
+        return active
+
+    def create(self):
+        """A new session, which becomes the one in use."""
+        settings = self._settings()  # (one that is refused is refused before a node starts)
+        SparkSession._active = SparkSession._opened(_where(self.options), self.options.get("spark.pondra.token"), settings)
         return SparkSession._active
+
+    def _settings(self):
+        return {k: _conf_value(k, v) for k, v in self.options.items() if k != "spark.pondra.token"}
 
 
 class _BuilderProperty:
@@ -669,15 +736,57 @@ class _BuilderProperty:
 _ANSI_INTERVAL = re.compile(r"(?i)\bINTERVAL\s+'?[-+]?\d")  # (Spark SQL's typed interval literal: INTERVAL 1 YEAR, INTERVAL '1-2' YEAR TO MONTH)
 
 
+_MAKES_TABLE = re.compile(r"(?i)\s*CREATE\s+(OR\s+REPLACE\s+)?TABLE\b")
+
+
 class SparkSession:
     builder = _BuilderProperty()
     _active = None
 
     def __init__(self, con):
+        """A session on a Pondra connection. A shortcut of ours, which Spark hasn't: `SparkSession("lake")` takes a folder, a bucket's
+        URL or a node's address, as `builder.remote(…)` does, and is the session in use when there is none."""
+        self._place, self._given = None, {}
+        self._made, self._of = [], None  # (the sessions `newSession()` made from this one; the one it was made from)
+        if isinstance(con, _SparkContext):  # (`SparkSession(sc)`)
+            con = con._spark.con
+        elif isinstance(con, (str, os.PathLike)):
+            self._place = _where({"spark.remote": con})
+            con = _client.connect(self._place)
+            SparkSession._active = SparkSession._active or self
         self.con = con
         self.catalog = _Catalog(self)
         self.version = "4.0.0 (pondra)"
         self._conf = {}
+
+    @classmethod
+    def _opened(cls, place, token, settings):
+        con = _client.connect(place, token)
+        con._unkept = place is None
+        spark = cls(con)
+        spark._place, spark._given, spark._conf = place, settings, dict(settings)
+        return spark
+
+    def newSession(self):
+        """Another session on the same lake: the settings this one was opened with, and temporary views of its own."""
+        con = self.con._another()
+        con.__dict__["_global_temp"] = _global_views(self.con)  # (every session's, as an application's)
+        spark = type(self)(con)
+        spark._place, spark._given, spark._conf = self._place, self._given, dict(self._given)
+        spark._of = self._of or self
+        spark._of._made.append(spark)
+        return spark
+
+    @property
+    def sparkContext(self):
+        """What a job asks a SparkContext for beside RDDs, which aren't here (`_SparkContext`)."""
+        return _SparkContext(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.stop()
 
     @property
     def conf(self):
@@ -715,6 +824,8 @@ class SparkSession:
         while caller.f_globals.get("__name__") == errors.__name__:  # (past the wrapper that surfaces errors)
             caller = caller.f_back
         out = _sql_from(self.con, query, caller, names, params)
+        if _MAKES_TABLE.match(_client._code(query)):
+            _made(self.con)
         if shows and isinstance(out, Frame):  # (a command: run now, its rows a DataFrame's to go on from, as PySpark's are)
             rows = out.collect()
             return self.createDataFrame(rows if len(rows) else [], rows.column_names)
@@ -774,8 +885,13 @@ class SparkSession:
         return df
 
     def stop(self):
+        """Ends the session, and those `newSession()` made from it."""
         if SparkSession._active is self:  # (stopping another session leaves the active one be)
             SparkSession._active = None
+        for made in list(self._made):
+            made.stop()
+        if self._of is not None and self in self._of._made:
+            self._of._made.remove(self)
         self.con.close()
 
     @property
@@ -796,6 +912,55 @@ class SparkSession:
     @property
     def readStream(self):
         raise NotImplementedError("Structured Streaming: a materialized view keeps a query up to date as rows arrive (df.to_view(…, materialized=True))")
+
+
+_LOG_LEVELS = ("ALL", "DEBUG", "ERROR", "FATAL", "INFO", "OFF", "TRACE", "WARN")
+
+
+class _SparkContext:
+    """`spark.sparkContext`: the names jobs use to set up and to ask about the session. There is no JVM to log, so a log level
+    is checked and nothing more; a job's group and description are taken and not used."""
+
+    def __init__(self, spark):
+        self._spark = spark
+
+    appName = property(lambda self: self._spark._conf.get("spark.app.name", "pondra"))
+    master = property(lambda self: self._spark._conf.get("spark.master", "local[*]"))
+    version = property(lambda self: self._spark.version)
+    applicationId = property(lambda self: f"pondra-{self._spark.con.session}")
+    defaultParallelism = property(lambda self: os.cpu_count() or 1)
+    uiWebUrl = None
+
+    def setLogLevel(self, logLevel):
+        if str(logLevel).upper() not in _LOG_LEVELS:
+            raise ValueError(f"setLogLevel({logLevel!r}): {', '.join(_LOG_LEVELS)}")
+
+    def setJobGroup(self, groupId, description, interruptOnCancel=False):
+        pass
+
+    def setJobDescription(self, value):
+        pass
+
+    def getConf(self):
+        return self._spark.conf
+
+    def stop(self):
+        self._spark.stop()
+
+
+def _no_rdd(name, instead):
+    def refused(self, *_, **__):
+        raise NotImplementedError(f"sparkContext.{name}: RDDs and what they share aren't here; {instead}")
+    refused.__name__ = name
+    return refused
+
+
+for _name, _instead in {"parallelize": "spark.createDataFrame(rows) makes a DataFrame of them", "range": "spark.range(…) is a DataFrame of them",
+                        "emptyRDD": "spark.createDataFrame([], schema) is an empty DataFrame", "textFile": "spark.read.csv(path, schema) reads a file's lines as rows",
+                        "wholeTextFiles": "spark.read.csv, json and parquet read files as DataFrames",
+                        "broadcast": "a Python function reads its own module's names, and F.broadcast(df) is a join's hint",
+                        "accumulator": "count or sum in the query"}.items():
+    setattr(_SparkContext, _name, _no_rdd(_name, _instead))
 
 
 class _UDFs:
@@ -1103,6 +1268,15 @@ _CONF_DEFAULTS = {"spark.sql.ansi.enabled": "true", "spark.sql.mapKeyDedupPolicy
 _CONF_ANSWERS = {"spark.sql.ansi.enabled": {"true"}, "spark.sql.mapKeyDedupPolicy": {"exception", "last_win"}}  # (the values the node's answers keep)
 
 
+def _conf_value(key, value):
+    """A setting's value as text, or its refusal: one the node's answers don't follow."""
+    value = ("true" if value else "false") if isinstance(value, bool) else str(value)
+    if key in _CONF_ANSWERS and value.lower() not in _CONF_ANSWERS[key]:
+        raise NotImplementedError(f"{key}={value}: the node's answers don't follow this setting, so it is refused; "
+                                  "write the answer in spark.sql, or leave the setting as it is")
+    return value
+
+
 class _Conf:
     """PySpark's RuntimeConfig. A key the node's answers don't follow (ANSI mode off) is refused with a value that would
     change them; the others are kept, for the functions that read them (the time zone, the map key policy)."""
@@ -1111,11 +1285,7 @@ class _Conf:
         self._spark = spark
 
     def set(self, key, value):
-        value = ("true" if value else "false") if isinstance(value, bool) else str(value)
-        if key in _CONF_ANSWERS and value.lower() not in _CONF_ANSWERS[key]:
-            raise NotImplementedError(f"spark.conf.set({key}, {value}): the node's answers don't follow this setting, so it is refused; "
-                                      "write the answer in spark.sql, or leave the setting as it is")
-        self._spark._conf[key] = value
+        self._spark._conf[key] = _conf_value(key, value)
 
     def get(self, key, default=None):
         if key in self._spark._conf:
@@ -1128,6 +1298,10 @@ class _Conf:
 
     def unset(self, key):
         self._spark._conf.pop(key, None)
+
+    @property
+    def getAll(self):
+        return dict(self._spark._conf)
 
 
 def _unticked(name):
@@ -2915,7 +3089,9 @@ def _with(parts, options=None):
 def _create_as(con, f, name, replace=False, parts=(), options=None):
     """A frame's rows as a new table."""
     f = con._settled(f)
-    return con._run(f"CREATE {'OR REPLACE ' * bool(replace)}TABLE {_table_name(name)}{_with(parts, options)} AS {f.sql}", f._params, f._sent)
+    out = con._run(f"CREATE {'OR REPLACE ' * bool(replace)}TABLE {_table_name(name)}{_with(parts, options)} AS {f.sql}", f._params, f._sent)
+    _made(con)
+    return out
 
 
 def _as_theirs(con, f, name):
@@ -3145,6 +3321,7 @@ class DeltaTableBuilder:
         if self.there:
             self.spark.catalog._one([t for t in [self.spark.catalog._found(self.name)] if t], "TABLE_OR_VIEW", self.name)
         made = self.spark.con._run(f"{self.verb} {_table_name(self.name)} ({', '.join(self.cols)}){_with(self.parts, self.opts)}")
+        _made(self.spark.con)
         if self.says and not made.get("exists"):  # (IF NOT EXISTS leaves the one that is there as it is)
             self.spark.con.comment_on("TABLE", self.name, self.says)
         return DeltaTable.forName(self.spark, self.name)

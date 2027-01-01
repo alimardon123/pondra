@@ -74,10 +74,11 @@ pub async fn check(lake: &Lake, table: &str, meta: &TableMeta, old: Option<&Reco
         key_check(lake, table, meta, old, new, shaped).await?;
     }
     for c in named.constraints.iter().filter(|c| c.is_checked_unique()) {
+        let new = &*crate::over::rows(&named, new, &c.columns)?;
         if let Some(key) = twice(new, &c.columns, &named.key)? {
             return Err(violated(table, &c.name, &c.columns, key));
         }
-        if keeps(old, new, &c.columns)? {
+        if keeps(&named, c, old, new)? {
             continue;
         }
         if let Some(key) = kept(lake, table, meta, &c.columns, old, new, plain).await? {
@@ -94,23 +95,25 @@ pub(crate) fn gives(named: &TableMeta, old: &[RecordBatch], new: &[RecordBatch])
     let (old, new) = (one(old)?, one(new)?);
     let Some(new) = new.filter(|n| n.num_rows() > 0) else { return Ok(false) };
     for c in named.constraints.iter().filter(|c| c.is_checked_unique()) {
-        if !keeps(old.as_ref(), &new, &c.columns)? {
+        if !keeps(named, c, old.as_ref(), &new)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Does each of the `new` rows have the value of `columns` that its own `old` version (by `_row_id`) has? It was that row's alone, so
+/// Does each of the `new` rows have the value of UNIQUE `c` that its own `old` version (by `_row_id`) has? It was that row's alone, so
 /// the table has no other to look for: most UPDATEs leave a UNIQUE as it is, or set it to what it was, as an ORM that writes every
 /// column does. A query a change costs more than all the rest of it.
-fn keeps(old: Option<&RecordBatch>, new: &RecordBatch, columns: &[String]) -> Result<bool> {
+fn keeps(named: &TableMeta, c: &Constraint, old: Option<&RecordBatch>, new: &RecordBatch) -> Result<bool> {
     use datafusion::arrow::{array::ArrayRef, compute::cast, datatypes::DataType, row::{RowConverter, SortField}};
-    let Some(old) = old.filter(|o| o.num_rows() > 0) else { return Ok(false) };
+    let read = |b: &RecordBatch| crate::over::reads(c).iter().all(|n| b.column_by_name(n).is_some());
+    let Some(old) = old.filter(|o| o.num_rows() > 0 && read(o) && read(new)) else { return Ok(false) };
+    let (old, new, columns) = (crate::over::rows(named, old, &c.columns)?, crate::over::rows(named, new, &c.columns)?, &c.columns);
     // (a scan's texts may be views where a statement's are not: read as one type)
     let one = |c: &ArrayRef| if c.data_type().is_string() { cast(c, &DataType::Utf8View).ok() } else { Some(c.clone()) };
     let of = |b: &RecordBatch| [crate::text::ROW_ID].into_iter().chain(columns.iter().map(String::as_str)).map(|c| b.column_by_name(c).and_then(one)).collect::<Option<Vec<_>>>();
-    let (Some(had), Some(have)) = (of(old), of(new)) else { return Ok(false) };
+    let (Some(had), Some(have)) = (of(&old), of(&new)) else { return Ok(false) };
     if had.iter().zip(&have).any(|(a, b)| a.data_type() != b.data_type()) {
         return Ok(false);
     }
@@ -199,8 +202,8 @@ pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch
     // (a COMMIT's entry may call a column otherwise than the lake it reads does: `lake_names`)
     let names: Vec<String> = keys.schema().fields().iter().map(|f| f.name().clone()).collect();
     let Some(now) = read_as(lake, table, meta).await? else { return Ok(None) };
-    let Some(lake_cols) = lake_names(&now, meta, &names)? else { return Ok(None) };
-    let found = holders(lake, table, &meta.typed_rows(keys.clone())?, lake.visible(), "", " LIMIT 1", &lake_cols).await?;
+    let Some(on) = on_there(&now, meta, &names)? else { return Ok(None) };
+    let found = holders(lake, table, &meta.typed_rows(keys.clone())?, lake.visible(), &on, " LIMIT 1").await?;
     Ok(found.first().map(|i| shown(keys.columns(), *i)))
 }
 
@@ -225,12 +228,9 @@ fn lake_names(now: &TableMeta, stored: &TableMeta, sql: &[String]) -> Result<Opt
     Ok(Some(names))
 }
 
-/// Column `lake` of the table `t` stands for, given out as `sql`.
-fn column_as(lake: &str, sql: &str) -> String {
-    match lake == sql {
-        true => format!("t.{}", quoted(sql)),
-        false => format!("t.{} AS {}", quoted(lake), quoted(sql)),
-    }
+/// The ON that joins a row `t` of the table as `now` has it to a row `n` of `columns` (`lake_names`'; a UNIQUE's computed ones too).
+fn on_there(now: &TableMeta, stored: &TableMeta, columns: &[String]) -> Result<Option<String>> {
+    crate::over::on(columns, &|c| Ok(lake_names(now, stored, &[c.to_string()])?.map(|n| format!("t.{}", quoted(&n[0])))), None)
 }
 
 /// `keys` (one row per key, its columns as SQL names them) with each column marked as the type `table` holds it as
@@ -276,9 +276,10 @@ pub async fn held_of(lake: &Lake, table: &str, rows: &RecordBatch, on: &[String]
     }
     let keys = typed_keys(lake, table, RecordBatch::try_from_iter(columns)?).await?;
     let near = own.then(|| crate::change::narrowed(&keys, on, "t")).flatten().map(|near| format!(" AND {near}")).unwrap_or_default();
+    let on = crate::over::on(on, &|c| Ok(Some(format!("t.{}", quoted(c)))), None)?.unwrap_or_default();
     // (a row with a NULL is held by none: `=` matches none)
     let mut held = vec![false; keys.num_rows()];
-    holders(lake, table, &keys, upto, &near, "", on).await?.into_iter().for_each(|i| held[i] = true);
+    holders(lake, table, &keys, upto, &(on + &near), "").await?.into_iter().for_each(|i| held[i] = true);
     Ok(datafusion::arrow::array::BooleanArray::from(held))
 }
 
@@ -370,14 +371,13 @@ pub async fn violations(lake: &Lake, object: &str, c: &Constraint, at: u64) -> R
 
 /// Which of `keys` (columns as SQL names them, one row per key, marked as the table holds them: `typed_keys`) a row of `table` holds as
 /// of `upto`, by their places, in no order, one for each row that does. One query, the keys as a table of their own, so the files'
-/// key ranges prune; `lake_cols` are the names `t` has `keys`' columns under, in their order, `near` is more for its ON to ask, `limit`
+/// key ranges prune; `on` is what it asks of a row `t` of the table and a key `n` (`over::on`), `limit`
 /// ends it. The leader's check: every row, granted or not.
-async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, near: &str, limit: &str, lake_cols: &[String]) -> Result<Vec<usize>> {
+async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, on: &str, limit: &str) -> Result<Vec<usize>> {
     use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
     const AT: &str = "__pondra_at"; // (a key's place, so no key's value is read back and looked for again)
-    let on = keys.schema().fields().iter().zip(lake_cols).map(|(f, l)| format!("t.{} = n.{}", quoted(l), quoted(f.name()))).collect::<Vec<_>>().join(" AND ");
-    let sql = format!("SELECT n.{AT} FROM {} AS t JOIN __pondra_keys AS n ON {on}{near}{limit}", crate::write::sql_name(table));
+    let sql = format!("SELECT n.{AT} FROM {} AS t JOIN __pondra_keys AS n ON {on}{limit}", crate::write::sql_name(table));
     let ctx = every_row(lake, &sql, upto).await?;
     let fields: Vec<_> = keys.schema().fields().iter().cloned().chain([Arc::new(Field::new(AT, DataType::Int64, false))]).collect();
     let at = Arc::new(Int64Array::from_iter_values(0..keys.num_rows() as i64)) as ArrayRef;
@@ -391,12 +391,11 @@ async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, near: 
 /// are read under the names its entry has there (`lake_names`).
 async fn kept(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], old: Option<&RecordBatch>, new: &RecordBatch, plain: bool) -> Result<Option<String>> {
     let Some(now) = read_as(lake, table, stored).await? else { return Ok(None) };
-    let Some(lake_cols) = lake_names(&now, stored, columns)? else { return Ok(None) };
+    let Some(on) = on_there(&now, stored, columns)? else { return Ok(None) };
     let meta = stored.logical_ref();
     if let Some(found) = kept_at_hand(lake, table, &now, stored, columns, old, new, plain).await? {
         return Ok(found);
     }
-    let on = lake_cols.iter().zip(columns).map(|(l, c)| format!("t.{} = n.{}", quoted(l), quoted(c))).collect::<Vec<_>>().join(" AND ");
     let given = columns.iter().map(|c| format!("n.{} IS NOT NULL", quoted(c))).collect::<Vec<_>>().join(" AND ");
     // (a key's new version replaces its row. A join, never a subquery's WHERE: there `t.id` would be read in the new rows alone first,
     // as the field `id` of a column the user named `t`)
@@ -405,7 +404,7 @@ async fn kept(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], 
         // (no key, a plain INSERT, or a key column the lake hasn't: no row there holds its value, so none is replaced)
         _ => String::new(),
     };
-    let mut sql = format!("SELECT {} FROM {} AS t JOIN __pondra_new AS n ON {on}{replaced} WHERE {given}", lake_cols.iter().zip(columns).map(|(l, c)| column_as(l, c)).collect::<Vec<_>>().join(", "), crate::write::sql_name(table));
+    let mut sql = format!("SELECT {} FROM {} AS t JOIN __pondra_new AS n ON {on}{replaced} WHERE {given}", columns.iter().enumerate().map(|(i, c)| format!("n.{} AS c{i}", quoted(c))).collect::<Vec<_>>().join(", "), crate::write::sql_name(table));
     if old.is_some_and(|o| o.num_rows() > 0) {
         sql += &format!(" AND t.{0} NOT IN (SELECT {0} FROM __pondra_old)", crate::text::ROW_ID); // (the rows the change replaces)
     }
@@ -424,31 +423,34 @@ async fn kept(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], 
 /// query planned for each took longer than all else of an INSERT. `now`: the table as the lake has it. None: a query answers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn kept_at_hand(lake: &Lake, table: &str, now: &TableMeta, stored: &TableMeta, columns: &[String], old: Option<&RecordBatch>, new: &RecordBatch, plain: bool) -> Result<Option<Option<String>>> {
-    use datafusion::arrow::{array::{Array, BooleanArray}, compute::filter_record_batch};
-    // (a table whose columns were renamed, or whose rows run out or are merged, is a query's to read)
-    if !crate::serve::pointable(now) || lake_names(now, stored, columns)?.as_deref() != Some(columns) {
+    let (named, meta) = (now.logical_ref(), stored.logical_ref());
+    let reads = meta.constraints.iter().find(|c| c.over.is_some() && c.columns == columns).map_or(columns, crate::over::reads);
+    // (a table whose columns were renamed, or whose rows run out or are merged, is a query's to read too)
+    if !crate::serve::pointable(now) || lake_names(now, stored, reads)?.as_deref() != Some(reads) {
         return Ok(None);
     }
-    let (now, meta) = (now.logical_ref(), stored.logical_ref());
+    let now = named;
     if now.key.is_empty() || now.key != meta.key {
         return Ok(None);
     }
     let named = |b: &RecordBatch| RecordBatch::try_from_iter(columns.iter().map(|c| Ok((c.as_str(), b.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))?))).collect::<Result<Vec<_>>>()?).map_err(anyhow::Error::from);
-    let values = named(new)?;
-    let given: BooleanArray = (0..values.num_rows()).map(|i| Some(values.columns().iter().all(|c| c.is_valid(i)))).collect();
-    let values = filter_record_batch(&values, &given)?; // (NULLs are distinct)
+    let values = crate::txn::valued(&named(new)?)?; // (NULLs are distinct)
     if values.num_rows() == 0 {
         return Ok(Some(None));
     }
+    let Some(asked) = crate::over::as_they_are(&values)? else { return Ok(None) };
     let stored = crate::txn::stored_as(lake, table);
-    let Some(found) = crate::serve::by_column::holding(lake, stored.as_deref().unwrap_or(table), &now, &values).await? else { return Ok(None) };
+    let Some(found) = crate::serve::by_column::holding(lake, stored.as_deref().unwrap_or(table), &now, &asked, reads).await? else { return Ok(None) };
+    let found = crate::over::rows(&meta, &found, columns)?;
     let texts = |b: &RecordBatch, of: &[String]| crate::txn::key_texts(b, of);
     // (the rows the change replaces: its old ones, and those of the keys it writes, but for a plain INSERT)
     let mut replaced = std::collections::HashSet::new();
     for b in old.into_iter().chain((!plain).then_some(new)) {
         replaced.extend(texts(b, &meta.key)?);
     }
-    let held: std::collections::HashSet<String> = texts(&found, columns)?.into_iter().zip(texts(&found, &meta.key)?).filter(|(_, key)| !replaced.contains(key)).map(|(value, _)| value).collect();
+    // (a computed column that is NULL for a row found, whose WHERE it doesn't meet, holds no value: its text is another's)
+    let holds = |i: usize, key: &String| crate::txn::has_each(&found, columns, i) && !replaced.contains(key);
+    let held: std::collections::HashSet<String> = texts(&found, columns)?.into_iter().zip(texts(&found, &meta.key)?).enumerate().filter(|(i, (_, key))| holds(*i, key)).map(|(_, (value, _))| value).collect();
     let first = texts(&values, columns)?.iter().position(|value| held.contains(value)); // (the statement's first, as Postgres names it)
     Ok(Some(first.map(|i| shown(values.columns(), i))))
 }
@@ -473,7 +475,9 @@ pub enum Change {
     /// `TableMeta::unproven`). Its own variant so that a leader from before refuses it by name, rather than looking at the rows as an
     /// `AddCheck` would. An empty name: named as an `AddRule` is (`named_check`).
     AddUnproven(String, String),
-    Drop { name: String, if_exists: bool },
+    /// `cascade`: with the FOREIGN KEYs that rest on it. A PRIMARY KEY's is read (`write::key_dropped`); any other's is taken apart before
+    /// (`routines::unrested`).
+    Drop { name: String, if_exists: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] cascade: bool },
     /// A check named or not (an empty name: named here, among the table's, `rules::check_name`): a plain CHECK given no
     /// name, or one that keeps (EXPECT) or leaves out (ON VIOLATION DROP ROW) a row, which `rules::create::listed` reads.
     AddRule(crate::rules::Expect),
@@ -516,7 +520,7 @@ pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Chang
         },
         ast::AlterTableOperation::ValidateConstraint { name } => Ok(Change::Validate { name: crate::text::ident(name), met: None }),
         ast::AlterTableOperation::RenameConstraint { old_name, new_name } => Ok(Change::Rename { name: crate::text::ident(old_name), to: crate::text::ident(new_name) }),
-        ast::AlterTableOperation::DropConstraint { if_exists, name, .. } => Ok(Change::Drop { name: crate::text::ident(name), if_exists: *if_exists }),
+        ast::AlterTableOperation::DropConstraint { if_exists, name, drop_behavior } => Ok(Change::Drop { name: crate::text::ident(name), if_exists: *if_exists, cascade: *drop_behavior == Some(ast::DropBehavior::Cascade) }),
         _ => return None,
     })
 }
@@ -716,7 +720,7 @@ fn primary_key(p: &TableMeta, enforced: bool) -> &[String] {
 /// For an `enforced` key, one Pondra keeps.
 pub(crate) fn keyed_by(p: &TableMeta, keys: &[String], enforced: bool) -> bool {
     let same = |set: &[String]| set.len() == keys.len() && keys.iter().all(|k| set.contains(k));
-    same(primary_key(p, enforced)) || p.constraints.iter().any(|k| (k.is_checked_unique() || (!enforced && matches!(k.kind, Kind::Unique | Kind::PrimaryKey))) && same(&k.columns))
+    same(primary_key(p, enforced)) || p.constraints.iter().any(|k| (k.is_plain_unique() || (!enforced && matches!(k.kind, Kind::Unique | Kind::PrimaryKey))) && same(&k.columns))
 }
 
 /// Is link `c`'s parent in the catalog still, with the key it names? What a transaction's COMMIT asks of one that another
@@ -764,19 +768,27 @@ pub(crate) async fn may_reference(lake: &Lake, table: &str, c: &Constraint, scop
     Ok(())
 }
 
-/// Each FOREIGN KEY a statement adds, CREATE TABLE's and ALTER TABLE … ADD CONSTRAINT's, asked of its maker (`may_reference`);
-/// CREATE OR ALTER TABLE's, every link it names, kept or new; CREATE TABLE … CLONE's, every link its source has (the clone
-/// takes them whole: 12-09 audit M10), with IF NOT EXISTS too. A CREATE whose constraints don't read is left to its own
-/// refusal, later.
+/// Each FOREIGN KEY a statement makes (`links_made`), asked of its maker (`may_reference`).
 pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::rights::Scope) -> Result<()> {
+    for (table, k) in links_made(lake, stmt).await? {
+        may_reference(lake, &table, &k, scope).await?;
+    }
+    Ok(())
+}
+
+/// The constraints a statement gives a table, each with that table, among them every FOREIGN KEY it makes: CREATE TABLE's and ALTER
+/// TABLE … ADD CONSTRAINT's; the one an ALTER CONSTRAINT makes ENFORCED, as it will be; CREATE OR ALTER TABLE's, kept or new; CREATE
+/// TABLE … CLONE's, all its source has (the clone takes them whole: 12-09 audit M10), with IF NOT EXISTS too. A statement whose
+/// table isn't here, or whose constraints don't read, is left to its own refusal, later. Read by who may make one (`may_reference_in`) and by
+/// a project's fence (`protect::outside`).
+pub(crate) async fn links_made(lake: &Lake, stmt: &crate::write::Stmt) -> Result<Vec<(String, Constraint)>> {
+    let mut out = vec![];
     match stmt {
         crate::write::Stmt::Create(c) => {
             let table = crate::text::object(&c.name);
-            let Ok((_, links)) = crate::rules::create::carried(c) else { return Ok(()) };
-            let Ok(all) = crate::rules::create::constraints_of(c, &table, &links) else { return Ok(()) };
-            for k in &all {
-                may_reference(lake, &table, k, scope).await?;
-            }
+            let Ok(what) = crate::rules::create::carried(c) else { return Ok(out) };
+            let Ok(all) = crate::rules::create::constraints_of(c, &table, &what.links) else { return Ok(out) };
+            out.extend(all.into_iter().map(|k| (table.clone(), k)));
         }
         crate::write::Stmt::Ddl(ds) => {
             for mut d in ds {
@@ -785,29 +797,16 @@ pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, sco
                     d = &**then;
                 }
                 match d {
-                    crate::ddl::Ddl::Constraint { table, change: Change::Add(k, _) } => may_reference(lake, table, k, scope).await?,
-                    // (an ALTER that makes a FOREIGN KEY enforced reads its parent as an ADD does: the link it names is the entry's)
+                    crate::ddl::Ddl::Constraint { table, change: Change::Add(k, _) } => out.push((table.clone(), k.clone())),
+                    // (it reads its parent, and can refuse its deletes, as an ADD does: the link it names is the entry's)
                     crate::ddl::Ddl::Constraint { table, change: Change::Alter { name, enforced: Some(true), .. } } => {
-                        let meta = lake.cat.get::<TableMeta>(&crate::store::table_key(table)).await?;
-                        for k in meta.iter().flat_map(|m| &m.constraints).filter(|k| k.name == *name) {
-                            may_reference(lake, table, k, scope).await?;
-                        }
+                        let named = kept_on(lake, table).await?.into_iter().filter(|k| k.name == *name);
+                        out.extend(named.map(|k| (table.clone(), Constraint { enforced: true, ..k })));
                     }
-                    // (CREATE TABLE … CLONE: the source's constraints come with the copy, so each link it has is asked of the clone)
-                    crate::ddl::Ddl::Clone { name, from } => {
-                        let (elsewhere, source) = crate::ddl::resolve(lake, from).await?;
-                        let meta = match elsewhere {
-                            Some(_) => None, // (an attached lake's: `clone` refuses it)
-                            None => lake.cat.get::<TableMeta>(&crate::store::table_key(&source)).await?, // (no table: `clone` refuses it)
-                        };
-                        for k in meta.iter().flat_map(|m| &m.constraints) {
-                            may_reference(lake, name, k, scope).await?;
-                        }
-                    }
-                    // (CREATE OR ALTER TABLE: the table it says, as a CREATE TABLE, every link it names asked)
+                    crate::ddl::Ddl::Clone { name, from } => out.extend(kept_on(lake, from).await?.into_iter().map(|k| (name.clone(), k))),
                     crate::ddl::Ddl::Object(crate::objects::Op::OrAlterTable { sql, .. }) => {
                         if let Some(made @ crate::write::Stmt::Create(_)) = crate::write::parse(sql) {
-                            Box::pin(may_reference_in(lake, &made, scope)).await?;
+                            out.extend(Box::pin(links_made(lake, &made)).await?);
                         }
                     }
                     _ => {}
@@ -816,7 +815,14 @@ pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, sco
         }
         _ => {}
     }
-    Ok(())
+    Ok(out)
+}
+
+/// The constraints of the table a statement names `name`: none of a table that isn't there, or is an attached lake's (its statement
+/// refuses it). A name that can't be looked up is an error, never none: a fence asks this.
+async fn kept_on(lake: &Lake, name: &str) -> Result<Vec<Constraint>> {
+    let (None, own) = crate::ddl::resolve(lake, name).await? else { return Ok(vec![]) };
+    Ok(lake.cat.get::<TableMeta>(&crate::store::table_key(&own)).await?.map_or(vec![], |m| m.constraints))
 }
 
 /// `puts` committed, then the flushes sequenced before them waited for (the sequencer's block): every write that reads
@@ -1011,6 +1017,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             // (the link an ALTER made enforced, as it was: what a refusal or a cancelled ALTER puts back, `unnamed_or`)
             let back = before.constraints.iter().find(|k| k.name == name).cloned();
             ruled(table, &mut m, &Rule::Key(c.clone()))?;
+            crate::over::format(lake, std::slice::from_ref(&c)).await?;
             if let (true, Some(k)) = (c.is_held_link(), m.constraints.last_mut()) {
                 k.held.unproven = true; // (until its rows are looked at, below: a leader that dies meanwhile leaves a NOT VALID key, never one that says what it isn't)
             }
@@ -1104,7 +1111,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
         Change::Validate { name, met } => {
             let short = table.rsplit('.').next().unwrap_or(table);
             if !taken(table, &m, &name) {
-                return Err(crate::codes::coded("42704", format!("constraint \"{name}\" of relation \"{short}\" does not exist")));
+                return Err(no_constraint(table, &name));
             }
             let not_fk = || crate::codes::coded("42809", format!("constraint \"{name}\" of relation \"{short}\" is not a foreign key, check, or not-null constraint"));
             let found = m.constraints.iter().find(|c| c.name == name).cloned();
@@ -1137,7 +1144,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
         Change::Alter { name, defer, enforced } => {
             let short = table.rsplit('.').next().unwrap_or(table);
             if !taken(table, &m, &name) {
-                return Err(crate::codes::coded("42704", format!("constraint \"{name}\" of relation \"{short}\" does not exist")));
+                return Err(no_constraint(table, &name));
             }
             if enforced == Some(false) {
                 was = Some(m.clone()); // (a key let go of: its parent is let off, as `let_off` does for a DROP)
@@ -1165,7 +1172,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             }
             serde_json::json!({"table": table, "constraint": name})
         }
-        Change::Drop { name, if_exists } => {
+        Change::Drop { name, if_exists, .. } => {
             if is_key(table, &m, &name) {
                 return Err(crate::codes::coded("0A000", format!("constraint \"{name}\" of relation \"{table}\" is its PRIMARY KEY, which is how a table keeps its rows, so it isn't dropped in place: a table without one is made of its rows (CREATE TABLE … AS SELECT * FROM {})", crate::write::sql_name(table))));
             }
@@ -1173,16 +1180,10 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             if m.constraints.iter().any(|c| c.name == name && c.is_checked_unique()) {
                 let uses = crate::links::rest_on(lake, table, &m, &name).await?;
                 if !uses.is_empty() {
-                    return Err(crate::ddl::still_used(&format!("constraint {name} on table {table}"), "read", &uses, None)); // (2BP01; DROP INDEX comes here too)
+                    return Err(crate::ddl::constraint_used(&name, table, &uses)); // (2BP01; DROP INDEX comes here too)
                 }
             }
-            let Some(lost) = unruled(&mut m, &name) else {
-                if !if_exists {
-                    return Err(crate::codes::coded("42704", format!("constraint \"{name}\" of relation \"{table}\" does not exist")));
-                }
-                let notice = format!("constraint \"{name}\" of relation \"{table}\" does not exist, skipping");
-                return Ok(serde_json::json!({"table": table, "constraint": name, "exists": false, "notice": notice}));
-            };
+            let Some(lost) = unruled(&mut m, &name) else { return none_dropped(table, &name, if_exists) };
             gone = lost; // (a whole-table rule's running totals go with it)
             serde_json::json!({"table": table, "constraint": name, "dropped": true})
         }
@@ -1309,8 +1310,9 @@ fn asked(from: &str, rule: &Rule) -> String {
         Rule::NotNull(column) => format!("SELECT count(*) AS n FROM {from} WHERE \"{}\" IS NULL", column.replace('"', "\"\"")),
         Rule::Check(_, cond) => format!("SELECT count(*) AS n FROM {from} WHERE NOT ({cond})"),
         Rule::Key(c) => {
-            let cols = c.columns.iter().map(|k| quoted(k)).collect::<Vec<_>>().join(", ");
-            let given = c.columns.iter().map(|k| format!("{} IS NOT NULL", quoted(k))).collect::<Vec<_>>().join(" AND ");
+            let columns = crate::over::in_table(&c.columns);
+            let given = columns.iter().map(|k| format!("{k} IS NOT NULL")).collect::<Vec<_>>().join(" AND ");
+            let cols = columns.join(", ");
             format!("SELECT {cols} FROM {from} WHERE {given} GROUP BY {cols} HAVING count(*) > 1 LIMIT 1")
         }
     }
@@ -1358,6 +1360,7 @@ pub(crate) fn ruled(table: &str, m: &mut TableMeta, rule: &Rule) -> Result<()> {
         Rule::Key(c) => {
             ensure!(!taken(table, m, &c.name), name_taken(table, &c.name, c.is_checked_unique() && index_named(table, m, &c.name)));
             let columns = stored_of(table, m, &c.columns)?;
+            crate::over::planned(m, c)?;
             m.constraints.push(Constraint { columns, ..c.clone() });
         }
     }
@@ -1385,7 +1388,7 @@ pub(crate) fn rules_new(m: &TableMeta, now: &TableMeta) -> Vec<Rule> {
     let stored = |t: &TableMeta, e: &str| crate::rules::alter::check_by_stored(e, t.live().map(|(s, n, _)| (n, s)));
     // (a NOT VALID CHECK is no rule whose rows are looked at here: VALIDATE looks at them. One `now` has unproven is not there already)
     let checks = m.checks.iter().filter(|(n, _)| m.check_unproven(n).is_none()).filter(|(n, e)| !now.checks.iter().any(|(on, oe)| on == n && stored(now, oe) == stored(m, e) && now.check_unproven(n).is_none())).map(|(n, e)| Rule::Check(n.clone(), e.clone()));
-    let uniques = m.constraints.iter().filter(|c| c.is_checked_unique() && !now.constraints.iter().any(|o| o.is_checked_unique() && o.name == c.name && o.columns == c.columns)).map(|c| {
+    let uniques = m.constraints.iter().filter(|c| c.is_checked_unique() && !now.constraints.iter().any(|o| o.is_checked_unique() && o.name == c.name && crate::over::by_stored(o, now) == crate::over::by_stored(c, m))).map(|c| {
         let columns = c.columns.iter().map(|s| m.name_of(s).to_string()).collect();
         Rule::Key(Constraint { columns, ..c.clone() })
     });
@@ -1401,7 +1404,7 @@ pub(crate) async fn rules_met(lake: &Lake, name: &str, now: Option<&TableMeta>, 
         let (cols, unique) = match rule {
             Rule::NotNull(c) => (vec![c.clone()], false),
             Rule::Check(_, cond) => (then.live().filter(|(_, n, _)| crate::rules::alter::check_reads(cond, n)).map(|(_, n, _)| n.to_string()).collect::<Vec<String>>(), false),
-            Rule::Key(c) => (c.columns.clone(), true),
+            Rule::Key(c) => (crate::over::reads(c).to_vec(), true),
         };
         // (a CHECK that reads no column still needs one to be looked at: its first)
         let cols: Vec<String> = match cols.is_empty() {
@@ -1425,11 +1428,12 @@ pub(crate) async fn rules_met(lake: &Lake, name: &str, now: Option<&TableMeta>, 
 
 /// The stored names of a constraint's columns, given by SQL's names in `m`.
 fn stored_of(table: &str, m: &TableMeta, names: &[String]) -> Result<Vec<String>> {
-    names.iter().map(|n| m.stored(n).map(str::to_string).ok_or_else(|| anyhow::anyhow!("column \"{n}\" of relation \"{table}\" does not exist"))).collect()
+    let of = |n: &String| m.stored(n).or_else(|| crate::over::is_computed(n).then_some(n.as_str())).map(str::to_string);
+    names.iter().map(|n| of(n).ok_or_else(|| anyhow::anyhow!("column \"{n}\" of relation \"{table}\" does not exist"))).collect()
 }
 
 /// Is `n` what the key of `table` is called.
-fn is_key(table: &str, m: &TableMeta, n: &str) -> bool { !m.key.is_empty() && m.key_called(table) == n }
+pub(crate) fn is_key(table: &str, m: &TableMeta, n: &str) -> bool { !m.key.is_empty() && m.key_called(table) == n }
 
 /// Is `n` the name of one that is an index in Postgres, whose name is a relation's: the key's, an enforced UNIQUE's.
 pub(crate) fn index_named(table: &str, m: &TableMeta, n: &str) -> bool { is_key(table, m, n) || m.constraints.iter().any(|c| c.name == n && c.is_checked_unique()) }
@@ -1447,7 +1451,7 @@ pub(crate) fn index_names(table: &str, m: &TableMeta) -> Vec<String> {
 pub(crate) async fn unique_named(lake: &Lake, table: &str, m: &TableMeta, c: &mut Constraint, if_not_exists: bool, names: &crate::index::Names) -> Result<bool> {
     let (schema, short) = crate::text::split(table);
     if c.name.is_empty() {
-        let base = crate::text::join(schema, &format!("{short}_{}_{}", c.columns.join("_"), if c.index { "idx" } else { "key" }));
+        let base = crate::text::join(schema, &format!("{short}_{}_{}", c.columns.iter().map(|c| crate::over::word(c)).collect::<Vec<_>>().join("_"), if c.index { "idx" } else { "key" }));
         let free = names.free(lake, &base, &|n| taken(table, m, crate::text::split(n).1)).await?;
         c.name = crate::text::split(&free).1.to_string();
         return Ok(false);
@@ -1455,6 +1459,20 @@ pub(crate) async fn unique_named(lake: &Lake, table: &str, m: &TableMeta, c: &mu
     let there = names.taken(lake, &crate::text::join(schema, &c.name)).await?;
     ensure!(!there || if_not_exists, name_taken(table, &c.name, true));
     Ok(there)
+}
+
+/// The refusal (42704) of an ALTER of a constraint `name` that `table` has none of.
+pub(crate) fn no_constraint(table: &str, name: &str) -> anyhow::Error {
+    crate::codes::coded("42704", format!("constraint \"{name}\" of relation \"{}\" does not exist", table.rsplit('.').next().unwrap_or(table)))
+}
+
+/// A DROP CONSTRAINT of a name that `table` has no constraint of: a notice under IF EXISTS, else refused.
+pub(crate) fn none_dropped(table: &str, name: &str, if_exists: bool) -> Result<serde_json::Value> {
+    let none = no_constraint(table, name);
+    match if_exists {
+        true => Ok(serde_json::json!({"table": table, "constraint": name, "exists": false, "notice": format!("{}, skipping", crate::codes::words(&none))})),
+        false => Err(none),
+    }
 }
 
 /// Is `n` the name of one of a table's constraints or checks, its key's among them.
@@ -1540,16 +1558,18 @@ async fn added_rule(lake: &Lake, table: &str, mut m: TableMeta, mut e: crate::ru
 /// `CREATE UNIQUE INDEX [IF NOT EXISTS] [name] ON t (column, …)`, as ORMs write a UNIQUE (Prisma's
 /// `@unique`, Rails' `unique: true`): the same constraint, named as Postgres names an index.
 pub fn unique_index(c: &ast::CreateIndex) -> Result<crate::ddl::Ddl> {
-    let what = "a unique index is a UNIQUE constraint: on columns, with no expression, WHERE, INCLUDE or method but btree";
+    let what = "a unique index is a UNIQUE constraint, with no INCLUDE, NULLS NOT DISTINCT or method but btree";
     let using = c.using.as_ref().map(|u| u.to_string().to_lowercase());
-    ensure!(c.predicate.is_none() && c.include.is_empty() && using.as_deref().is_none_or(|u| u == "btree") && c.with.is_empty() && !c.nulls_distinct.is_some_and(|d| !d), "CREATE UNIQUE INDEX: {what}");
-    let columns = c.columns.iter().map(|k| match &k.column.expr {
-        ast::Expr::Identifier(i) if k.operator_class.is_none() => Ok(crate::text::ident(i)),
-        e => bail!("CREATE UNIQUE INDEX … ({e}): {what}"),
-    }).collect::<Result<Vec<_>>>()?;
+    ensure!(c.include.is_empty() && using.as_deref().is_none_or(|u| u == "btree") && c.with.is_empty() && !c.nulls_distinct.is_some_and(|d| !d), "CREATE UNIQUE INDEX: {what}");
     let table = crate::text::object(&c.table_name);
+    let keys = c.columns.iter().map(|k| match k.operator_class {
+        None => Ok(k.column.expr.clone()),
+        Some(_) => bail!("CREATE UNIQUE INDEX … ({}): {what}, and no operator class", k.column.expr),
+    }).collect::<Result<Vec<_>>>()?;
+    keys.iter().chain(&c.predicate).try_for_each(|e| crate::over::of_table(e, &table))?;
+    let (columns, over) = crate::over::unique(&keys, c.predicate.as_ref(), &table)?;
     let name = c.name.as_ref().map(|n| crate::text::object(n).rsplit('.').next().unwrap_or_default().to_string()).unwrap_or_default(); // (none given: `unique_named`)
-    let constraint = Constraint { name, kind: Kind::Unique, columns, references: None, enforced: true, on: None, full: false, index: true, id: String::new(), held: Default::default() };
+    let constraint = Constraint { name, kind: Kind::Unique, columns, references: None, enforced: true, on: None, full: false, index: true, id: String::new(), held: Default::default(), over };
     Ok(crate::ddl::Ddl::Constraint { table, change: Change::Add(constraint, c.if_not_exists) })
 }
 
@@ -1565,7 +1585,10 @@ pub async fn index_of(lake: &Lake, schema: &str, name: &str) -> Result<Option<St
 }
 
 /// A dropped column's constraints go with it, as in Postgres (`m` as stored).
-pub fn without_column(m: &mut TableMeta, stored: &str) { m.constraints.retain(|c| !c.columns.iter().any(|s| s == stored)) }
+pub fn without_column(m: &mut TableMeta, stored: &str) {
+    let named = m.name_of(stored).to_string();
+    m.constraints.retain(|c| !c.columns.iter().any(|s| s == stored) && c.over.as_ref().is_none_or(|over| !over.reads.contains(&named)));
+}
 
 // ---------------------------------------------------------------- the loading doors
 
@@ -2000,7 +2023,8 @@ mod tests {
             RecordBatch::try_from_iter_with_nullable([(crate::text::ROW_ID, ids, true), ("u", Arc::new(StringArray::from_iter(of.iter().map(|(_, u)| *u))) as ArrayRef, true)]).unwrap()
         };
         let old = rows(&[(Some(1), Some("a")), (Some(2), Some("b")), (Some(3), None)]);
-        let u = ["u".to_string()];
+        let u: Constraint = serde_json::from_value(serde_json::json!({"name": "u", "kind": "unique", "columns": ["u"], "enforced": true}))?;
+        let t = TableMeta::default();
         for (new, kept) in [
             (vec![(Some(1), Some("a"))], true),
             (vec![(Some(3), None), (Some(2), Some("b"))], true),
@@ -2009,14 +2033,14 @@ mod tests {
             (vec![(Some(1), Some("a")), (None, Some("a"))], false), // (a new row)
             (vec![(Some(4), Some("a"))], false),
         ] {
-            assert_eq!(keeps(Some(&old), &rows(&new), &u)?, kept, "{new:?}");
+            assert_eq!(keeps(&t, &u, Some(&old), &rows(&new))?, kept, "{new:?}");
         }
-        assert!(!keeps(None, &old, &u)?, "a plain INSERT's or a loader's: nothing they replace");
+        assert!(!keeps(&t, &u, None, &old)?, "a plain INSERT's or a loader's: nothing they replace");
         let read = RecordBatch::try_from_iter_with_nullable([
             (crate::text::ROW_ID, old.column(0).clone(), true),
             ("u", Arc::new(StringViewArray::from(vec![Some("a"), Some("b"), None])) as ArrayRef, true),
         ])?;
-        assert!(keeps(Some(&read), &old, &u)?, "a scan's texts are the same texts");
+        assert!(keeps(&t, &u, Some(&read), &old)?, "a scan's texts are the same texts");
         Ok(())
     }
 
@@ -2105,7 +2129,7 @@ mod tests {
     fn the_door_says_which_kind_of_key_it_refuses() {
         use crate::table_record::{Constraint, Kind, OnViolation};
         let mut m = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("v".into(), "Int64".into())]);
-        let mut k = Constraint { name: "u".into(), kind: Kind::Unique, columns: vec!["v".into()], references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Default::default() };
+        let mut k = Constraint { name: "u".into(), kind: Kind::Unique, columns: vec!["v".into()], references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Default::default(), over: None };
         m.constraints = vec![k.clone()];
         assert_eq!(door(&m, "t").unwrap_err().to_string(), "t has UNIQUE (v): it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader");
         k = Constraint { name: "f".into(), kind: Kind::ForeignKey, references: Some(("p".into(), vec!["id".into()])), on: Some(OnViolation::Fail), ..k };
@@ -2147,7 +2171,7 @@ mod tests {
         let mut m = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("v".into(), "Int64".into())]);
         m.key = vec!["id".into()];
         m.checks = vec![("t_pkey".into(), "id > 0".into()), ("x".into(), "v > 0".into())];
-        m.constraints = vec![Constraint { name: "x".into(), kind: Kind::Unique, columns: vec!["v".into()], references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Default::default() }];
+        m.constraints = vec![Constraint { name: "x".into(), kind: Kind::Unique, columns: vec!["v".into()], references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Default::default(), over: None }];
         let key = crate::store::table_key("t");
         lake.cat.commit(vec![(key.clone(), crate::store::json(&m))], &[]).await?;
         for (name, to) in [("t_pkey", "k"), ("x", "u")] {
@@ -2172,7 +2196,7 @@ mod tests {
         let mut customers = TableMeta::with_columns(columns(&[("id", "Int64"), ("name", "Utf8")]));
         customers.key = vec!["id".into()];
         let mut shops = TableMeta::with_columns(columns(&[("id", "Int64")]));
-        shops.constraints = vec![Constraint { name: "shops_pkey".into(), kind: Kind::PrimaryKey, columns: vec!["id".into()], references: None, enforced: false, on: None, full: false, index: false, id: String::new(), held: Default::default() }];
+        shops.constraints = vec![Constraint { name: "shops_pkey".into(), kind: Kind::PrimaryKey, columns: vec!["id".into()], references: None, enforced: false, on: None, full: false, index: false, id: String::new(), held: Default::default(), over: None }];
         let plain = TableMeta::with_columns(columns(&[("code", "Utf8")]));
         lake.cat.commit(vec![put("customers", customers), put("shops", shops), put("plain", plain)], &[]).await?;
         let child = TableMeta::with_columns(columns(&[("x", "Int64"), ("t", "Utf8")]));
@@ -2187,6 +2211,7 @@ mod tests {
             index: false,
             id: String::new(),
             held: Default::default(),
+            over: None,
         };
         // (the parent's key taken where none is named, and an id given)
         let mut c = link("customers", &["x"], &[]);
@@ -2228,7 +2253,7 @@ mod tests {
         let parent_with = |enforced: bool| {
             let mut m = TableMeta::with_columns(columns(&[("id", "Int64")]));
             m.key = vec!["id".into()];
-            m.constraints = vec![Constraint { name: "pkey".into(), kind: Kind::PrimaryKey, columns: vec!["id".into()], references: None, enforced, on: None, full: false, index: false, id: String::new(), held: Default::default() }];
+            m.constraints = vec![Constraint { name: "pkey".into(), kind: Kind::PrimaryKey, columns: vec!["id".into()], references: None, enforced, on: None, full: false, index: false, id: String::new(), held: Default::default(), over: None }];
             m
         };
         let mut timed = parent_with(true);
@@ -2272,6 +2297,7 @@ mod tests {
             on,
             full: false,
             index: false,
+            over: Default::default(),
             id: String::new(),
             held: Default::default(),
         };

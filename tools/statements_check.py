@@ -55,6 +55,7 @@ CASES = [
     call("alter_table", "order", set={"synonyms": ["buys", "sales"]}, sql="""ALTER TABLE "order" SET (synonyms = ['buys', 'sales'])"""),
     call("alter_table", "order", rename_to="orders", if_exists=True, sql='ALTER TABLE IF EXISTS "order" RENAME TO "orders"'),
     call("alter_table", "orders", sql=Refused("at least one of")),
+    call("alter_table", "orders", set_schema="sales", sql='ALTER TABLE "orders" SET SCHEMA "sales"', live=False),  # (sales has an orders)
     call("alter_table", "orders", rename_to="x", set_tags={"a": "b"}, sql=Refused("give one of")),
     call("comment_on", "table", "orders", "it's [here] {id}", sql="""COMMENT ON table "orders" IS 'it''s [here] {id}'"""),
     call("comment_on", "column", "orders.c", None, sql='COMMENT ON column "orders"."c" IS NULL'),
@@ -269,7 +270,7 @@ def on_a_node(program, port, report):
         db.view("sums", "SELECT 1 AS id", materialized=True, if_not_exists=True)
         report("view(replace=) and view(if_not_exists=)", None if len(db.sql("SELECT id FROM sums").rows()) == 2 else "they aren't as asked")
         writes_on_a_node(db, report)
-        found = statement_verbs.check([r["statement"] for r in db.sql("SELECT statement FROM pondra.statements").rows()])
+        found = statement_verbs.check([r["statement"] for r in db.sql("SELECT statement FROM pondra.statements WHERE refused IS NULL").rows()])
         report("every statement has a method, or a reason", "\n     ".join(found) or None)
     finally:
         db.close()

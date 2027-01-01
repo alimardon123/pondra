@@ -67,9 +67,12 @@ pub mod extension;
 pub mod built_in_already; // (Postgres's built-in extensions and OWNER TO notices: set.rs asks it, as it asks `extension`)
 pub mod ext_names;
 mod file_shape;
+mod file_types;
 mod file_numbers;
 mod file_refusals;
+mod json_guess;
 mod json_lines;
+mod unpacked;
 use pondra_base::ext_spec;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')
 mod table_formats;
@@ -135,6 +138,7 @@ mod duck_aggs;
 mod duck_names;
 mod duck_scalars;
 mod duck_lists;
+mod series; // (a series' moments, counted in microseconds)
 mod duck_list_aggs;
 mod duck_misc;
 mod dialect_stmts;
@@ -208,6 +212,8 @@ pub mod pg_bytea;
 mod lifted;
 use pondra_base::type_names; // (one name for each type, `base/src/type_names.rs`: its SqlNames lays them over DataFusion's tables of columns)
 mod one_row;
+mod long_cases; // (a long CASE of one column's values, as one lookup)
+mod long_lists; // (a long list written out, as the one text its type reads)
 mod short_lists; // (an alias's or a WITH's list of names, shorter than what it names)
 mod true_keys;
 mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
@@ -246,6 +252,7 @@ mod any_groups; // (the groups a LIMIT with no ORDER BY gives, picked before the
 mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
 mod true_orders;
+mod csv_guess;
 mod cut_first; // (a LIMIT's and an OFFSET's rows are cut before another order sorts them: where `true_orders` has the sorts placed)
 mod merge_joins; // (a sort-merge join's condition reads the columns it names: a query run again when memory ran out has them)
 mod struct_nulls;
@@ -315,6 +322,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod time_steps;
 #[cfg(feature = "lake")] mod top;
 #[cfg(feature = "lake")] mod rules_of_change; // (how each kind of plan node takes a change, and a view's way from its plan: step 11, G1)
+#[cfg(feature = "lake")] mod by_difference; // (a GROUP BY view takes an UPDATE or a DELETE by its difference: ADR-208)
 #[cfg(feature = "lake")] mod by_key; // (a keyed table's rows parted in one pass, in key order: `tier::keyed_files`)
 #[cfg(feature = "lake")] mod versions; // (each key's versions from commits, or its first row: SCD types 2 and 0, M10b)
 #[cfg(feature = "lake")] use pondra_catalog::replica;
@@ -374,6 +382,8 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod log_rows;
 #[cfg(feature = "lake")] mod newest;
 #[cfg(feature = "lake")] mod combined;
+#[cfg(feature = "lake")] mod counted;
+#[cfg(feature = "lake")] mod goes_on;
 #[cfg(feature = "lake")] mod usage; // (`pondra.usage`: each table's and view's statements from the history, step 12)
 #[cfg(feature = "lake")] mod read_by; // (who read a column lately: Q4, a protected database's DROP or RENAME COLUMN waits for them, step 12)
 #[cfg(feature = "lake")] mod table_metrics; // (`pondra.table_metrics`: each table's versions as its files tell them, step 12)
@@ -382,6 +392,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod anomalies; // (`pondra.anomalies`: what looks unusual about each table now, step 12)
 #[cfg(feature = "lake")] mod seasonal; // (the one built-in seasonal detector `pondra.anomalies` finds with)
 #[cfg(feature = "lake")] mod file_uses; // (what a workspace file says it uses: a skill, prompt or notebook as a lineage node, A3)
+#[cfg(feature = "lake")] mod over; // (a UNIQUE over expressions and over some rows: its computed columns)
 #[cfg(feature = "lake")] mod links; // (what leaves a table an enforced FOREIGN KEY names: 23503 while a row names it)
 #[cfg(feature = "lake")] mod lineage; // (`pondra.lineage`: the edges the catalog, the history and the measures record, step 12)
 #[cfg(feature = "lake")] mod column_lineage; // (the columns each column's values come from: tags that follow the data, Q3)
@@ -458,6 +469,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod path;
 #[cfg(feature = "lake")] mod pg_catalog;
 #[cfg(feature = "lake")] mod pg_names;
+#[cfg(feature = "lake")] mod pg_roles; // (Postgres's statements about roles that say what is so here already)
 #[cfg(feature = "lake")] mod pg_types;
 #[cfg(all(feature = "doors", test))] mod pg_tools_tests;
 #[cfg(feature = "doors")] mod pg_params;
@@ -465,6 +477,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod pg_copy;
 #[cfg(feature = "lake")] mod literals;
 #[cfg(feature = "doors")] mod ci;
+#[cfg(feature = "doors")] mod ci_run;
 #[cfg(feature = "doors")] mod project;
 #[cfg(feature = "doors")] mod stages;
 #[cfg(feature = "lake")] mod protect;

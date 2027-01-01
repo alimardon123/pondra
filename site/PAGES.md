@@ -140,6 +140,12 @@ what each page **owns**. A topic is explained on its owner page only; every othe
 | `guides/approvals.mdx` | a database whose applies wait: `approval`, `GRANT APPROVE`, `pondra approve`, `pondra.plans`, `--emergency` | ADR-135 |
 | `guides/git.mdx` | Git folders: git tokens and their `SCOPE`, `git_checkout`, `git_status`, `git_commit`, `git_pull`, `git_pull_request` | ADR-060 §8, `src/git.rs` |
 
+### People
+
+| Page | Owns | Sources |
+|---|---|---|
+| `guides/people.mdx` | what an admin does, in order, when someone joins, changes team or leaves: the user or the company account, roles, the queries that show what a person has | `src/users.rs`, `src/rights.rs`, `src/branch.rs`, `src/stages.rs` |
+
 ### Connect
 
 | Page | Owns | Sources |

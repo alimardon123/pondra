@@ -526,7 +526,7 @@ FROM up;
 | `plan`, `trace`, `plan_id` | the plan it ran and each node's part, for a slow one, and the plan's shape |
 | `misestimate`, `learned` | how many times its worst join was off the planner's guess, and what the planner learned from it |
 | `version` | the version of the lake it read |
-| `reads`, `writes`, `columns` | the tables and views it read and wrote, and the columns it named |
+| `reads`, `writes`, `columns` | the tables and views it read, the tables it wrote, changed or dropped, and the columns it named |
 | `read_ids`, `write_ids` | the lasting ids of the same objects, which a rename doesn't change |
 | `cpu_ms`, `bytes_read`, `peak_memory` | a read's compute time over every thread, the bytes read from files, and the most memory it held |
 | `memory_bytes`, `ssd_bytes`, `bucket_bytes` | where a read's bytes came from |
@@ -955,7 +955,7 @@ Databricks' `SHOW TABLES DROPPED`, `SHOW VOLUMES …` and `UNDROP … WITH ID`, 
 | `suspended` | true while `ALTER MATERIALIZED VIEW … SUSPEND` holds it still |
 | `reads` | other tables its query reads, or null |
 | `checks` | how many checks it has |
-| `late_rows` | an `EMIT FINAL` view's rows that came for a group already kept, or for a `MATCH_RECOGNIZE` behind its watermark; null for other views |
+| `late_rows` | an `EMIT FINAL` view's rows that came for a group already kept, one for each such group a write to a table it joins changes, or for a `MATCH_RECOGNIZE` its rows behind the watermark; null for other views |
 | `error` | why its runs keep failing: the last error, once two runs in a row failed; null while they work |
 | `definition` | its query |
 

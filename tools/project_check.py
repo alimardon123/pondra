@@ -39,6 +39,10 @@
   ci_prod_sales made with their grants and fresh tokens, GitHub's secrets and sales-test and sales-prod environments set
   through gh (a stand-in that logs its calls); a second run keeps the tokens, --rotate makes new ones; the same with no gh;
   and a second project in a folder of this repository (finance: approval, its own workflow file, the old ci user named);
+- a project that names no server works whole on this machine (ADR-206, `local_check`): `init` and `apply` on main make `lake/`;
+  `branch f` makes `lake.branches/f` beside it, out of Git; a view applied on f is not in lake/, a changed row is in the diff;
+  `branch` lists it, `branch -d` drops it and `branch f` makes it again; a checkout with no lake/ refuses by name; `ci init`
+  writes one job with no secret and `ci pull-request 1` runs it with no base to compare with;
 - a project with `[project] schemas` (ADR-163) changes nothing outside them, by any statement, procedure, seed, test or task of its,
   applied by an admin or an APPLY holder, on one node or through a follower (`fence_check`).
 
@@ -106,13 +110,37 @@ def clients_checks(base, work, checks):
 FAKE_GH = """#!@PYTHON@
 # A stand-in for the GitHub CLI: it logs its arguments and its standard input, and answers what `pondra ci init`
 # reads from it: the repository's name; what it is (FAKE_GH_REPO: private or not, its owner's kind and login) and its
-# plan (FAKE_GH_PLAN); the user's id; team acme/release's id; how many can push (FAKE_GH_WRITERS); the branch policies.
+# plan (FAKE_GH_PLAN); the user's id; team acme/release's id; how many can push (FAKE_GH_WRITERS); the branch policies;
+# and the pull request's comments (FAKE_GH_COMMENTS: a JSON list the stand-in keeps, which the job lists, POSTs and PATCHes).
 import json, os, sys
 payload = sys.stdin.read()
 with open(os.environ["FAKE_GH_LOG"], "a") as log:
     log.write(json.dumps({"args": sys.argv[1:], "stdin": payload}) + "\\n")
 args, plan = sys.argv[1:], os.environ.get("FAKE_GH_PLAN", "enterprise")
-if args[:2] == ["repo", "view"]:
+def stored():
+    path = os.environ.get("FAKE_GH_COMMENTS", "")
+    return json.load(open(path)) if path and os.path.exists(path) else []
+def keep(comments):
+    json.dump(comments, open(os.environ["FAKE_GH_COMMENTS"], "w"))
+if args[:2] == ["api", "--paginate"] and "/comments?" in args[2]:
+    # the comments github-actions[bot] holds whose first line is the marker the --jq names (the job takes the first)
+    marker = args[args.index("--jq") + 1].split('startswith("')[1].split('"')[0]
+    for c in stored():
+        if c["login"] == "github-actions[bot]" and c["body"].startswith(marker):
+            print(c["id"])
+elif args[:3] == ["api", "-X", "POST"] and args[3].endswith("/comments"):
+    comments = stored()
+    new = {"id": max([999] + [c["id"] for c in comments]) + 1, "login": "github-actions[bot]", "body": json.loads(payload)["body"]}
+    keep(comments + [new])
+    print(json.dumps(new))
+elif args[:3] == ["api", "-X", "PATCH"] and "/issues/comments/" in args[3]:
+    comments = stored()
+    found = [c for c in comments if str(c["id"]) == args[3].rsplit("/", 1)[1]]
+    if not found:
+        sys.exit("gh: Not Found (HTTP 404)")
+    found[0]["body"] = json.loads(payload)["body"]
+    keep(comments)
+elif args[:2] == ["repo", "view"]:
     print("acme/sales")
 elif args == ["api", "user", "-q", ".id"]:
     print(42)
@@ -601,7 +629,7 @@ def project_check(bin, work, port, checks):
     q("orders_by_channel", "INSERT INTO sales.orders VALUES (100, 5.0, 'web')")
     q("orders_by_channel", "DELETE FROM sales.orders WHERE id = 1")
     diff = pondra("diff")
-    checks["pondra diff: the branch's new object and its rows apart from prod's"] = "`+` objects/sales/by_channel.sql" in diff and "| sales.orders | 1 | 0 | 1 |" in diff
+    checks["pondra diff: the branch's new object and its rows apart from prod's"] = "`+` `objects/sales/by_channel.sql`" in diff and "| `sales.orders` | 1 | 0 | 1 |" in diff
     if not checks["pondra diff: the branch's new object and its rows apart from prod's"]:
         checks["(diff)"] = diff
     # Changes made in the database outside an apply (ADR-060 §7): a table renamed, a column renamed in it, a view made,
@@ -615,7 +643,7 @@ def project_check(bin, work, port, checks):
     q("orders_by_channel", "CREATE OR REPLACE VIEW sales.big AS SELECT * FROM sales.orders WHERE total > 60")
     changed = pondra("diff")
     checks["pondra diff after the branch changed sales.big: prod's skill that says it uses sales.big is listed"] = \
-        "Files that use what changed:" in changed and "- `files/skills/big/SKILL.md` uses sales.big" in changed
+        "Files that use what changed:" in changed and "- `files/skills/big/SKILL.md` uses `sales.big`" in changed
     if not checks["pondra diff after the branch changed sales.big: prod's skill that says it uses sales.big is listed"]:
         checks["(diff files)"] = changed
     deadline = time.time() + 20
@@ -814,13 +842,17 @@ def project_check(bin, work, port, checks):
     checks["pondra ci init: the workflow pondra-sales.yml written, with a test job (pondra.toml has [env.test]) and prod after it, in sales-test and sales-prod"] = \
         set(jobs) == {"pull-request", "closed", "test", "prod"} and jobs["test"]["env"]["PONDRA_TOKEN"] == "${{ secrets.PONDRA_TEST_TOKEN }}" \
         and jobs["test"].get("environment") == "sales-test" and jobs["prod"].get("needs") == "test" and jobs["prod"]["environment"] == "sales-prod"
+    checks["pondra ci init: the test job's release step writes waiting=true to GITHUB_OUTPUT, and prod's if waits while test waits (its needs.test.outputs.waiting)"] = \
+        jobs["test"]["outputs"]["waiting"] == "${{ steps.release.outputs.waiting }}" and any(s.get("id") == "release" for s in jobs["test"]["steps"]) \
+        and "pondra ci release test" in runs(jobs["test"]) and "needs.test.outputs.waiting != 'true'" in jobs["prod"]["if"]
     pr_runs, closed_runs = runs(jobs["pull-request"]), runs(jobs["closed"])
-    checks["pondra ci init: a pull request applies pr-N --fresh and diffs it; closed drops only pr-N's database (no BRANCH env, no branch -d of the head ref)"] = \
-        "pondra apply pr-${{ github.event.number }} --fresh" in pr_runs and "pondra diff pr-${{ github.event.number }} >> \"$GITHUB_STEP_SUMMARY\"" in pr_runs \
-        and "BRANCH" not in jobs["closed"]["env"] and not any("$BRANCH" in r for r in closed_runs) and "pondra branch -d pr-${{ github.event.number }}" in closed_runs
+    checks["pondra ci init: a pull request's job runs `pondra ci pull-request N` with pull-requests: write and GH_TOKEN; closed runs it with --closed (no BRANCH env)"] = \
+        "pondra ci pull-request ${{ github.event.number }}" in pr_runs and jobs["pull-request"]["permissions"] == {"contents": "read", "pull-requests": "write"} \
+        and jobs["pull-request"]["env"].get("GH_TOKEN") == "${{ github.token }}" and "BRANCH" not in jobs["closed"]["env"] \
+        and "pondra ci pull-request ${{ github.event.number }} --closed" in closed_runs
     checks["pondra ci init: prod applies with PONDRA_PROD_TOKEN; the pull request with the project's PONDRA_DEV_TOKEN_SALES"] = \
         jobs["prod"]["env"]["PONDRA_TOKEN"] == "${{ secrets.PONDRA_PROD_TOKEN }}" and jobs["pull-request"]["env"]["PONDRA_TOKEN"] == "${{ secrets.PONDRA_DEV_TOKEN_SALES }}" \
-        and "pondra apply prod" in runs(jobs["prod"])
+        and "pondra ci release prod" in runs(jobs["prod"])
     checks["pondra ci init: prod is protected in pondra.toml, under [env.prod]"] = \
         tomllib.loads(open(os.path.join(proj, "pondra.toml")).read()).get("env", {}).get("prod", {}).get("protected") is True
     granted = [(g, p.upper(), k, n) for g, p, k, n in rows("prod", "SELECT grantee, privilege, on_kind, coalesce(on_name, '') AS on_name FROM pondra.grants")]
@@ -974,6 +1006,93 @@ def project_check(bin, work, port, checks):
         ("ci_test_sales", "APPLY", "database", "test") in on_test and ("ci_prod_sales", "APPLY", "database", "prod") in on_prod
     write("pondra.toml", toml_now)
 
+    # `pondra ci pull-request` and `pondra ci release` (ADR-204), run as GitHub's jobs run them: the pull request's token, GitHub's
+    # variables and files, and the stand-in answering the comments. Another bot's comment with the same marker is left alone.
+    comments_file = os.path.join(work, "gh-comments.json")
+    json.dump([{"id": 7, "login": "other-bot[bot]", "body": "<!-- pondra:sales -->\nnot ours"}], open(comments_file, "w"))
+    env["FAKE_GH_COMMENTS"] = comments_file
+    dev_now, prod_now = printed["PONDRA_DEV_TOKEN_SALES"], printed["PONDRA_PROD_TOKEN"]  # (the last rotation's)
+    summaries = []
+
+    def job(tok, *args):
+        """`pondra ci …` as a GitHub job runs it: its token, GitHub's variables, and its event, summary and output files."""
+        n = len(summaries)
+        event, summary, output = (os.path.join(work, f"job-{n}-{name}") for name in ("event.json", "summary.md", "output.txt"))
+        json.dump({"number": 12}, open(event, "w"))
+        summaries.append(summary)
+        ghenv = {**env, "PONDRA_TOKEN": tok, "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "acme/sales", "GITHUB_EVENT_PATH": event,
+                 "GITHUB_STEP_SUMMARY": summary, "GITHUB_OUTPUT": output}
+        return subprocess.run([bin, *args], cwd=proj, env=ghenv, capture_output=True, text=True, timeout=300)
+
+    def ours():
+        """The comments github-actions[bot] holds, as the stand-in has them now."""
+        return [c for c in json.load(open(comments_file)) if c["login"] == "github-actions[bot]"]
+
+    def posts_to_issues():
+        return sum(1 for c in gh_calls() if c["args"][:3] == ["api", "-X", "POST"] and "/issues/" in c["args"][3])
+
+    # The pull request's job: pr-12 made from prod with the project applied and tested. sales.big's definition changes here, so
+    # its rows are compared; the file is put back after the checks.
+    views = os.path.join(proj, "objects/sales/views.sql")
+    views_before = open(views).read()
+    write("objects/sales/views.sql", re.sub(r"CREATE VIEW sales\.big AS .*?;", "CREATE VIEW sales.big AS SELECT * FROM sales.orders WHERE total > 150;",
+                                            views_before, count=1, flags=re.S))
+    first = job(dev_now, "ci", "pull-request", "12")
+    body = ours()[0]["body"] if ours() else ""
+    summary = open(summaries[0]).read() if os.path.exists(summaries[0]) else ""
+    checks["pondra ci pull-request 12, run as a pull request's job runs it: exit 0; one comment by github-actions[bot], POSTed, its first line the marker, with the steps' seconds, the tests passed and sales.big's rows; the same report in the job's summary; another bot's comment with the marker left alone"] = \
+        first.returncode == 0 and len(ours()) == 1 and body.startswith("<!-- pondra:sales -->\n") and "seconds" in body and "tests passed" in body \
+        and "sales.big" in body and "<!-- pondra:sales -->" in summary \
+        and next(c for c in json.load(open(comments_file)) if c["id"] == 7)["body"] == "<!-- pondra:sales -->\nnot ours" \
+        and any(c["args"][:4] == ["api", "-X", "POST", "repos/acme/sales/issues/12/comments"] for c in gh_calls())
+    if not checks["pondra ci pull-request 12, run as a pull request's job runs it: exit 0; one comment by github-actions[bot], POSTed, its first line the marker, with the steps' seconds, the tests passed and sales.big's rows; the same report in the job's summary; another bot's comment with the marker left alone"]:
+        checks["(ci pull-request)"] = [first.returncode, first.stdout[-600:], first.stderr[-600:], body[:600]]
+
+    # Again: the same comment is PATCHed in place, and no second one is POSTed to the pull request.
+    again = job(dev_now, "ci", "pull-request", "12")
+    patched = [c["args"][3] for c in gh_calls() if c["args"][:3] == ["api", "-X", "PATCH"]]
+    checks["pondra ci pull-request 12 again: exit 0, the same comment PATCHed in place, and no comment POSTed to the pull request"] = \
+        again.returncode == 0 and len(ours()) == 1 and patched == [f"repos/acme/sales/issues/comments/{ours()[0]['id']}"] and posts_to_issues() == 1
+
+    # A failing test: exit 1, and the comment names it and how many rows came back (its rows are in the job's log).
+    write("tests/ci_fails.sql", "SELECT 1 AS failing;\n")
+    failing = job(dev_now, "ci", "pull-request", "12")
+    os.remove(os.path.join(proj, "tests", "ci_fails.sql"))
+    body = ours()[0]["body"]
+    checks["pondra ci pull-request 12, with a failing test: exit 1, and the comment says which test failed and that rows came back"] = \
+        failing.returncode == 1 and "ci_fails" in body and "rows back" in body and len(ours()) == 1
+    open(views, "w").write(views_before)
+
+    # Closed: the copy is dropped by the pull request's own token (its maker), and nothing else.
+    before_close = db_names()
+    closed = job(dev_now, "ci", "pull-request", "12", "--closed")
+    checks["pondra ci pull-request 12 --closed: exit 0, and its copy sales_pr_12 is dropped"] = \
+        closed.returncode == 0 and "sales_pr_12" in before_close and "sales_pr_12" not in db_names()
+
+    # Prod waits for an approval (set in SQL, as the approval section does). The release keeps the plan and ends well with the
+    # words to approve; approved, the next run applies it. A protected database's apply needs a clean tree, so the view is
+    # committed; the approval is set back at the end.
+    q("prod", "ALTER DATABASE prod SET (approval = true)")
+    write("objects/sales/ci_waits.sql", "CREATE VIEW sales.ci_waits AS SELECT 1 AS one;\n")
+    subprocess.run(["git", "add", "-A"], cwd=proj, env=env, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a view that CI's release waits on"], cwd=proj, env=env, check=True)
+    waits = job(prod_now, "ci", "release", "prod")
+    said = waits.stdout + waits.stderr
+    plan = re.search(r"waiting for approval: plan (\w+)", said)
+    q("prod", "CREATE USER IF NOT EXISTS ci_approver")
+    q("prod", "GRANT APPROVE ON DATABASE prod TO ci_approver")
+    approver = q("prod", "CREATE TOKEN approve_ci FOR USER ci_approver")["token"]
+    approved = subprocess.run([bin, "approve", plan.group(1), "--env", "prod"], cwd=proj, env={**env, "PONDRA_TOKEN": approver},
+                              capture_output=True, text=True, timeout=300) if plan else None
+    released = job(prod_now, "ci", "release", "prod")
+    checks["pondra ci release prod, where a plan waits for an approval: exit 0, the notice and `pondra approve` said; approved, the next run applies it (exit 0) and sales.ci_waits is made"] = \
+        waits.returncode == 0 and "pondra approve" in said and "::notice::" in said and approved is not None and approved.returncode == 0 \
+        and released.returncode == 0 and rows("prod", "SELECT one FROM sales.ci_waits") == [(1,)]
+    if not checks["pondra ci release prod, where a plan waits for an approval: exit 0, the notice and `pondra approve` said; approved, the next run applies it (exit 0) and sales.ci_waits is made"]:
+        checks["(ci release)"] = [waits.returncode, said[-600:], released.returncode, released.stdout[-300:] + released.stderr[-300:]]
+    q("prod", "ALTER DATABASE prod SET (approval = false)")
+    q("prod", "REVOKE APPROVE ON DATABASE prod FROM ci_approver")  # (`pondra status --all`, below, says that nobody holds it)
+
     # A second project in a folder of this repository (finance: its own pondra.toml, prod approved in Pondra, so the
     # approval is asked in GitHub never). Its users are its own; its workflow is written at the repository's root beside
     # sales's; and each project's ci init leaves the other's tokens working on the one prod they share. A user of the old
@@ -994,10 +1113,10 @@ def project_check(bin, work, port, checks):
         and whoami(sales_prod_now) == "ci_prod_sales" and whoami(sales_dev_now) == "ci_pr_sales"
     checks["an old ci user is named (ci is from before CI's users carried the project) and still there"] = \
         "• ci is from before CI's users carried the project." in fin_out_text and rows("prod", "SELECT name FROM pondra.users WHERE name = 'ci'") == [("ci",)]
-    checks["two projects in one repository: two workflow files at its root (pondra-sales.yml, pondra-finance.yml); finance's jobs run in finance/ with paths under it; its prod step waits for an approval in Pondra (exit 3, the notice), and finance-prod has no reviewers"] = \
+    checks["two projects in one repository: two workflow files at its root (pondra-sales.yml, pondra-finance.yml); finance's jobs run in finance/ with paths under it; its prod step is `pondra ci release prod`, and finance-prod has no reviewers"] = \
         os.path.isfile(wf_path) and os.path.isfile(fin_wf) and fin_jobs["defaults"]["run"]["working-directory"] == "finance" \
-        and fin_jobs[True]["push"]["paths"] == ["finance/**"] and "code=0; pondra apply prod || code=$?" in runs(fin_jobs["jobs"]["prod"])[-1] \
-        and "pondra approve --env prod" in runs(fin_jobs["jobs"]["prod"])[-1] and "✓ prod's plan is approved in Pondra" in fin_out_text \
+        and fin_jobs[True]["push"]["paths"] == ["finance/**"] and "pondra ci release prod" in runs(fin_jobs["jobs"]["prod"])[-1] \
+        and "✓ prod's plan is approved in Pondra" in fin_out_text \
         and fin_puts.get("finance-prod") == {"deployment_branch_policy": main_only}
     # --rotate on sales: finance's tokens are its own, so they keep working.
     pondra("ci", "init", "--rotate")
@@ -1688,6 +1807,100 @@ def stages_check(bin, work, port, checks):
     checks["pondra status --all with an environment: refused, as clap refuses a conflict (exit 2)"] = named.returncode == 2
 
 
+def local_check(bin, work, checks):
+    """A project that names no server works whole on this machine (ADR-206): `apply` on main makes `lake/`; a branch is a clone of
+    `local` in `lake.branches/`, beside it and out of Git, where its view is applied and not in lake/, and its changed row is in
+    `pondra diff`; `branch` lists it, `branch -d` drops it and `branch f` makes it again; a checkout with no lake/ refuses by name;
+    `ci init` writes the pull request job alone, with no secret and pondra.toml as it was, and `ci pull-request 1` runs it."""
+    root = os.path.join(work, "local")
+    proj, clone = os.path.join(root, "shop"), os.path.join(root, "shop-clone")
+    env = {**os.environ, "PONDRA_HOME": os.path.join(root, "home"), "GIT_CONFIG_GLOBAL": os.devnull}
+    for k in ["PONDRA_ENV", "PONDRA_TOKEN", "GITHUB_ACTIONS", "GITHUB_REPOSITORY", "GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITLAB_CI"]:
+        env.pop(k, None)
+    os.makedirs(proj)
+
+    def pondra(*args, cwd=proj, ok=True):
+        r = subprocess.run([bin, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=600)
+        if ok is not None and (r.returncode == 0) != ok:
+            raise RuntimeError(f"pondra {' '.join(args)}: exit {r.returncode}\n{r.stdout}{r.stderr}")
+        return r.returncode, r.stdout + r.stderr
+
+    def git(*args, cwd=proj):
+        subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
+
+    def commit(message):
+        git("add", "-A")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message)
+
+    def status():
+        return subprocess.run(["git", "status", "--porcelain"], cwd=proj, env=env, capture_output=True, text=True).stdout
+
+    git("init", "-q", "-b", "main")
+    pondra("init")
+    put(proj, "objects/schemas.sql", "CREATE SCHEMA sales;\n")
+    put(proj, "objects/sales/orders.sql", "CREATE TABLE sales.orders (id BIGINT);\n")
+    commit("first")
+    lake = os.path.join(proj, "lake")
+    _, first = pondra("apply")
+    checks["apply on main with no server: lake/ is made, and the project's objects are in it"] = os.path.isdir(lake) and "local:" in first
+    if not checks["apply on main with no server: lake/ is made, and the project's objects are in it"]:
+        checks["(local apply)"] = first
+
+    pondra("branch", "f")
+    folder = os.path.join(proj, "lake.branches", "f")
+    checks["pondra branch f: its database is in lake.branches/f, beside lake/, and Git sees nothing of either"] = \
+        os.path.isdir(folder) and os.path.isfile(os.path.join(proj, "lake.branches", ".gitignore")) and status() == ""
+
+    put(proj, "objects/sales/shown.sql", "CREATE VIEW sales.shown AS SELECT id FROM sales.orders;\n")
+    commit("a view on f")
+    pondra("apply")
+    pondra("sql", "--dir", lake, "INSERT INTO f.sales.orders VALUES (1)")
+    _, diffed = pondra("diff")
+    checks["pondra diff on a branch with no server: the view it adds, and the changed row, against local"] = \
+        "shown" in diffed and re.search(r"\|.*orders.*\|\s*1\s*\|\s*0\s*\|\s*0\s*\|", diffed) is not None
+    if not checks["pondra diff on a branch with no server: the view it adds, and the changed row, against local"]:
+        checks["(local diff)"] = diffed
+
+    git("switch", "-q", "main")
+    _, st = pondra("status")
+    checks["the branch's view is in its own database and not in lake/: status on main finds nothing to apply or capture"] = "nothing differs" in st
+    _, listed = pondra("branch")
+    checks["pondra branch lists f"] = re.search(r"^\s+f\s+from local", listed, re.M) is not None
+
+    pondra("branch", "-d", "f")
+    _, listed = pondra("branch")
+    checks["pondra branch -d f: f is off the list, and its folder is kept as a dropped database is"] = \
+        re.search(r"^\s+f\s+from", listed, re.M) is None and os.path.isdir(folder)
+    pondra("branch", "f")
+    _, listed = pondra("branch")
+    checks["pondra branch f again makes it again, from the kept folder"] = re.search(r"^\*?\s*f\s+from local", listed, re.M) is not None
+
+    git("switch", "-q", "main")
+    before = open(os.path.join(proj, "pondra.toml")).read()
+    pondra("ci", "init", "--host", "github")
+    wf = glob.glob(os.path.join(proj, ".github", "workflows", "*.yml"))
+    text = open(wf[0]).read() if len(wf) == 1 else ""
+    checks["ci init with no server: one workflow, the pull request job alone, no secret, no closed job, no push"] = \
+        len(wf) == 1 and text.count("pondra ci pull-request") == 1 and "secrets." not in text and "PONDRA_TOKEN" not in text \
+        and "closed" not in text and "push:" not in text and "  pull-request:" in text
+    checks["ci init with no server leaves pondra.toml as it was"] = open(os.path.join(proj, "pondra.toml")).read() == before
+    _, again = pondra("ci", "init", "--host", "github")
+    checks["a second ci init with no server keeps the workflow as it was"] = "(as it was)" in again
+
+    code, said = pondra("ci", "pull-request", "1", ok=None)
+    checks["ci pull-request 1 with no server: applies to local, tests, and says there is no base to compare with (exit 0)"] = \
+        code == 0 and "No base to compare with: the project names no server." in said
+    if not checks["ci pull-request 1 with no server: applies to local, tests, and says there is no base to compare with (exit 0)"]:
+        checks["(local pull request)"] = said
+    code, closed = pondra("ci", "pull-request", "1", "--closed", ok=None)
+    checks["ci pull-request 1 --closed with no server: nothing to drop (exit 0)"] = code == 0 and "nothing to drop" in closed
+
+    git("clone", "-q", proj, clone, cwd=root)
+    git("switch", "-q", "-c", "g", cwd=clone)
+    code, refused = pondra("apply", cwd=clone, ok=None)
+    checks["a checkout with no lake/ on a branch is refused by name: pondra apply local first"] = code != 0 and "pondra apply local first" in refused
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--new", default=os.path.join(HERE, "..", "target", "release", "pondra"), help="this build's binary")
@@ -1709,6 +1922,10 @@ def main():
         stages_check(os.path.abspath(a.new), work, a.port + 30, checks)
     except Exception as e:
         checks.update({"stages ran to the end": False, "stages error": str(e)[:1000]})
+    try:
+        local_check(os.path.abspath(a.new), work, checks)
+    except Exception as e:
+        checks.update({"local ran to the end": False, "local error": str(e)[:1000]})
     try:
         fence_check(os.path.abspath(a.new), work, a.port + 20, checks)
     except Exception as e:
