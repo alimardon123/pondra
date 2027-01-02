@@ -253,11 +253,12 @@ fn own<T: datafusion::config::ConfigField>(mut o: T, format: &str, options: &BTr
 
 /// `df`, whose writes name each file they put with `tag` before the name DataFusion gives it (`{random}_{n}.{extension}`).
 fn named(df: DataFrame, tag: &str) -> Result<DataFrame> {
-    let (state, plan) = df.into_parts();
+    let (mut state, plan) = df.into_parts();
     let rt = state.runtime_env();
     let stores = Named { inner: rt.object_store_registry.clone(), tag: tag.into() };
     let rt = datafusion::execution::runtime_env::RuntimeEnv { object_store_registry: Arc::new(stores), ..rt.as_ref().clone() };
-    Ok(DataFrame::new(datafusion::execution::SessionStateBuilder::new_from_existing(state).with_runtime_env(Arc::new(rt)).build(), plan))
+    state.set_runtime_env(Arc::new(rt));
+    Ok(DataFrame::new(state, plan))
 }
 
 /// The stores of a statement whose files are put under names of its own, and each of its stores (`named`): reads go through
