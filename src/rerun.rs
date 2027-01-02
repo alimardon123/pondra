@@ -497,7 +497,7 @@ fn joined(input: &LogicalPlan, by: &[Column]) -> Option<Vec<(LogicalPlan, Vec<Co
 
 /// A key column's type as keys compare: strings of any kind alike (a table read from files has string views, one from
 /// the log plain strings), and binaries alike.
-fn key_kind(t: &DataType) -> DataType {
+pub(crate) fn key_kind(t: &DataType) -> DataType {
     match t {
         DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
         DataType::BinaryView | DataType::LargeBinary => DataType::Binary,
@@ -843,9 +843,18 @@ async fn joined_cuts(lake: &Lake, v: &View, now: u64, scope: &crate::rights::Sco
     let shape = shape(lake, &sql, &v.source, Some(now), scope).await?.context("a GROUP BY over joins reads only this lake's tables")?;
     note_reads(lake, v, Some(&shape), scope).await;
     let c = cuts(&shape)?;
-    let tables = follows(v);
-    let names = c.leaves.iter().map(|t| named(t, &tables).cloned().with_context(|| format!("it reads {t}, which it doesn't follow"))).collect::<Result<Vec<_>>>()?;
+    let names = names_in(&c, &follows(v))?;
     Ok((c, names))
+}
+
+/// The names of `c`'s tables (`Cuts::leaves`' order) among `tables`, those its view follows.
+fn names_in(c: &Cuts, tables: &[String]) -> Result<Vec<String>> {
+    c.leaves.iter().map(|t| named(t, tables).cloned().with_context(|| format!("it reads {t}, which it doesn't follow"))).collect()
+}
+
+/// `Cuts::rows` of the tables `names`: their rows by the records as of `at`.
+async fn rows_held(lake: &Lake, names: &[String], at: u64) -> Result<Vec<u64>> {
+    Ok(held(lake, &names.iter().map(String::as_str).collect::<Vec<_>>(), at).await?.iter().map(|h| h.filed + h.rest).collect())
 }
 
 /// What of table `j` of `c` may meet a change to table `i` (J8 piece 2), whose spans are `spans` (`Spans`): each column
@@ -943,7 +952,7 @@ async fn joined_reads(lake: &Lake, c: &Cuts, names: &[String], held: &[Held], sp
 /// fails it comes out padded) nor `IS NOT DISTINCT FROM` (NULL equals NULL); an outer join's ON goes to `outer`, the
 /// columns it holds equal, a column of each side, where its sides meet (`Cuts::links`). Each node is a plain join's
 /// (`rules_of_change::plain_join_node`).
-fn under_joins<'a>(p: &'a LogicalPlan, leaves: &mut Vec<&'a LogicalPlan>, pairs: &mut Vec<(Column, Column)>, outer: &mut Vec<(Column, Column)>) -> Result<()> {
+pub(crate) fn under_joins<'a>(p: &'a LogicalPlan, leaves: &mut Vec<&'a LogicalPlan>, pairs: &mut Vec<(Column, Column)>, outer: &mut Vec<(Column, Column)>) -> Result<()> {
     ensure!(crate::rules_of_change::plain_join_node(p, None), "under its join it works rows out (a GROUP BY, a window, a DISTINCT, a UNION, a subquery): only a plain join's tables are cut to a key's rows");
     match p {
         LogicalPlan::TableScan(_) => leaves.push(p),
@@ -1023,7 +1032,7 @@ fn on_leaf(p: &LogicalPlan, e: &Expr) -> Option<Expr> {
 /// How many joins under `p` pad `leaf`, a node of `p`, with NULLs: each where `leaf` is on a side that comes out padded (a
 /// LEFT JOIN's right, a RIGHT JOIN's left, either side of a FULL JOIN: `rules_of_change::null_side`'s rule). By the node,
 /// not its name: an alias may name another table.
-fn nulled(p: &LogicalPlan, leaf: &LogicalPlan) -> u32 {
+pub(crate) fn nulled(p: &LogicalPlan, leaf: &LogicalPlan) -> u32 {
     let holds = |side: &LogicalPlan| crate::optimize::any_own_step(side, &mut |n| std::ptr::eq(n, leaf));
     let here = match p {
         LogicalPlan::Join(j) => match j.join_type {
@@ -1086,7 +1095,7 @@ fn group_keys(plan: &LogicalPlan) -> Vec<String> {
 }
 
 /// The query's own `GROUP BY`, under its projection and `HAVING`.
-fn aggregate(plan: &LogicalPlan) -> Option<&Aggregate> {
+pub(crate) fn aggregate(plan: &LogicalPlan) -> Option<&Aggregate> {
     match plan {
         LogicalPlan::Aggregate(a) => Some(a),
         LogicalPlan::Projection(p) => aggregate(&p.input),
@@ -2377,6 +2386,9 @@ async fn step(lake: &Lake, view: &str, v: &View, most: u64) -> Result<Option<u64
     let Some(to) = to.filter(|_| more) else {
         return Ok(None); // (nothing after it: all there is, so that no step finds nothing to do)
     };
+    if timings(lake, view, r, |t| t.unweighed > 0) == Some(true) {
+        return Ok(None); // (`added` takes nothing from the next run's change either, after late rows: the whole query, once)
+    }
     if !others.is_empty() {
         if !whole(lake, &others, to, true).await? {
             return Ok(None); // (one can't be read as of the step: a GROUP BY view's table, which keeps no past)
@@ -2904,7 +2916,7 @@ async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u6
                 false => vec![],
                 true => {
                     let upto = logs().filter_map(|(k, _)| numbered(k.as_str())).max().unwrap_or(now).max(now);
-                    match crate::query::kept_tail(lake, m, name, done.max(m.tiered), upto)? {
+                    match crate::query::kept_tail(lake, m, name, done.max(m.tiered), upto).await? {
                         Some(rows) => rows,
                         None => log_rows(lake, name, logs()).await?,
                     }
@@ -4250,7 +4262,7 @@ pub(crate) async fn work_plan(lake: &Lake, v: &View, now: u64, touched: Option<&
     // pick read them, else read here)
     c.rows = match &t.rows {
         Some(rows) if rows.len() == names.len() => rows.clone(),
-        _ => held(lake, &names.iter().map(String::as_str).collect::<Vec<_>>(), now).await?.iter().map(|h| h.filed + h.rest).collect(),
+        _ => rows_held(lake, &names, now).await?,
     };
     let plan = restrict(&plan, t, Some(&c))?;
     Ok((ctx, plan))
@@ -4837,10 +4849,8 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
     let view = |p: &LogicalPlan| -> Arc<dyn datafusion::catalog::TableProvider> { Arc::new(ViewTable::new(p.clone(), None)) };
     let now = with(after.iter().map(|(w, _, a, ..)| (w.table.clone(), view(a))).collect()).await?;
     // (read off the view's own shape: `now`'s plan holds each written table's rows then and now inlined, a union)
-    let mut plain = match shape(lake, &sql, &v.source, Some(at), scope).await? {
-        Some(p) => crate::rules_of_change::plain_joins(&p, (!carried.is_empty()).then_some(v.source.as_str())),
-        None => false,
-    };
+    let drawn = shape(lake, &sql, &v.source, Some(at), scope).await?;
+    let mut plain = drawn.as_ref().is_some_and(|p| crate::rules_of_change::plain_joins(p, (!carried.is_empty()).then_some(v.source.as_str())));
     let mut touched: Vec<RecordBatch> = vec![];
     if plain {
         // (each written table in turn: the ones before it as they are now, the ones after it as they were: one table's
@@ -4897,15 +4907,66 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
     let rows = match plain {
         false => frame_rows(&lake.node, now).await?,
         true => {
-            let t = MemTable::try_new(touched[0].schema(), vec![touched.clone()])?;
-            let groups = LogicalPlanBuilder::scan("__touched", datafusion::datasource::provider_as_source(Arc::new(t)), None)?.build()?;
-            let on: Vec<Expr> = keys.iter().map(|k| same(Expr::Column(Column::new(Some("__now"), k)), Expr::Column(Column::new(Some("__touched"), k)))).collect();
-            let plan = LogicalPlanBuilder::from(now.into_unoptimized_plan()).alias("__now")?.join_on(groups, JoinType::LeftSemi, on)?.build()?;
             let ctx = session_for(lake, &sql, "", Some(at), scope).await?;
+            // (few of its groups: each table is read at their rows where the view's shape says which, before it is joined. The join of
+            // every row, cut to them once made, costs what the view's whole query does)
+            // (a shape it can't cut after all is worked out whole: never the write's to fail for)
+            let few = Box::pin(async {
+                let Some((mut c, t)) = drawn.as_ref().filter(|_| carried.is_empty()).and_then(|p| Some((cuts(p).ok()?, groups_of(p, keys, &touched)?))) else { return Ok(None) };
+                if (t.keys as u64).saturating_mul(FEW_GROUPS) > rows_held(lake, &[target.to_string()], at).await?[0] {
+                    return Ok(None);
+                }
+                let read: Vec<String> = std::iter::once(&v.source).chain(&v.looks_up).cloned().collect();
+                c.rows = rows_held(lake, &names_in(&c, &read)?, at).await?;
+                restrict(now.logical_plan(), &t, Some(&c)).map(Some)
+            });
+            let plan = match few.await.unwrap_or_else(|_: anyhow::Error| None) {
+                Some(plan) => {
+                    #[cfg(test)]
+                    AT_GROUPS.lock().unwrap().insert(format!("{}/{target}", lake.url));
+                    kept_as_written(&ctx);
+                    plan
+                }
+                None => {
+                    let t = MemTable::try_new(touched[0].schema(), vec![touched.clone()])?;
+                    let groups = LogicalPlanBuilder::scan("__touched", datafusion::datasource::provider_as_source(Arc::new(t)), None)?.build()?;
+                    let on: Vec<Expr> = keys.iter().map(|k| same(Expr::Column(Column::new(Some("__now"), k)), Expr::Column(Column::new(Some("__touched"), k)))).collect();
+                    LogicalPlanBuilder::from(now.into_unoptimized_plan()).alias("__now")?.join_on(groups, JoinType::LeftSemi, on)?.build()?
+                }
+            };
             collected(&lake.node, &ctx, plan).await?
         }
     };
     Ok((touched, rows))
+}
+
+/// The views a write's groups of were worked out from its tables' rows of those groups (`after_writes`), by lake.
+#[cfg(test)]
+pub(crate) static AT_GROUPS: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// The groups a view holds for each a write touches, at least, for its tables to be read at those groups' rows (`after_writes`).
+const FEW_GROUPS: u64 = 4;
+
+/// `touched`, groups of the view shaped so (`shape`), whose columns are its `keys`, as the keys `restrict` reads its tables by: a column for
+/// each expression of its GROUP BY, in their order (`keyed`). None where one isn't among the keys, or stands there twice.
+fn groups_of(shape: &LogicalPlan, keys: &[String], touched: &[RecordBatch]) -> Option<Touched> {
+    let LogicalPlan::Projection(p) = peeled(shape) else { return None };
+    let LogicalPlan::Aggregate(a) = p.input.as_ref() else { return None };
+    let group = |k: &String| {
+        let (e, _) = p.expr.iter().zip(p.schema.fields()).find(|(_, f)| f.name() == k)?;
+        a.schema.index_of_column(e.clone().unalias_nested().data.try_as_col()?).ok()
+    };
+    let groups: Vec<usize> = keys.iter().map(group).collect::<Option<_>>()?;
+    let order: Vec<usize> = (0..a.group_expr.len()).map(|g| groups.iter().position(|k| *k == g)).collect::<Option<_>>()?;
+    if order.len() != keys.len() || keyed(shape).ok()?.by.len() != keys.len() {
+        return None;
+    }
+    let named = |b: &RecordBatch| {
+        let b = b.project(&order).ok()?;
+        let fields: Vec<Field> = b.schema().fields().iter().enumerate().map(|(i, f)| f.as_ref().clone().with_name(format!("__k{i}"))).collect();
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), b.columns().to_vec()).ok()
+    };
+    scan(touched.iter().map(named).collect::<Option<_>>()?).ok()
 }
 
 /// Does `plan` read table `table`: a scan of it, or a view of it the plan inlined (DataFusion names it as the table)?

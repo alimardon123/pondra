@@ -536,6 +536,22 @@ impl ScalarUDFImpl for ElementText {
     }
 }
 
+/// `json_contains(doc, key…)`, functions-json's, worked out where it is written. It says false of a NULL document, so it is none of the
+/// fields DataFusion may move beside the scan, below an outer join (`placement`): a row with no match had NULL for it then, and
+/// `WHERE NOT json_contains(b.doc, 'k')` left that row out.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Contains(Arc<ScalarUDF>);
+
+/// The engine's own `json_contains` (`engine::own`), over functions-json's.
+pub(crate) fn json_contains() -> ScalarUDF { ScalarUDF::new_from_impl(Contains(datafusion_functions_json::udfs::json_contains_udf())) }
+
+impl ScalarUDFImpl for Contains {
+    fn name(&self) -> &str { self.0.name() }
+    fn signature(&self) -> &Signature { self.0.signature() }
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> { self.0.return_type(args) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> { self.0.invoke_with_args(args) }
+}
+
 pub(crate) fn is_integer(d: &DataType) -> bool {
     matches!(d, DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64)
 }

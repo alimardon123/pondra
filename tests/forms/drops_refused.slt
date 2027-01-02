@@ -80,6 +80,56 @@ DROP VIEW dl_v, dl_nosuch
 statement error no view dl_nosuch
 DROP MATERIALIZED VIEW dl_m, dl_nosuch
 
+# One that something outside the list reads refuses it before the first goes; one that another of the list reads goes after it.
+statement ok
+CREATE VIEW dl_a AS SELECT 1 AS n
+
+statement ok
+CREATE VIEW dl_b AS SELECT n FROM dl_a
+
+statement ok
+CREATE VIEW dl_c AS SELECT n FROM dl_b
+
+statement error 2BP01 dl_b is read by view dl_c
+DROP VIEW dl_a, dl_b
+
+statement error 2BP01 dl_b is read by view dl_c
+DROP VIEW IF EXISTS dl_v, dl_a, dl_nosuch, dl_b
+
+query I
+SELECT n FROM dl_c
+----
+1
+
+statement ok
+DROP VIEW dl_a, dl_c, dl_b
+
+statement error dl_c
+SELECT n FROM dl_c
+
+statement error dl_a
+SELECT n FROM dl_a
+
+statement ok
+CREATE MATERIALIZED VIEW dl_r AS SELECT id, count(*) AS n FROM dl_t GROUP BY id
+
+statement ok
+CREATE VIEW dl_s1 AS SELECT n FROM dl_r
+
+statement error 2BP01 dl_r is followed by view dl_s1
+DROP MATERIALIZED VIEW dl_m, dl_r
+
+query I
+SELECT count(*) FROM dl_m
+----
+0
+
+statement ok
+DROP VIEW dl_s1
+
+statement ok
+DROP MATERIALIZED VIEW dl_r
+
 statement error dl_nosuch
 DROP SEQUENCE dl_s, dl_nosuch
 

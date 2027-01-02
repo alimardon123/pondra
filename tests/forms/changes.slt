@@ -104,8 +104,7 @@ SELECT name, refresh, reason FROM pondra.flows WHERE name = 'ch_now'
 ----
 ch_now full it reads ch AT (OFFSET => 0), not a table's rows as they come: the whole query is run again
 
-# A GROUP BY view's table keeps partial groups, which change as rows arrive, so it has no changes to read by name (0A000,
-# as a view has none); its table's changes are read as before (follow.rs `refuse_grouped`).
+# A GROUP BY view kept from each change says which groups moved, each once, with its row as it is now or as a delete (ADR-213)
 statement ok
 CREATE TABLE chg_g (k INT, v INT)
 
@@ -113,12 +112,42 @@ statement ok
 CREATE MATERIALIZED VIEW chg_gv AS SELECT k, sum(v) AS s FROM chg_g GROUP BY k
 
 statement ok
-INSERT INTO chg_g VALUES (1, 5)
+INSERT INTO chg_g VALUES (1, 5), (2, 7), (3, 1)
 
-statement error 0A000
-SELECT * FROM changes(chg_gv)
+statement ok
+INSERT INTO chg_g VALUES (1, 6)
+
+statement ok
+DELETE FROM chg_g WHERE k = 2
+
+query TII
+SELECT _change_type, k, s FROM changes(chg_gv) ORDER BY k
+----
+upsert 1 11
+delete 2 NULL
+upsert 3 1
+
+# after the commit of a reader's last look: the groups that moved since
+query TII
+SELECT _change_type, k, s FROM changes(chg_gv) WHERE _version > (SELECT min(_version) FROM changes(chg_gv)) ORDER BY k
+----
+upsert 1 11
+delete 2 NULL
+
+# one whose rows depend on other groups than their own, or that doesn't show its groups, has none to tell
+statement ok
+CREATE MATERIALIZED VIEW chg_top AS SELECT k, sum(v) AS s FROM chg_g GROUP BY k ORDER BY s DESC LIMIT 1
+
+statement error 0A000 depends on other groups
+SELECT * FROM changes(chg_top)
+
+statement ok
+CREATE MATERIALIZED VIEW chg_sums AS SELECT sum(v) AS s FROM chg_g GROUP BY k
+
+statement error 0A000 leaves out k
+SELECT * FROM changes(chg_sums)
 
 query I
 SELECT count(*) FROM changes(chg_g)
 ----
-1
+5

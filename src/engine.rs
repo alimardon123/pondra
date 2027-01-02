@@ -475,6 +475,7 @@ fn functions(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
 
 fn own(mut ctx: SessionContext) -> SessionContext {
     datafusion_functions_json::register_all(&mut ctx).expect("JSON functions register"); // json_get(…), ->, ->>
+    ctx.register_udf(crate::pg_json::json_contains()); // json_contains(doc, key…), worked out where it is written
     ctx.register_udf(JSON_TEXT.as_ref().clone()); // pondra_json_text(x): a union (json_get's answer) as its text
     crate::asof::register(&ctx); // (ASOF JOIN's marker)
     crate::window_exclude::register(&ctx); // (a window frame's EXCLUDE: its marker, pondra_excluding)

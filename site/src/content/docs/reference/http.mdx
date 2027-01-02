@@ -263,7 +263,7 @@ A JSON object on each line, for as long as you stay connected.
 |---|---|
 | `after` | starts from this place, as far back as the log is kept. It starts from now if you say nothing |
 | `marks=true` | after each batch of rows, a line `{"_after": N}`: go on from there with `after=N` |
-| `changes=true` | also the rows of updates and deletes, each with `_change_type`, `_changed_by`, `_row_id`, `_version`, `_created_at` and `_updated_at` |
+| `changes=true` | also the rows of updates and deletes, each with `_change_type`, `_changed_by`, `_row_id`, `_version`, `_created_at` and `_updated_at`. A materialized view with `GROUP BY` needs it: it sends [each group that moved](/pondra/guides/follow-changes/#follow-the-totals-of-a-view), with no `_row_id` nor `_created_at` |
 
 ```bash
 # All rows from the start, for two seconds

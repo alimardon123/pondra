@@ -1305,25 +1305,19 @@ async fn how_together(lake: &Lake, set: &[&Declared], sqls: &[String], scope: &c
     Ok(Some(format!("{all} are made beside the old ones, then swapped in together: their rows are kept twice until then ({rows} {})", if rows == 1 { "row" } else { "rows" })))
 }
 
-/// The pruned steps in the order their drops go: each after every pruned object that reads it (a view before the table it reads,
-/// a view before a view it reads), so no drop is refused for a reader still there. A cycle keeps the order it had.
+/// The pruned steps in the order their drops go (`ddl::readers_first`): a view before the table or the view it reads.
 async fn readers_first(lake: &Lake, gone: Vec<Step>) -> Result<Vec<Step>> {
-    let mut left: Vec<(Step, Vec<String>)> = vec![];
+    let mut left: Vec<(Step, String, Vec<String>)> = vec![];
     for s in gone {
         // (only what a DROP refuses for is read: a table or a view; a grant or an attachment reads nothing)
         let readers = match matches!(s.kind.as_str(), "table" | "view" | "materialized view") {
             true => crate::ddl::refusing_readers(lake, &s.name).await?.iter().map(|r| crate::ddl::reader_name(r).to_string()).collect(),
             false => vec![],
         };
-        left.push((s, readers));
+        let name = s.name.clone();
+        left.push((s, name, readers));
     }
-    let mut out = vec![];
-    while !left.is_empty() {
-        let names: Vec<String> = left.iter().map(|(s, _)| s.name.clone()).collect();
-        let at = left.iter().position(|(_, readers)| !readers.iter().any(|r| names.contains(r))).unwrap_or(0);
-        out.push(left.remove(at).0);
-    }
-    Ok(out)
+    Ok(crate::ddl::readers_first(left))
 }
 
 /// What makes the table as declared from the table as it is: columns added at the end, widened

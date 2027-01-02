@@ -6914,20 +6914,25 @@ def changes():
     not_one = err("SELECT * FROM view_check('acct')")
     checks["view_check: a row-by-row view and an adding-up one == their queries after every change, on every node; a table is no view"] = view_checked == [0] * 6 \
         and "no materialized view acct" in (not_one or "")
-    watched = []
-    def watch():
-        c = http.client.HTTPConnection("127.0.0.1", A.port + 1, timeout=120)  # (nothing comes until the change commits: seconds, on R2)
-        c.request("GET", "/watch/acct?changes=true")
+    watched, moved = [], []
+    def watch(name, rows, port):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)  # (nothing comes until the change commits: seconds, on R2)
+        c.request("GET", f"/watch/{name}?changes=true")
         r = c.getresponse()
-        while len(watched) < 2:
-            watched.append(json.loads(r.readline()))
-    w = threading.Thread(target=watch)
-    w.start()
+        while len(rows) < 2:
+            rows.append(json.loads(r.readline()))
+    ws = [threading.Thread(target=watch, args=a) for a in (("acct", watched, A.port + 1), ("per_owner", moved, A.port))]
+    [w.start() for w in ws]
     time.sleep(0.5)
     one = sorted(model)[0]
+    was = model[one][0]
     q(f"UPDATE acct SET owner = 'w' WHERE id = {one}", 2)
     model[one][0] = "w"
-    w.join(60)
+    [w.join(60) for w in ws]
+    # (the view of totals: the two groups it moved, each with its row as it is now, or gone)
+    groups = {r["owner"]: r for r in q("SELECT * FROM per_owner")}
+    checks["/watch?changes=true of a GROUP BY view: the groups an UPDATE moved, as they are now"] = sorted(r["owner"] for r in moved) == sorted([was, "w"]) \
+        and all((r["_change_type"], {k: v for k, v in r.items() if k in groups[r["owner"]]}) == ("upsert", groups[r["owner"]]) if r["owner"] in groups else r["_change_type"] == "delete" for r in moved)
     checks["/watch?changes=true: an UPDATE as its old and new versions"] = [r["_change_type"] for r in watched] == ["update_preimage", "update_postimage"] \
         and watched[0]["_row_id"] == watched[1]["_row_id"] and watched[1]["owner"] == "w"
     # who made it (W1 P4): both rows name the statement's user; `/watch` leaves a NULL key out of its line, so read with `.get`

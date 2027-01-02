@@ -21,6 +21,7 @@ use datafusion::arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{ScalarValue, TableReference};
 use datafusion::logical_expr::{Expr, LogicalPlan, Operator};
+use datafusion::sql::sqlparser::ast;
 use std::collections::HashSet;
 
 /// What a view of first rows keeps, by its columns.
@@ -222,6 +223,82 @@ impl Top {
 fn spelled(schema: &SchemaRef, b: &RecordBatch, c: &str) -> Result<ArrayRef> {
     let i = schema.index_of(c)?;
     Ok(crate::sql_order::one_spelling(schema.field(i), b.column(i))?)
+}
+
+/// The `SELECT DISTINCT ON (k) … ORDER BY k, o` that `q` is, or that it reads through SELECTs of columns alone, whose rows' order says nothing.
+pub(crate) fn distinct_on(q: &mut ast::Query) -> Option<&mut ast::Query> {
+    if q.limit_clause.is_some() || q.fetch.is_some() || !q.locks.is_empty() {
+        return None; // (cut by its order: that stays with it)
+    }
+    let ast::SetExpr::Select(s) = q.body.as_ref() else { return None };
+    if let Some(ast::Distinct::On(_)) = s.distinct {
+        return Some(q);
+    }
+    let column = |i: &ast::SelectItem| match i {
+        ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } => matches!(e, ast::Expr::Identifier(_) | ast::Expr::CompoundIdentifier(_)),
+        ast::SelectItem::Wildcard(_) | ast::SelectItem::QualifiedWildcard(..) => true,
+        _ => false,
+    };
+    let grouped = !matches!(&s.group_by, ast::GroupByExpr::Expressions(by, more) if by.is_empty() && more.is_empty()) || s.having.is_some() || s.qualify.is_some();
+    if s.distinct.is_some() || grouped || !s.projection.iter().all(column) {
+        return None;
+    }
+    let ast::SetExpr::Select(s) = q.body.as_mut() else { return None };
+    match &mut s.from[..] {
+        [ast::TableWithJoins { relation: ast::TableFactor::Derived { lateral: false, subquery, sample: None, .. }, joins }] if joins.is_empty() => distinct_on(subquery),
+        _ => None,
+    }
+}
+
+/// `q`, a `SELECT DISTINCT ON (k) … ORDER BY k, o` (`distinct_on`), as the window it means: each k's first row by o,
+/// `… QUALIFY row_number() OVER (PARTITION BY k ORDER BY o) = 1`. That a run keeps from the change where it can, and works out at the
+/// changed keys where it can't; a DISTINCT ON's rows were worked out whole at each run. None where its keys aren't read here; a key read
+/// as another than the planner's is told by `same_first`.
+pub(crate) fn placed(q: &ast::Query) -> Option<ast::Query> {
+    let mut q = q.clone();
+    let by = match q.order_by.take().map(|o| o.kind) {
+        Some(ast::OrderByKind::Expressions(by)) => by,
+        Some(_) => return None,
+        None => vec![],
+    };
+    let ast::SetExpr::Select(s) = q.body.as_mut() else { return None };
+    let Some(ast::Distinct::On(on)) = s.distinct.take() else { return None };
+    if s.qualify.is_some() {
+        return None; // (it takes its rows before the DISTINCT ON does)
+    }
+    // (an item's place, or its new name, stands for the item)
+    let meant = |e: &ast::Expr| {
+        let item = |i: &ast::SelectItem| match i {
+            ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } => Some(e.clone()),
+            _ => None,
+        };
+        match (crate::meant::place(e), e) {
+            (Some(at), _) => s.projection.get(at).and_then(item),
+            (None, ast::Expr::Identifier(n)) => {
+                let named = |i: &&ast::SelectItem| matches!(i, ast::SelectItem::ExprWithAlias { alias, .. } if crate::text::ident(alias) == crate::text::ident(n));
+                Some(s.projection.iter().find(named).and_then(item).unwrap_or_else(|| e.clone()))
+            }
+            _ => Some(e.clone()),
+        }
+    };
+    let keys = on.iter().map(|e| Some(crate::text::print(&meant(e)?))).collect::<Option<Vec<_>>>()?;
+    let order = by.iter().skip(on.len()).map(|o| Some(crate::text::print(&ast::OrderByExpr { expr: meant(&o.expr)?, ..o.clone() }))).collect::<Option<Vec<_>>>()?;
+    let order = if order.is_empty() { String::new() } else { format!(" ORDER BY {}", order.join(", ")) };
+    s.qualify = Some(crate::expander::parse_expr(&format!("row_number() OVER (PARTITION BY {}{order}) = 1", keys.join(", "))).ok()?);
+    Some(q)
+}
+
+/// Whether plan `placed` gives each key's first row as plan `on` does, a DISTINCT ON: the same rows, columns, keys and order.
+pub(crate) fn same_first(on: &LogicalPlan, placed: &LogicalPlan) -> bool {
+    let LogicalPlan::Distinct(datafusion::logical_expr::Distinct::On(d)) = on else { return false };
+    let LogicalPlan::Projection(p) = placed else { return false };
+    let Some((f, _, win)) = windowed(placed) else { return false };
+    let [e] = &win.window_expr[..] else { return false };
+    let Expr::WindowFunction(w) = e.clone().unalias_nested().data else { return false };
+    let sorts = d.sort_expr.as_deref().unwrap_or_default();
+    let keys = sorts.iter().zip(&d.on_expr).all(|(s, k)| s.expr == *k);
+    let one = bound(&f.predicate).is_some_and(|(c, n)| n == 1 && Some(&c.name) == win.schema.fields().last().map(|f| f.name()));
+    keys && one && d.input == win.input && d.select_expr == p.expr && w.params.partition_by == d.on_expr && w.params.order_by[..] == sorts[sorts.len().min(d.on_expr.len())..]
 }
 
 /// The n of an `ORDER BY … LIMIT n` (no OFFSET) under `top`'s projections and aliases, the node that gives those rows, and its sort.
@@ -456,6 +533,43 @@ mod tests {
         assert_eq!(Top::of(&q19), Some(Top { by: vec!["auction".into()], order: vec![("price".into(), desc())], n: 10, rank: Rank::Rank, ranked: Some("place".into()), commit: None }));
         let dense = planned("SELECT auction, price, d FROM (SELECT *, dense_rank() OVER (PARTITION BY auction ORDER BY price) AS d FROM bid WHERE price > 5) WHERE 1 = d").await;
         assert_eq!(Top::of(&dense).map(|t| (t.n, t.rank, t.order[0].1.descending)), Some((1, Rank::Dense, false)));
+    }
+
+    /// A DISTINCT ON says what the window does: the same rows, keys and order by the planner's own reading, whatever its keys are called.
+    #[tokio::test]
+    async fn a_distinct_on_is_each_keys_first_row() {
+        for (on, by) in [
+            ("SELECT DISTINCT ON (auction) auction, bidder, price FROM bid ORDER BY auction, price DESC", Some(("auction", "price"))),
+            ("SELECT DISTINCT ON (auction) * FROM bid WHERE price > 5 ORDER BY auction, price DESC NULLS LAST", Some(("auction", "price"))),
+            ("SELECT DISTINCT ON (auction) auction AS a, price AS p FROM bid ORDER BY auction, p DESC", Some(("a", "p"))), // (its new name)
+            ("SELECT a, p FROM (SELECT DISTINCT ON (auction) auction AS a, price AS p FROM bid ORDER BY auction, price) AS t ORDER BY a", Some(("a", "p"))),
+            ("SELECT DISTINCT ON (auction) auction, price FROM bid ORDER BY auction, at", None), // (its order isn't shown: by key)
+            ("SELECT DISTINCT ON (auction) auction, price FROM bid", None),                      // (any row of each)
+            ("SELECT * FROM (SELECT DISTINCT ON (auction) auction, price FROM bid ORDER BY auction, price) AS t WHERE price > 5", None),
+        ] {
+            let mut q = crate::expander::parse_query(on).unwrap();
+            let at = distinct_on(&mut q).unwrap_or_else(|| panic!("{on}"));
+            let new = placed(at).unwrap_or_else(|| panic!("{on}"));
+            let (was, now) = (planned(&crate::text::print(at)).await, planned(&crate::text::print(&new)).await);
+            assert!(same_first(&was, &now), "{on}:\n{was}\n{now}");
+            *at = new;
+            let top = Top::of(&planned(&crate::text::print(&q)).await);
+            assert_eq!(top.map(|t| (t.by[0].clone(), t.order[0].0.clone())), by.map(|(k, o)| (k.to_string(), o.to_string())), "{on}");
+        }
+        for sql in [
+            "SELECT DISTINCT ON (auction) auction, price FROM bid ORDER BY auction, price LIMIT 3",
+            "SELECT DISTINCT auction FROM bid",
+            "SELECT count(*) FROM (SELECT DISTINCT ON (auction) auction, price FROM bid ORDER BY auction, price) AS t",
+            "SELECT auction, sum(price) FROM (SELECT DISTINCT ON (auction) auction, price FROM bid ORDER BY auction, price) AS t GROUP BY auction",
+        ] {
+            assert!(distinct_on(&mut crate::expander::parse_query(sql).unwrap()).is_none(), "{sql}");
+        }
+        // (another key, another order, another column: not the same)
+        let on = planned("SELECT DISTINCT ON (auction) auction, price FROM bid ORDER BY auction, price").await;
+        for other in ["PARTITION BY bidder ORDER BY price", "PARTITION BY auction ORDER BY price DESC", "PARTITION BY auction ORDER BY price, at", "PARTITION BY auction"] {
+            assert!(!same_first(&on, &planned(&format!("SELECT auction, price FROM bid QUALIFY row_number() OVER ({other}) = 1")).await), "{other}");
+        }
+        assert!(!same_first(&on, &planned("SELECT auction, at FROM bid QUALIFY row_number() OVER (PARTITION BY auction ORDER BY price) = 1").await));
     }
 
     #[tokio::test]

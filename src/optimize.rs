@@ -2066,6 +2066,11 @@ impl OptimizerRule for SubqueriesMarked {
 
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         let plan = subqueries_mapped(plan, &mut |s| own_plans_down(s, &mut |p| self.rewrite(p, config)))?.data;
+        if any_expr(&plan, &mut |e| of_nothing(e).is_some()) {
+            let said = |e: Expr| Ok(of_nothing(&e).map_or(Transformed::no(e), Transformed::yes));
+            let plan = named_exprs(plan, &mut |e| expr_up(e, &mut |e| said(e)))?.data;
+            return Ok(Transformed::yes(self.rewrite(plan, config)?.data)); // (its other subqueries)
+        }
         if let LogicalPlan::Filter(f) = &plan {
             return Ok(match filter_marked(f, config)? {
                 Some(p) => Transformed::yes(p),
@@ -2100,6 +2105,17 @@ impl OptimizerRule for SubqueriesMarked {
         }
         Ok(Transformed::yes(plan.with_new_exprs(exprs, vec![input])?))
     }
+}
+
+/// What `e` is where it asks for a row of a subquery that has come to none (`WHERE false`): false, or true with a NOT. DataFusion looks for
+/// the value an `IN` compares in the subquery's select list, which is gone by then ("single expression required", in a join's ON).
+fn of_nothing(e: &Expr) -> Option<Expr> {
+    let (rows, not) = match e {
+        Expr::InSubquery(x) => (&x.subquery.subquery, x.negated),
+        Expr::Exists(x) => (&x.subquery.subquery, x.negated),
+        _ => return None,
+    };
+    matches!(rows.as_ref(), LogicalPlan::EmptyRelation(none) if !none.produce_one_row).then(|| datafusion::prelude::lit(not))
 }
 
 /// `e` with each `IN` and `EXISTS` subquery in it as its mark, joined to `input`.

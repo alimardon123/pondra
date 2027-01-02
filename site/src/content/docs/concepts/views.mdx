@@ -207,7 +207,8 @@ SELECT * FROM biggest ORDER BY amount DESC;
 ```
 
 A row that comes out the same stays as it is, so the view's [change feed](/pondra/guides/follow-changes/) shows only
-what moved.
+what moved. A view kept from each change has one too: of a view of totals it gives
+[each group that moved](/pondra/guides/follow-changes/#follow-the-totals-of-a-view).
 
 ## See how it would be kept
 
@@ -270,6 +271,23 @@ as its `CREATE` says before `AS`:
 - `ALTER MATERIALIZED VIEW v SUSPEND` holds it still until `RESUME`. `REFRESH MATERIALIZED VIEW v` runs it now, held or
   not.
 - `DROP TASK` refuses a task that a view follows.
+
+## Whose days it counts
+
+A view holds the same rows for everybody, so it works in UTC, whatever time zone the session that makes or reads it is
+in: a day, an hour or the text of a `TIMESTAMPTZ` in it is UTC's. `CREATE` says so in a notice where the query goes by a
+time zone and the session's isn't UTC. For the days of one place, name the place:
+
+```sql
+-- Page visits, each with its moment
+CREATE TABLE visits (page TEXT, at TIMESTAMPTZ);
+
+-- Visits a day, by Tokyo's days
+CREATE MATERIALIZED VIEW visits_tokyo AS
+  SELECT (at AT TIME ZONE 'Asia/Tokyo')::DATE AS day, count(*) AS n
+  FROM visits
+  GROUP BY 1;
+```
 
 ## When rows change
 

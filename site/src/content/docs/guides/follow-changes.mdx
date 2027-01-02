@@ -61,7 +61,7 @@ Each row says what it is in `_change_type`:
 | `update_preimage` | a row as it was before a change |
 | `update_postimage` | the same row after it |
 | `delete` | a row that was deleted |
-| `upsert` | in a table with a key: a row that is new, or took the place of the one with its key |
+| `upsert` | in a table with a key: a row that is new, or took the place of the one with its key. In a view with `GROUP BY`: a group that is new or has moved |
 
 It has the row's [system columns](/pondra/sql/system-tables/) too: `_version` is the commit, `_updated_at` its time. `_changed_by` says who did it, where that is known.
 
@@ -88,6 +88,49 @@ ORDER BY _version, _change_type DESC`} />
 | delete           | 1  | 2   |
 +------------------+----+-----+
 ```
+
+### Follow the totals of a view
+
+A [materialized view](/pondra/guides/views/) with `GROUP BY` moves in the same commit as its table, and has changes as a table with a key has. Each group that moved comes once,
+with its row as it is now: `upsert`, or `delete` when the group is gone.
+
+**When to use it:** keep a copy of some totals in another database, or start a job when one of them moves.
+
+```sql
+-- What was sold
+CREATE TABLE sales (id INT PRIMARY KEY, item VARCHAR, qty INT);
+
+-- Kept as the table changes
+CREATE MATERIALIZED VIEW by_item AS
+SELECT item, sum(qty) AS qty
+FROM sales
+GROUP BY item;
+
+INSERT INTO sales VALUES (1, 'tea', 2), (2, 'cake', 1);
+
+-- Tea sells twice more
+INSERT INTO sales VALUES (3, 'tea', 1), (4, 'tea', 4);
+
+-- The cake comes back
+DELETE FROM sales WHERE id = 2;
+
+-- What moved
+SELECT _change_type, item, qty
+FROM changes(by_item)
+ORDER BY _version;
+```
+
+```text
++--------------+------+-----+
+| _change_type | item | qty |
++--------------+------+-----+
+| upsert       | tea  | 7   |
+| delete       | cake |     |
++--------------+------+-----+
+```
+
+The totals a group had in between aren't sent, only the one it has now. A view with a `LIMIT`, or a `rank()` over its groups, says that it can't be followed, and what to
+write in its place.
 
 ## Listen from a program
 
@@ -195,8 +238,8 @@ back as far as the [table's past](/pondra/guides/past/#how-long-the-past-is-kept
 - **A query's answer**, not a table's rows: see [Watch a query live](/pondra/guides/live-queries/).
 
 <Aside type="note">
-You need the right to read every column and every row of the table. A view keeps no changes: read the changes of the tables under it. A
-[materialized view](/pondra/guides/views/) is a table of its own here, and has them.
+You need the right to read every column and every row of the table. A plain view keeps no changes: read the changes of the tables under it. A
+[materialized view](/pondra/guides/views/) has its own.
 </Aside>
 
 ## Related

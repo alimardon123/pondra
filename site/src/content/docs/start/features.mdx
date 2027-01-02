@@ -1324,7 +1324,7 @@ print(db.sql(bump, job="restock-2026-10-11"))
 
 ### Follow changes
 
-The change feed streams every change to a table as it commits, each row with `_change_type` (`insert`, `update_preimage`, `update_postimage`, `delete`); `changes=True` adds the updates and deletes. [Follow every change](/pondra/guides/follow-changes/)
+The change feed streams every change to a table as it commits, each row with `_change_type` (`insert`, `update_preimage`, `update_postimage`, `delete`); `changes=True` adds the updates and deletes. A materialized view with `GROUP BY` can be followed too: it sends each group that moved. [Follow every change](/pondra/guides/follow-changes/)
 
 ```python
 import itertools

@@ -175,6 +175,13 @@ pub(crate) async fn tail_by(lake: &Lake, table: &str, after: u64, upto: Option<u
     Ok(tail_segments(lake, table, after, upto, false, true, filed, by).await?.0.into_iter().flat_map(|(_, rows)| rows).collect())
 }
 
+/// `tail_by` of `meta`'s table in (after, upto], with who made each row, in `only`'s columns alone (its own by their stored
+/// names, and system ones): what a view's changes read of its log (`view_changes`).
+pub(crate) async fn tail_in(lake: &Lake, table: &str, meta: &TableMeta, (after, upto): (u64, u64), only: &SchemaRef) -> Result<Vec<RecordBatch>> {
+    let listed = listed(lake, table, Some(meta), after, Some(upto), true).await?;
+    Ok(segments_read(lake, table, &listed, false, true, true, true, Some(only)).await?.into_iter().flat_map(|(_, rows)| rows).collect())
+}
+
 /// `b` with one more column at its end: `c`, one value a row.
 fn with_column(b: &RecordBatch, f: Field, c: ArrayRef) -> Result<RecordBatch> {
     let mut fields = b.schema().fields().to_vec();
@@ -552,13 +559,17 @@ fn slice_rows(rows: &[RecordBatch], mut from: usize, mut len: usize) -> Vec<Reco
 
 /// Table `name`'s log rows that commits (`after`, `upto`] wrote past its files' mark, from its kept `Tail` in the form a
 /// query of it reads (`sources`, `plain_scan`): in its stored names, a keyed table's with `_ord`, and the system columns
-/// where `meta` has them. None where this node keeps none through `upto` (past `TAILS`, or not read yet): no row is read.
+/// where `meta` has them. None where this node keeps none through the last of them that names it (past `TAILS`, or not read
+/// yet): no row is read. Other tables' commits since don't count: the table's own rows are all here.
 /// A GROUP BY over joins' weighing spans its change's log part so (`rerun::by_steps`, J8 P9).
-pub(crate) fn kept_tail(lake: &Lake, meta: &TableMeta, name: &str, after: u64, upto: u64) -> Result<Option<Vec<RecordBatch>>> {
+pub(crate) async fn kept_tail(lake: &Lake, meta: &TableMeta, name: &str, after: u64, upto: u64) -> Result<Option<Vec<RecordBatch>>> {
     let meta = &*meta.reading();
     let (s, keyed, sys) = log_form(meta)?;
     let of = (meta.tiered, (keyed, sys, s.fields().clone()));
-    Ok(tails_of(lake).lock().unwrap().get(name).and_then(|forms| forms.iter().find(|t| t.of == of && t.through >= upto).map(|t| t.between(after, upto))))
+    let kept = tails_of(lake).lock().unwrap().get(name).and_then(|forms| forms.iter().find(|t| t.of == of).cloned());
+    let Some(t) = kept else { return Ok(None) };
+    let whole = t.through >= upto || listed(lake, name, Some(meta), t.through, Some(upto), false).await?.segs.is_empty();
+    Ok(whole.then(|| t.between(after, upto)))
 }
 
 /// The form a query reads a table's log in (`Tail::of`): its read schema, a keyed table's with `_ord` last, whether it is keyed,
@@ -837,6 +848,32 @@ async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
         Some(clean) => clean.union(live)?,
         None => live,
     })
+}
+
+/// The rows of append table `name` whose `_row_id` is one of `ids`, as of commit `at`, with their system columns. A few are asked for
+/// of its files and its log in one plan, where a scan of the table by a statement is a plan inside the statement's; many are joined to it.
+pub(crate) async fn rows_by_id(lake: &Lake, name: &str, ids: Vec<i64>, at: u64, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+    use crate::text::ROW_ID;
+    if ids.len() > 256 {
+        let ctx = session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(name)), "", Some(at), scope).await?;
+        let of = Arc::new(Schema::new(vec![Field::new("__id", DataType::Int64, false)]));
+        let of = ctx.read_batch(RecordBatch::try_new(of, vec![Arc::new(datafusion::arrow::array::Int64Array::from(ids))])?)?;
+        return Ok(ctx.table(table_ref(name)).await?.join(of, JoinType::LeftSemi, &[ROW_ID], &["__id"], None)?.collect().await?);
+    }
+    let keys = [table_key(name), table_key(&crate::sys::deleted(name))]; // (both of one commit)
+    let got = lake.cat.get_many(&keys).await?.found;
+    let entry = |i: usize| got[i].as_ref().map(|raw| lake.cat.parsed(&keys[i], raw)).transpose();
+    let meta = entry(0)?.with_context(|| format!("no table {name}"))?;
+    let meta = crate::sys::with_sys(&meta);
+    let within = col(ROW_ID).in_list(ids.into_iter().map(lit).collect(), false);
+    let files = crate::manifest::pruned(lake, &meta, None, &[within.clone()], &meta.schema()?).await?;
+    let meta = { let mut entry = meta; entry.files = files; entry.sealed = None; entry };
+    let ctx = lake.session();
+    let rows = match entry(1)?.filter(|_| meta.changed) {
+        Some(deleted) => current(lake, &ctx, name, &meta, Some(at), Some(at), &deleted, scope).await?,
+        None => raw(lake, &ctx, name, &meta, Some(at), true, scope).await?,
+    };
+    Ok(rows.filter(within)?.collect().await?)
 }
 
 /// A changed table's old rows (`_row_id`, `_version`) from the changes after its last purge up to commit `at` (`{t}$deleted`'s

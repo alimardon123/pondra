@@ -624,7 +624,8 @@ fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &
             None => format!("while rows are only added, {}", t.said()),
         };
         return match crate::rerun::keys(kept) {
-            Ok(keys) if fits => (Rule::ByKey, Some(match adds.filter(|t| t.by() == keys) {
+            // (not through a join: its tables are each read at the touched keys already, `rerun::fitting`)
+            Ok(keys) if fits => (Rule::ByKey, Some(match adds.filter(|t| t.by() == keys && crate::top::grown(kept).is_none()) {
                 Some(t) => {
                     topped(nodes, t.said());
                     format!("{what}, each {}'s apart: the ones a delete or an update touches are worked out again; {}", keys.join(", "), added(&t))
@@ -724,7 +725,7 @@ pub(crate) fn plain_join_node(p: &LogicalPlan, rows_of: Option<&str>) -> bool {
 }
 
 /// Does `e` hold a subquery (scalar, EXISTS or IN)? Yes when it can't be walked.
-fn holds_subquery(e: &Expr) -> bool {
+pub(crate) fn holds_subquery(e: &Expr) -> bool {
     crate::optimize::any_in(e, &mut |e| matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))
 }
 
@@ -1314,7 +1315,7 @@ mod tests {
             ("q4", "SELECT q.category, avg(q.final) AS avg_final FROM (SELECT max(b.price) AS final, a.category FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires GROUP BY a.id, a.category) q GROUP BY q.category", "full", w("a GROUP BY under it over auction looks across its rows")),
             ("q5", "SELECT c.w, c.auction, c.num FROM q5_counts c JOIN (SELECT w, max(num) AS maxn FROM q5_counts GROUP BY w) m ON c.w = m.w AND c.num >= m.maxn", "full", w("it reads q5_counts twice")),
             ("q8", "SELECT p.id, p.name, p.w AS starttime FROM (SELECT id, name, date_bin(INTERVAL '10 seconds', date_time) AS w FROM person GROUP BY 1, 2, 3) p JOIN (SELECT seller, date_bin(INTERVAL '10 seconds', date_time) AS w FROM auction GROUP BY 1, 2) a ON p.id = a.seller AND p.w = a.w", "full", w("a GROUP BY under it over person looks across its rows")),
-            ("q9", "SELECT id, item_name, seller, category, auction, bidder, price, bid_date_time FROM (SELECT a.id, a.item_name, a.seller, a.category, b.auction, b.bidder, b.price, b.date_time AS bid_date_time, row_number() OVER (PARTITION BY a.id ORDER BY b.price DESC, b.date_time ASC) AS rownum FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires) WHERE rownum <= 1", "by key", k("a window function over auction looks across its rows, each id's apart: the ones a delete or an update touches are worked out again; while rows are only added to auction or bid, and to no other table it reads, each key's first row is kept from the change (an added row goes in only ahead of its key's first)")),
+            ("q9", "SELECT id, item_name, seller, category, auction, bidder, price, bid_date_time FROM (SELECT a.id, a.item_name, a.seller, a.category, b.auction, b.bidder, b.price, b.date_time AS bid_date_time, row_number() OVER (PARTITION BY a.id ORDER BY b.price DESC, b.date_time ASC) AS rownum FROM auction a JOIN bid b ON a.id = b.auction AND b.date_time BETWEEN a.date_time AND a.expires) WHERE rownum <= 1", "by key", k("a window function over auction looks across its rows, each id's apart: the ones a change touches are worked out again")),
             ("q13", "SELECT b.auction, b.bidder, b.price, b.date_time, s.label FROM bid b JOIN side_input s ON b.auction % 10000 = s.id", "incremental", None),
             // random_views.py's joins (`{x}` = 50, `{c}` = 'a')
             ("j_rows", "SELECT o.id, o.c, o.amount, m.who FROM o JOIN m ON o.g = m.g WHERE o.c <> 'a'", "incremental", None),
