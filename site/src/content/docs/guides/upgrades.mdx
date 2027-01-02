@@ -161,16 +161,16 @@ A new release replaces the binary. The lake stays where it is, and the node open
 |---|---|---|
 | pip | `pip install -U pondra` | `pip install 'pondra==0.90.*'` |
 | npm | `npm install pondra@latest` | `npm install pondra@0.90` |
-| the one-line installer | run it again | set `PONDRA_VERSION=0.91.0` before it (PowerShell: `$env:PONDRA_VERSION = "0.91.0"`) |
-| a container | run the new release's tag, `ghcr.io/alimardon123/pondra:0.91.0` | name a tag, never `latest`, for a server |
-| Helm | `helm upgrade pondra oci://ghcr.io/alimardon123/charts/pondra --reuse-values --set image.tag=0.91.0` | `image.tag` |
+| the one-line installer | run it again | set `PONDRA_VERSION=0.92.0` before it (PowerShell: `$env:PONDRA_VERSION = "0.92.0"`) |
+| a container | run the new release's tag, `ghcr.io/alimardon123/pondra:0.92.0` | name a tag, never `latest`, for a server |
+| Helm | `helm upgrade pondra oci://ghcr.io/alimardon123/charts/pondra --reuse-values --set image.tag=0.92.0` | `image.tag` |
 | `pondra server` | upgrade the binary with pip or the installer, then restart the service (below) | keep that binary as it is |
 
 The images and the chart are not in GitHub's registry yet: build the image as
 [Run in Docker](/pondra/guides/docker/) says, and use your own tag.
 
-A release candidate, such as 0.91.0-rc.1, comes only when you ask: `pip install --pre pondra` (or
-`'pondra==0.91.0rc1'`), `npm install pondra@next`, `PONDRA_VERSION=0.91.0-rc.1`, or its image tag. The installers
+A release candidate, such as 0.92.0-rc.1, comes only when you ask: `pip install --pre pondra` (or
+`'pondra==0.92.0rc1'`), `npm install pondra@next`, `PONDRA_VERSION=0.92.0-rc.1`, or its image tag. The installers
 and `latest` stay on the release.
 
 - **Helm** replaces one pod at a time, and each node drains before it stops: the rolling upgrade
