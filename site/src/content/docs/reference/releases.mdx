@@ -13,6 +13,10 @@ open which lake format.
 
 What follows is what you may have to change when you come from 0.90.
 
+- **A connection and an attached catalog sign in with the lake's own secret** (0.91.2). A temporary secret of the same name
+  was used before it, by whoever had made one. Make the secret that you name in `ATTACH` with `CREATE SECRET`, not
+  `CREATE TEMPORARY SECRET`, which is refused there now
+  ([A temporary secret](/pondra/guides/secrets/#a-temporary-secret)).
 - **Make each materialized view of a table with a `TTL` again.** A view kept from each change went on counting rows that
   were past their time to live. A new one runs its whole query when the table changes, and once a minute. The views from
   before keep their old way until you drop them and make them again. This holds for a view that joins such a table too.
