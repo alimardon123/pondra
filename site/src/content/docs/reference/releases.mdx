@@ -36,6 +36,10 @@ What follows is what you may have to change when you come from 0.91.
 
 What follows is what you may have to change when you come from 0.90.
 
+- **A connection and an attached catalog sign in with the lake's own secret** (0.91.2). A temporary secret of the same name
+  was used before it, by whoever had made one. Make the secret that you name in `ATTACH` with `CREATE SECRET`, not
+  `CREATE TEMPORARY SECRET`, which is refused there now
+  ([A temporary secret](/pondra/guides/secrets/#a-temporary-secret)).
 - **Rows appended with a name the table lacks are refused** (`42703`), and nothing of the batch is written. 0.90 left
   the value out in silence. A feed that sends more than its table keeps says so with `ignore_unknown=true`, as
   [Append rows](/pondra/guides/append/#rows-with-more-names-than-the-table-has) shows.
