@@ -356,6 +356,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] pub use pondra_base::calls;
 #[cfg(feature = "lake")] pub use pondra_platform::dial;
 #[cfg(feature = "lake")] mod ext;
+#[cfg(feature = "lake")] mod given;
 #[cfg(feature = "lake")] use pondra_base::fetch;
 #[cfg(feature = "lake")] mod facts;
 #[cfg(feature = "lake")] mod feeds;

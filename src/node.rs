@@ -21719,19 +21719,17 @@ mod tests {
         crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map_err(|e| e.context(sql.to_string()))
     }
 
-    /// Two sessions that read one bucket at once, each with a TEMPORARY SECRET of its own, each ask it with their own key (invariant
-    /// 696): the bucket opens `a/` to one and `b/` to the other, and answers neither's listing before both have asked.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn sessions_read_a_bucket_each_with_its_own_secret() {
+    /// An S3 bucket at the address given back, which holds a file of 1 to 1000 in each folder of one letter, read and listed with that
+    /// folder's own key alone (`<letter>key`). Each of its first `meet` listings waits for as many: statements at once stay so.
+    async fn bucket_of_keys(app: &crate::app::App, meet: usize) -> std::net::SocketAddr {
         use axum::http::{header, StatusCode};
         use axum::response::IntoResponse;
-        let (app, _marks) = lake_app().await;
         let node = crate::auth::Principal::node();
         let file = std::env::temp_dir().join(format!("pondra-own-secret-{}.parquet", uuid::Uuid::new_v4().simple()));
-        crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT i AS n FROM generate_series(1, 1000) g(i)) TO '{}'", file.display()))).await.unwrap();
+        crate::ext::scope(true, run_sql(app, &node, &format!("COPY (SELECT i AS n FROM generate_series(1, 1000) g(i)) TO '{}'", file.display()))).await.unwrap();
         let bytes = bytes::Bytes::from(std::fs::read(&file).unwrap());
         std::fs::remove_file(&file).unwrap();
-        let (both, turn) = (std::sync::Arc::new(tokio::sync::Barrier::new(2)), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let (both, turn) = (std::sync::Arc::new(tokio::sync::Barrier::new(meet)), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let bucket = move |req: axum::extract::Request| {
             let (bytes, both, turn) = (bytes.clone(), both.clone(), turn.clone());
             let said = |name: header::HeaderName| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
@@ -21746,7 +21744,7 @@ mod tests {
                     return StatusCode::FORBIDDEN.into_response();
                 }
                 if lists.is_some() {
-                    if turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                    if turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < meet {
                         both.wait().await;
                     }
                     let file = format!("<Key>{folder}/1.parquet</Key><LastModified>2024-01-01T00:00:00.000Z</LastModified><ETag>&quot;one&quot;</ETag><Size>{}</Size>", bytes.len());
@@ -21768,6 +21766,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, axum::Router::new().fallback(bucket)).await.unwrap() });
+        at
+    }
+
+    /// Two sessions that read one bucket at once, each with a TEMPORARY SECRET of its own, each ask it with their own key (invariant
+    /// 696): the bucket opens `a/` to one and `b/` to the other, and answers neither's listing before both have asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_read_a_bucket_each_with_its_own_secret() {
+        let (app, _marks) = lake_app().await;
+        let at = bucket_of_keys(&app, 2).await;
         let secret = |f: &str| format!("CREATE OR REPLACE TEMPORARY SECRET mine (TYPE s3, KEY_ID '{f}key', SECRET 'x', REGION 'eu-west-1', ENDPOINT 'http://{at}', SCOPE 's3://b')");
         let sum = |f: &str| format!("SELECT sum(n) FROM 's3://b/{f}/*.parquet'");
         for f in ["a", "b"] {
@@ -21783,8 +21790,44 @@ mod tests {
         assert!(in_session_rows(&app, "a", &sum("a")).await.is_err());
         in_session(&app, "a", "DROP TEMPORARY SECRET mine").await.unwrap();
         let at = datafusion::datasource::listing::ListingTableUrl::parse("s3://b/b/1.parquet").unwrap();
-        let of = |session: &'static str| crate::temp::SESSION.sync_scope(crate::temp::named(&app.lake, Some(session.into())), || crate::ext::opened(&app.lake, &at).is_ok());
-        assert_eq!((of("b"), of("a"), of("c")), (true, false, false), "gone with its secret, and never another's");
+        assert!(app.lake.object_store(&at).is_err(), "never in the lake's runtime, where another's statement would find it");
+        let own = |session: &'static str| crate::temp::SESSION.sync_scope(crate::temp::named(&app.lake, Some(session.into())), || crate::temp::stores().is_some());
+        assert_eq!((own("b"), own("a")), (true, false), "gone with its secret");
+    }
+
+    /// Two users read one bucket at once, each with the secret granted to them, and one statement reads two of its folders with two secrets.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn callers_read_a_bucket_each_with_the_secret_they_were_granted() {
+        let (app, _marks) = lake_app().await;
+        let (at, node) = (bucket_of_keys(&app, 2).await, crate::auth::Principal::node());
+        let secret = |name: &str, f: &str, scope: &str| format!("CREATE SECRET {name} (TYPE s3, KEY_ID '{f}key', SECRET 'x', REGION 'eu-west-1', ENDPOINT 'http://{at}', SCOPE '{scope}')");
+        let sum = |f: &str| format!("SELECT sum(n) FROM 's3://b/{f}/*.parquet'");
+        let mut users = vec![];
+        for (user, f) in [("ann", "a"), ("bob", "b"), ("cat", "c")] {
+            let password = format!("{user}-password-1");
+            for sql in [format!("CREATE USER {user} PASSWORD '{password}'"), secret(&format!("of_{user}"), f, "s3://b"), format!("GRANT USAGE ON SECRET of_{user} TO {user}")] {
+                run_sql(&app, &node, &sql).await.unwrap();
+            }
+            users.push(crate::signin::again(&app, &crate::auth::Credential::Password { user: user.into(), password }).await.unwrap());
+        }
+        let (a, b) = (sum("a"), sum("b"));
+        let (a, b) = tokio::join!(run_sql(&app, &users[0], &a), run_sql(&app, &users[1], &b));
+        assert_eq!((a.unwrap(), b.unwrap()), ("500500".into(), "500500".into()));
+        // (what a statement's listing found is read through the same store, whoever opened the bucket in between)
+        for _ in 0..3 {
+            let read = |who: usize, f: &str| { let (app, who, sql) = (app.clone(), users[who].clone(), sum(f)); async move { run_sql(&app, &who, &sql).await } };
+            let all = futures::future::join_all([read(0, "a"), read(1, "b"), read(2, "c"), read(0, "a"), read(1, "b"), read(2, "c")]).await;
+            assert!(all.iter().all(|r| r.as_ref().is_ok_and(|n| n == "500500")), "{all:?}");
+        }
+        assert!(run_sql(&app, &users[0], &sum("b")).await.is_err(), "the other's folder, with its own key");
+        // one statement, two folders, a secret for each: the longest scope is a file's, and the rest of the bucket is the third's
+        for sql in [secret("one", "x", "s3://b/x"), secret("two", "y", "s3://b/y"), "GRANT USAGE ON SECRET one TO cat".into(), "GRANT USAGE ON SECRET two TO cat".into()] {
+            run_sql(&app, &node, &sql).await.unwrap();
+        }
+        let all = ["x", "y", "c"].map(|f| format!("({})", sum(f))).join(" + ");
+        assert_eq!(run_sql(&app, &users[2], &format!("SELECT {all}")).await.unwrap(), "1501500");
+        let joined = "SELECT count(*), sum(x.n + y.n) FROM 's3://b/x/*.parquet' x JOIN 's3://b/y/*.parquet' y ON x.n = y.n";
+        assert_eq!(run_sql(&app, &users[2], joined).await.unwrap(), "1000 1001000");
     }
 
     /// `in_session`'s statement, answered in JSON as the HTTP door asks it, and whether its answer was a remembered one (`chosen`'s note).

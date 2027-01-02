@@ -195,7 +195,7 @@ pub struct Session {
     views: HashMap<String, String>,
     routines: HashMap<String, crate::expander::Routine>, // CREATE TEMP MACRO | FUNCTION: SQL's, expanded where called (`routines` below)
     secrets: std::collections::BTreeMap<String, crate::ext::Secret>, // (CREATE TEMPORARY SECRET: in memory only)
-    stores: Arc<crate::ext::Stores>, // (the buckets read with one of those, opened since they last changed: `ext::register`)
+    stores: Arc<crate::given::Stores>, // (the buckets read with one of those, opened since they last changed: `ext::register`)
     pub settings: Settings,                                         // SET name = value (`set.rs`: `Sessions::set` alone changes them)
     pub start: Settings,                                            // those it began with (a Postgres client's startup parameters): what RESET goes back to
     pub tuned: bool,                                                // one of them may be an installed extension's (`set::assign`)
@@ -537,7 +537,7 @@ pub fn secrets() -> Vec<(String, crate::ext::Secret)> {
 }
 
 /// The current session's own stores of files, while it has a temporary secret to have opened one with.
-pub(crate) fn stores() -> Option<Arc<crate::ext::Stores>> { mine(|x| (!x.secrets.is_empty()).then(|| x.stores.clone())) }
+pub(crate) fn stores() -> Option<Arc<crate::given::Stores>> { mine(|x| (!x.secrets.is_empty()).then(|| x.stores.clone())) }
 
 /// Does the session hold temporary secrets? Its queries then run on its node alone: the other nodes
 /// don't have them, and would read its files with secrets of their own, or none (S6, S37).

@@ -3363,6 +3363,9 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     let (names, direct) = (crate::ext_names::names(&text), crate::ext_names::names(sql));
     let ext_read = !names.is_empty();
     let metas = futures::future::join_all(names.iter().map(|n| crate::ext::meta(lake, n, scope))).await; // (listed at once)
+    if ext_read {
+        crate::ext::through_given(lake, &ctx);
+    }
     let (past, feed) = (crate::past_names::names(&text), crate::change_feed::names(&text));
     // (Iceberg v3's row lineage named: a v3 read's columns for it. `_row_id` alone names it only where no own table is read
     // beside it, nor its past, its change feed or a temporary table: there it is theirs, as it was before an Iceberg read had one;

@@ -331,7 +331,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::readings::Readings>();
             states.add::<crate::page_records::Unsent>();
             states.add::<crate::page_records::Counted>();
-            states.add::<crate::ext::Stores>();
+            states.add::<crate::given::Stores>();
             states.add::<crate::ext::Tokens>();
             states.add::<crate::ext::AttachedRead>();
             states.add::<crate::table_formats::Current>(); // (the current metadata of the tables another format keeps, by file: table_formats.rs)
@@ -1312,8 +1312,7 @@ fn sessions(lake: &crate::store::Lake, partitions: usize, over: Option<&dyn Fn(c
         let pool = over(state.runtime_env().memory_pool.clone());
         state = pooled(state, pool);
     }
-    if let Some(own) = crate::temp::stores() {
-        let rt = own.over(state.runtime_env()); // (a session that reads files with a secret of its own)
+    if let Some(rt) = crate::ext::over(state.runtime_env()) { // (its statement's own stores of files)
         state = SessionStateBuilder::new_from_existing(state).with_runtime_env(rt).build();
     }
     let catalog = datafusion::execution::SessionStateDefaults::default_catalog(state.config(), state.table_factories(), state.runtime_env());
