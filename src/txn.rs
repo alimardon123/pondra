@@ -6796,7 +6796,7 @@ pub(crate) fn too_many(table: &str) -> anyhow::Error {
 /// and what it read of the rows it changed (`reads`: per table, its floor and each row's commit). A leader refuses one with a
 /// field it doesn't know, here or in the parts it holds, rather than drop it unread (`Commit::sent`); so a field added later keeps
 /// `skip_serializing_if`, sent only by the commits that use it.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Commit {
     pub id: String,
@@ -6903,6 +6903,14 @@ impl Commit {
     /// check must see every commit before it, which a turn doesn't): committed in a turn of the lake's lock, not the whole lock
     /// (`commit_here`). A commit of nothing (`commit`'s, for its job's mark) isn't one: the mark is a record.
     fn rows_alone(&self) -> bool { !self.tables.is_empty() && self.made.is_empty() && self.dropped.is_empty() && self.altered.is_empty() && self.renamed.is_empty() && self.indexes.is_empty() && self.own.is_empty() && self.drafted.is_none() }
+
+    /// It writes few rows and nothing else, none of them a COPY's: it may land beside others (`together`). By their count, or where they
+    /// came encoded by their bytes; the group counts them again.
+    fn few(&self) -> bool {
+        let rows = self.rows.iter().flat_map(|(new, old)| new.iter().chain(old)).map(RecordBatch::num_rows).sum::<usize>();
+        let bytes = self.tables.iter().map(|(_, new, old)| new.len() + old.len()).sum::<usize>();
+        self.rows_alone() && self.loads.is_empty() && self.load_rows.is_empty() && rows <= crate::together::FEW && bytes <= 1 << 20
+    }
 
     /// The producer of its rows in each table, but for the table's name (`write_changes`).
     pub(crate) fn producer(&self) -> String { format!("txn:{}:", self.job.as_ref().unwrap_or(&self.id)) }
@@ -7407,10 +7415,30 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
             }
         }
         false => {
-            let _guard = lock.lock().await;
-            match crate::locks::close(lake, &tables).await {
-                Ok(_gate) => crate::views::LOCKED.scope(true, write_changes(lake, seq, c, None, &mut locks.done)).await, // (its views' reworks: `views::derive`)
-                Err(e) => Err(e),
+            // (beside the writes that wait for the lock too, where it isn't free and its rows are few: `together`)
+            let free = lock.free().await;
+            let seat = match free.is_none() && c.few() && !takes_named(lake, &c).await.unwrap_or(true) {
+                true => crate::together::seat(lake, &tables, tables.clone()).await,
+                false => None,
+            };
+            let landed = match seat {
+                Some(seat) => seat.run(write_changes(lake, seq, c.clone(), None, &mut locks.done)).await,
+                None => Ok(None),
+            };
+            match landed {
+                Ok(None) => {
+                    locks.done = Done::default();
+                    crate::landing::goes_on().await; // (nothing was written: a stop that waited for it stops it here)
+                    let _guard = match free {
+                        Some(one) => one,
+                        None => lock.lock().await,
+                    };
+                    match crate::locks::close(lake, &tables).await {
+                        Ok(_gate) => crate::views::LOCKED.scope(true, write_changes(lake, seq, c, None, &mut locks.done)).await, // (its views' reworks: `views::derive`)
+                        Err(e) => Err(e),
+                    }
+                }
+                landed => landed.map(Option::unwrap_or_default),
             }
         }
     };
@@ -7431,6 +7459,18 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
         }
     }
     out
+}
+
+/// Does the transaction take rows of a table away, or change them, whose keys rows of another table may name? It looks for those with the
+/// lock its own: a row that names one may come beside it (`together`).
+async fn takes_named(lake: &Lake, c: &Commit) -> Result<bool> {
+    for (i, (t, _, old)) in c.tables.iter().enumerate() {
+        let some = c.rows.get(i).map_or(!old.is_empty(), |(_, old)| old.iter().any(|b| b.num_rows() > 0));
+        if some && lake.cat.meta(&table_key(t)).await?.is_some_and(|m| m.kept_for.is_some()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Most rows of a COMMIT whose locks are looked for one by one (`holds_its_rows`): many more take long to write, which a gate adds little to.
