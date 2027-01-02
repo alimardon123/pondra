@@ -146,7 +146,8 @@ pub(crate) async fn seat(lake: &Lake, tables: &[String], closes: Vec<String>) ->
         let open = Open { waiting, kin, group };
         let work = async move { land(&lake, &seq, &lock, &open).await };
         // (a task of its own: the write that made the group may go away, its client gone, and the others' rows go in all the same)
-        drop(node.tasks.spawn_node(crate::spawns::Vital::Own, crate::panics::door(&node, work)));
+        // In no session of its own, as a door's connection is: each write looks as whoever asked for it, in its own task.
+        drop(node.tasks.spawn_as(crate::auth::Door, crate::panics::door(&node, work)));
     }
     Some(Seat { n, closed: closes, hand: Mutex::new(Some(begun.await.ok()?)), done: Mutex::default() })
 }
