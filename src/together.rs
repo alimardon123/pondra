@@ -363,7 +363,7 @@ async fn written(lake: &Lake, a: &Append) -> Result<Vec<(String, Vec<ArrayRef>, 
         out.push((a.table.clone(), crate::rules::keys::spelled(&a.batch, &named.key)?, false));
     }
     for c in named.constraints.iter().filter(|c| c.is_checked_unique()) {
-        let values = crate::rules::keys::spelled(&crate::over::rows(&named, &a.batch, &c.columns)?, &c.columns)?; // (what it works out from a row too)
+        let values = crate::rules::keys::spelled(&*crate::over::rows(&named, &a.batch, &c.columns)?, &c.columns)?; // (what it works out from a row too)
         // (a keyed table's rows that say a key is gone give a UNIQUE no value; a table with no key may have a column of that name)
         let values = if named.key.is_empty() { values } else { kept(&a.batch, values)? };
         out.push((format!("{}\u{1}{}", a.table, c.name), values, true));
