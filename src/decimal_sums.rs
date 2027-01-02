@@ -21,6 +21,9 @@ fn reach(xs: &Decimal128Array) -> u128 {
     magnitude(xs).saturating_mul(xs.len() as u128)
 }
 
+/// Whether `xs`' values can be added up as an i128, in any order.
+pub(crate) fn fits(xs: &Decimal128Array) -> bool { reach(xs) < NARROW }
+
 /// A sum as the answer's i128, if it has 38 digits or fewer; past them it is refused (22003, `TOO_WIDE`).
 pub(crate) fn answer(sum: i256) -> Result<i128> {
     match sum.to_i128() {
@@ -49,7 +52,7 @@ impl Total {
     fn add(&mut self, xs: &ArrayRef, retract: bool) {
         let xs = xs.as_primitive::<Decimal128Type>();
         let n = (xs.len() - xs.null_count()) as u64;
-        let part = match reach(xs) < NARROW {
+        let part = match fits(xs) {
             true => i256::from_i128(compute::sum(xs).unwrap_or(0)),
             false => xs.iter().flatten().fold(i256::ZERO, |s, x| s + i256::from_i128(x)),
         };

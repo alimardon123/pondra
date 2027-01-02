@@ -221,6 +221,7 @@ measure_query engine
 measure_views engine
 finish engine
 few_groups engine
+batch_sums engine
 few_values engine
 places engine
 texts engine

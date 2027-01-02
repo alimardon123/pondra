@@ -158,16 +158,22 @@ pub fn sizes(md: &ParquetMetaData) -> std::collections::BTreeMap<String, u64> {
     out
 }
 
-/// Where the row groups of a file start, as the footer `md` says (`DataFile::split_offsets`): of a file of several in under 1 MB,
-/// which a scan shares among the cores by them (`morsels`). A bigger one it cuts by its bytes. Of very many (`STARTS`) every second or
-/// third and so on, so its entry stays short: a cut between any two is as good.
+/// Where a file's row groups start, as the footer `md` says, for its entry (`DataFile::split_offsets`): of one of several in under
+/// 1 MB, which a scan shares among the cores by them (`morsels`), so that an entry stays short.
 pub fn split_offsets(md: &ParquetMetaData) -> Vec<u64> {
-    const STARTS: usize = 32;
     let groups = md.row_groups();
-    match groups.len() > 1 && groups.iter().map(|g| g.compressed_size()).sum::<i64>() < 1 << 20 {
-        true => groups.iter().step_by(groups.len().div_ceil(STARTS)).filter_map(|g| Some(g.columns().first()?.byte_range().0)).collect(),
-        false => vec![],
-    }
+    let short = groups.len() > 1 && groups.iter().map(|g| g.compressed_size()).sum::<i64>() < 1 << 20;
+    if short { starts(md, 32) } else { vec![] }
+}
+
+/// Where a file's row groups start, in the order they lie in it (another writer's footer may list them in any): of more than
+/// `most` every second or third and so on, a cut between any two being as good.
+pub fn starts(md: &ParquetMetaData, most: usize) -> Vec<u64> {
+    let mut at: Vec<u64> = md.row_groups().iter().filter(|g| g.num_columns() > 0).map(crate::file_formats::parquet::start).collect();
+    at.sort_unstable();
+    at.dedup();
+    let every = at.len().div_ceil(most).max(1);
+    at.into_iter().step_by(every).collect()
 }
 
 /// A type whose files keep a range (floats too, from their rows: Parquet leaves NaN out of its own).
