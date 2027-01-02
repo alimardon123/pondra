@@ -37,6 +37,10 @@ impl Stores {
         ways.back().map(|(_, store)| store.clone())
     }
 
+    /// How many ways `root` is open.
+    #[cfg(test)]
+    pub(crate) fn ways(&self, root: &str) -> usize { self.0.lock().unwrap_or_else(PoisonError::into_inner).get(root).map_or(0, VecDeque::len) }
+
     pub(crate) fn keep(&self, root: &str, with: String, store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let ways = all.entry(root.to_string()).or_default();
