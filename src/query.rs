@@ -3861,7 +3861,7 @@ async fn within_memory<T, F: std::future::Future<Output = Result<T>>>(node: &cra
         // (the pool never refused the first try, so the retry holds half its room: else it grows as far, and is stopped again)
         let pool = crate::ledger::Capped::halved(state.runtime_env().memory_pool.clone());
         let rt = RuntimeEnvBuilder::from_runtime_env(state.runtime_env()).with_memory_pool(pool).build_arc()?;
-        state = datafusion::execution::SessionStateBuilder::new_from_existing(state).with_runtime_env(rt).build();
+        state.set_runtime_env(rt);
     }
     let copy = SessionContext::new_with_state(state);
     frugal(&copy);

@@ -1302,9 +1302,9 @@ fn sessions(lake: &crate::store::Lake, partitions: usize, over: Option<&dyn Fn(c
         ctx.state()
     };
     let state = lake.sessions.lock().unwrap().entry(partitions).or_insert_with(kept).clone();
-    let pooled = |state: datafusion::execution::SessionState, pool| {
-        let rt = Arc::new(RuntimeEnv { memory_pool: pool, ..(**state.runtime_env()).clone() });
-        SessionStateBuilder::new_from_existing(state).with_runtime_env(rt).build()
+    let pooled = |mut state: datafusion::execution::SessionState, pool| {
+        state.set_runtime_env(Arc::new(RuntimeEnv { memory_pool: pool, ..(**state.runtime_env()).clone() }));
+        state
     };
     // (a job's run's statements share one pool: `query::peaked`)
     let mut state = crate::query::job_state(&state, partitions, |pool| pooled(state.clone(), pool)).unwrap_or(state);
@@ -1313,7 +1313,7 @@ fn sessions(lake: &crate::store::Lake, partitions: usize, over: Option<&dyn Fn(c
         state = pooled(state, pool);
     }
     if let Some(rt) = crate::ext::over(state.runtime_env()) { // (its statement's own stores of files)
-        state = SessionStateBuilder::new_from_existing(state).with_runtime_env(rt).build();
+        state.set_runtime_env(rt);
     }
     let catalog = datafusion::execution::SessionStateDefaults::default_catalog(state.config(), state.table_factories(), state.runtime_env());
     let ctx = with_catalog(state, Arc::new(catalog));

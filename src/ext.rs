@@ -814,9 +814,7 @@ pub(crate) fn through_given(lake: &Lake, ctx: &datafusion::prelude::SessionConte
         return; // (it does: made after the first was given)
     }
     if let Some(rt) = over(&rt) {
-        let state = ctx.state_ref();
-        let mut state = state.write();
-        *state = datafusion::execution::SessionStateBuilder::new_from_existing(state.clone()).with_runtime_env(rt).build();
+        ctx.state_ref().write().set_runtime_env(rt);
     }
 }
 
