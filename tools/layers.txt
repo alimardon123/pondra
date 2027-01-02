@@ -181,6 +181,7 @@ shifts engine
 div engine
 jobs engine
 letter_case engine
+rounds engine
 radix engine
 duck_scalars engine
 duck_text engine
@@ -221,6 +222,7 @@ measure_query engine
 measure_views engine
 finish engine
 few_groups engine
+batch_sums engine
 few_values engine
 places engine
 texts engine

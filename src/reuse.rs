@@ -476,11 +476,11 @@ fn leaves(p: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
 /// use groups only what it needs. Held, the copy would group every row once for all its uses: TPC-DS q23's
 /// `frequent_ss_items` is wanted for 4,200 items of 102,000, and holding it took the query from 3.2 to 6.3 s. So with a copy
 /// whose uses want few of its rows between them (`few`). Not when the build side is a whole table, whose keys keep every row
-/// that can match, nor when it holds another use of the same copy, whose keys keep the copy's own rows (TPC-H q15's `revenue` joined to `supplier`, TPC-DS q65's `sa` to itself).
+/// that can match, nor of a join that gives the probe side's other rows too (`x NOT IN (…)`), nor when it holds another use of the same copy, whose keys keep the copy's own rows (TPC-H q15's `revenue` joined to `supplier`, TPC-DS q65's `sa` to itself).
 fn keyed(p: Arc<dyn ExecutionPlan>, few: &HashSet<*const Held>) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     let Some(j) = p.downcast_ref::<HashJoinExec>() else { return Ok(Transformed::no(p)) };
     let (build, probe) = (j.left().clone(), j.right().clone()); // (DataFusion's probe side is the right)
-    if whole(&build) {
+    if whole(&build) || !j.join_type().on_lr_is_preserved().1 {
         return Ok(Transformed::no(p));
     }
     match unheld(&probe, &build, few)? {
@@ -974,6 +974,25 @@ mod tests {
         let plain = session(Arc::new(RuntimeEnv::default()), false).await?;
         plain.sql("CREATE TABLE few AS SELECT v AS item, v % 3 AS kind FROM generate_series(1, 30) AS t(v)").await?.collect().await?;
         assert_eq!(got, answer(&plain, sql).await?.0);
+        Ok(())
+    }
+
+    /// A NOT IN gives the rows its subquery's keys don't match, so those keys filter no use: the copy is held.
+    #[tokio::test]
+    async fn uses_a_not_in_keeps_the_rest_of_share_one_copy() -> Result<()> {
+        let sql = "WITH t AS (SELECT item, count(*) AS n FROM sales GROUP BY item) \
+                   SELECT sum(n) FROM t WHERE item NOT IN (SELECT item FROM few WHERE kind = 1) \
+                   UNION ALL SELECT sum(n) FROM t WHERE item NOT IN (SELECT item FROM few WHERE kind = 2)";
+        let mut got = vec![];
+        for reuse in [true, false] {
+            let ctx = session(Arc::new(RuntimeEnv::default()), reuse).await?;
+            ctx.sql("CREATE TABLE few AS SELECT nullif(v, 99) AS item, v % 3 AS kind FROM generate_series(1, 30) AS t(v)").await?.collect().await?;
+            let (rows, plan) = answer(&ctx, sql).await?;
+            assert!(plan.contains("join_type=RightAnti") && plan.contains("null_aware"), "few builds, t probes: {plan}");
+            assert_eq!(plan.contains("ReuseExec"), reuse, "{plan}");
+            got.push(rows);
+        }
+        assert_eq!(got[0], got[1]);
         Ok(())
     }
 

@@ -101,6 +101,7 @@ mod div;
 mod stamp_text;
 mod time_text;
 mod letter_case;
+mod rounds;
 mod radix;
 #[cfg(feature = "spark")]
 mod sparksql;
@@ -236,6 +237,7 @@ mod shown;
 mod in_turn;
 mod unread;
 mod few_groups;
+mod batch_sums; // (what a batch gives each group, added up once for all its aggregates)
 mod few_values; // (a `count(DISTINCT x)` of few values in one grouping, not two)
 mod places; // (a row's group by where its keys' values lie)
 mod texts; // (a key column's texts as words of 128 bits)
