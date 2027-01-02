@@ -1314,6 +1314,10 @@ fn sessions(lake: &crate::store::Lake, partitions: usize, over: Option<&dyn Fn(c
         let pool = over(state.runtime_env().memory_pool.clone());
         state = pooled(state, pool);
     }
+    if let Some(own) = crate::temp::stores() {
+        let rt = own.over(state.runtime_env()); // (a session that reads files with a secret of its own)
+        state = SessionStateBuilder::new_from_existing(state).with_runtime_env(rt).build();
+    }
     let catalog = datafusion::execution::SessionStateDefaults::default_catalog(state.config(), state.table_factories(), state.runtime_env());
     let ctx = with_catalog(state, Arc::new(catalog));
     for add in sets.of_session() {

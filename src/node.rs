@@ -22239,6 +22239,74 @@ mod tests {
         crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map_err(|e| e.context(sql.to_string()))
     }
 
+    /// Two sessions that read one bucket at once, each with a TEMPORARY SECRET of its own, each ask it with their own key (invariant
+    /// 696): the bucket opens `a/` to one and `b/` to the other, and answers neither's listing before both have asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_read_a_bucket_each_with_its_own_secret() {
+        use axum::http::{header, StatusCode};
+        use axum::response::IntoResponse;
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        let file = std::env::temp_dir().join(format!("pondra-own-secret-{}.parquet", uuid::Uuid::new_v4().simple()));
+        crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT i AS n FROM generate_series(1, 1000) g(i)) TO '{}'", file.display()))).await.unwrap();
+        let bytes = bytes::Bytes::from(std::fs::read(&file).unwrap());
+        std::fs::remove_file(&file).unwrap();
+        let (both, turn) = (std::sync::Arc::new(tokio::sync::Barrier::new(2)), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let bucket = move |req: axum::extract::Request| {
+            let (bytes, both, turn) = (bytes.clone(), both.clone(), turn.clone());
+            let said = |name: header::HeaderName| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+            let (signed, range, path) = (said(header::AUTHORIZATION), said(header::RANGE), req.uri().path().to_string());
+            let lists = req.uri().query().filter(|q| q.contains("list-type=2")).map(str::to_string);
+            async move {
+                let folder = match &lists {
+                    Some(q) => q.split("prefix=").nth(1).unwrap_or_default()[..1].to_string(),
+                    None => path.trim_start_matches("/b/")[..1].to_string(),
+                };
+                if !signed.contains(&format!("Credential={folder}key/")) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                if lists.is_some() {
+                    if turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                        both.wait().await;
+                    }
+                    let file = format!("<Key>{folder}/1.parquet</Key><LastModified>2024-01-01T00:00:00.000Z</LastModified><ETag>&quot;one&quot;</ETag><Size>{}</Size>", bytes.len());
+                    return ([(header::CONTENT_TYPE, "application/xml")], format!("<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated><KeyCount>1</KeyCount><Contents>{file}</Contents></ListBucketResult>")).into_response();
+                }
+                if !path.ends_with("/1.parquet") {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let n = bytes.len();
+                let (from, to) = match range.trim_start_matches("bytes=").split_once('-') {
+                    Some(("", last)) => (n - last.parse::<usize>().unwrap().min(n), n),
+                    Some((from, to)) => (from.parse().unwrap(), to.parse::<usize>().map_or(n, |to| (to + 1).min(n))),
+                    None => (0, n),
+                };
+                let told = [(header::ETAG, "\"one\"".to_string()), (header::LAST_MODIFIED, "Mon, 01 Jan 2024 00:00:00 GMT".to_string()), (header::CONTENT_RANGE, format!("bytes {from}-{}/{n}", to - 1))];
+                (StatusCode::PARTIAL_CONTENT, told, bytes.slice(from..to)).into_response()
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, axum::Router::new().fallback(bucket)).await.unwrap() });
+        let secret = |f: &str| format!("CREATE OR REPLACE TEMPORARY SECRET mine (TYPE s3, KEY_ID '{f}key', SECRET 'x', REGION 'eu-west-1', ENDPOINT 'http://{at}', SCOPE 's3://b')");
+        let sum = |f: &str| format!("SELECT sum(n) FROM 's3://b/{f}/*.parquet'");
+        for f in ["a", "b"] {
+            in_session(&app, f, &secret(f)).await.unwrap();
+        }
+        let (a, b) = (sum("a"), sum("b"));
+        let (a, b) = tokio::join!(in_session_rows(&app, "a", &a), in_session_rows(&app, "b", &b));
+        assert_eq!((a.unwrap(), b.unwrap()), ("500500".into(), "500500".into()));
+        assert!(in_session_rows(&app, "a", &sum("b")).await.is_err(), "the other's folder, with its own key");
+        // (one that changes its secret reads with the new one)
+        in_session(&app, "a", &secret("b")).await.unwrap();
+        assert_eq!(in_session_rows(&app, "a", &sum("b")).await.unwrap(), "500500");
+        assert!(in_session_rows(&app, "a", &sum("a")).await.is_err());
+        in_session(&app, "a", "DROP TEMPORARY SECRET mine").await.unwrap();
+        let at = datafusion::datasource::listing::ListingTableUrl::parse("s3://b/b/1.parquet").unwrap();
+        let of = |session: &'static str| crate::temp::SESSION.sync_scope(crate::temp::named(&app.lake, Some(session.into())), || crate::ext::opened(&app.lake, &at).is_ok());
+        assert_eq!((of("b"), of("a"), of("c")), (true, false, false), "gone with its secret, and never another's");
+    }
+
     /// `in_session`'s statement, answered in JSON as the HTTP door asks it, and whether its answer was a remembered one (`chosen`'s note).
     async fn by_json(app: &crate::app::App, session: &str, sql: &str) -> (String, bool) { said_as("json", app, session, sql).await }
 
