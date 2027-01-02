@@ -773,11 +773,9 @@ pub(crate) async fn register(lake: &Lake, url: &str, scope: &crate::rights::Scop
     // (a store made with a session's own secret is that session's alone: in the lake's runtime it would be read through by whoever
     // reads the bucket at the time, and theirs by it)
     let (lakes, own) = (lake.state::<Stores>()?, crate::temp::stores());
-    let stores = match &own {
-        Some(own) if secret.as_ref().is_some_and(|(_, s)| s.temporary) => own,
-        _ => &lakes,
-    };
-    if let Some(own) = own.as_ref().filter(|own| !Arc::ptr_eq(own, stores)) {
+    let temporary = secret.as_ref().is_some_and(|(_, s)| s.temporary);
+    let stores = if temporary { own.as_ref().with_context(|| format!("{url}: the secret it was to be read with was dropped meanwhile"))? } else { &lakes };
+    if let Some(own) = own.as_ref().filter(|_| !temporary) {
         own.let_go(&root); // (its statement reads the bucket as the lake does from here)
     }
     if stores.with(&root).as_ref() == Some(&made_with) {
@@ -790,7 +788,7 @@ pub(crate) async fn register(lake: &Lake, url: &str, scope: &crate::rights::Scop
     }
     let store = build(&url::Url::parse(&root)?, params.as_ref(), to)?;
     let store: Arc<dyn object_store_df::ObjectStore> = Arc::new(crate::cache::CachedStore::files(store)); // (a file's ranges kept by its version)
-    if Arc::ptr_eq(stores, &lakes) {
+    if !temporary {
         lake.rt.register_object_store(&url::Url::parse(&root)?, store.clone());
     }
     stores.made(root, made_with, store);

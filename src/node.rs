@@ -21734,14 +21734,15 @@ mod tests {
         let (both, turn) = (std::sync::Arc::new(tokio::sync::Barrier::new(2)), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let bucket = move |req: axum::extract::Request| {
             let (bytes, both, turn) = (bytes.clone(), both.clone(), turn.clone());
+            let said = |name: header::HeaderName| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+            let (signed, range, path) = (said(header::AUTHORIZATION), said(header::RANGE), req.uri().path().to_string());
+            let lists = req.uri().query().filter(|q| q.contains("list-type=2")).map(str::to_string);
             async move {
-                let said = |name: header::HeaderName| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-                let lists = req.uri().query().filter(|q| q.contains("list-type=2")).map(str::to_string);
                 let folder = match &lists {
                     Some(q) => q.split("prefix=").nth(1).unwrap_or_default()[..1].to_string(),
-                    None => req.uri().path().trim_start_matches("/b/")[..1].to_string(),
+                    None => path.trim_start_matches("/b/")[..1].to_string(),
                 };
-                if !said(header::AUTHORIZATION).contains(&format!("Credential={folder}key/")) {
+                if !signed.contains(&format!("Credential={folder}key/")) {
                     return StatusCode::FORBIDDEN.into_response();
                 }
                 if lists.is_some() {
@@ -21751,11 +21752,11 @@ mod tests {
                     let file = format!("<Key>{folder}/1.parquet</Key><LastModified>2024-01-01T00:00:00.000Z</LastModified><ETag>&quot;one&quot;</ETag><Size>{}</Size>", bytes.len());
                     return ([(header::CONTENT_TYPE, "application/xml")], format!("<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated><KeyCount>1</KeyCount><Contents>{file}</Contents></ListBucketResult>")).into_response();
                 }
-                if !req.uri().path().ends_with("/1.parquet") {
+                if !path.ends_with("/1.parquet") {
                     return StatusCode::NOT_FOUND.into_response();
                 }
                 let n = bytes.len();
-                let (from, to) = match said(header::RANGE).trim_start_matches("bytes=").split_once('-') {
+                let (from, to) = match range.trim_start_matches("bytes=").split_once('-') {
                     Some(("", last)) => (n - last.parse::<usize>().unwrap().min(n), n),
                     Some((from, to)) => (from.parse().unwrap(), to.parse::<usize>().map_or(n, |to| (to + 1).min(n))),
                     None => (0, n),
