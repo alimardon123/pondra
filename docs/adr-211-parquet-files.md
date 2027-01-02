@@ -29,7 +29,17 @@ And in the engine:
 
 ## Measured
 
-@@TABLE@@
+TPC-H's 22 queries from Parquet files (ZSTD, DECIMAL money), each query's median of five, added up, on four cores:
+
+| | SF1 | SF5 (money as DOUBLE) |
+|---|---|---|
+| before 1 to 4, another day's machine (2026-12-27) | 2,796 ms | |
+| 1 to 4, that day | 2,505 ms | |
+| 1 to 4, in turns with the next line (2027-01-02) | 1,761 ms | 8,323 ms |
+| 5 with them | 1,728 ms | 8,204 ms |
+| DuckDB 2.0 that day | 1,509 ms | 8,458 ms |
+
+Small statements over the same files (one row, a count, six joined) are as they were, 3 to 10 ms.
 
 ## Not taken
 
