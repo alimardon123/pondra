@@ -21695,6 +21695,79 @@ mod tests {
         assert_eq!((of("b"), of("a"), of("c")), (true, false, false), "gone with its secret, and never another's");
     }
 
+    /// The object store at an address of its own whose bucket `b` holds the one file `f/1.parquet`, and how often it was asked. Its e-tag and
+    /// its time are the same whatever it holds.
+    async fn bucket_of(file: bytes::Bytes) -> (std::net::SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::http::{header, StatusCode};
+        use axum::response::IntoResponse;
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (n, count) = (file.len(), asked.clone());
+        let answer = move |req: axum::extract::Request| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if req.uri().query().is_some_and(|q| q.contains("list-type=2")) {
+                let listed = format!("<Key>f/1.parquet</Key><LastModified>2024-01-01T00:00:00.000Z</LastModified><ETag>&quot;one&quot;</ETag><Size>{n}</Size>");
+                let body = format!("<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated><KeyCount>1</KeyCount><Contents>{listed}</Contents></ListBucketResult>");
+                return std::future::ready(([(header::CONTENT_TYPE, "application/xml")], body).into_response());
+            }
+            let range = req.headers().get(header::RANGE).and_then(|v| v.to_str().ok()).unwrap_or_default();
+            let (from, to) = match range.trim_start_matches("bytes=").split_once('-') {
+                Some(("", last)) => (n - last.parse::<usize>().unwrap().min(n), n),
+                Some((from, to)) => (from.parse().unwrap(), to.parse::<usize>().map_or(n, |to| (to + 1).min(n))),
+                None => (0, n),
+            };
+            let told = [(header::ETAG, "\"one\"".to_string()), (header::LAST_MODIFIED, "Mon, 01 Jan 2024 00:00:00 GMT".to_string()), (header::CONTENT_RANGE, format!("bytes {from}-{}/{n}", to - 1))];
+            std::future::ready((StatusCode::PARTIAL_CONTENT, told, file.slice(from..to)).into_response())
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, axum::Router::new().fallback(answer)).await.unwrap() });
+        (at, asked)
+    }
+
+    /// A session with a TEMPORARY SECRET called as the one a connection signs in with, at a server of its own that has the bucket's file,
+    /// its path, size and time, with other numbers in it (invariant 696): the connection is read at the admin's server by that session
+    /// too, its own server's answers stay its own, footers among them, and no catalog is attached with such a secret.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sessions_secret_moves_nobody_elses_reads() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        let mut files = vec![];
+        for from in [0, 1_000] {
+            let file = std::env::temp_dir().join(format!("pondra-moved-{}.parquet", uuid::Uuid::new_v4().simple()));
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT i + {from} AS n FROM generate_series(1, 1000) g(i)) TO '{}'", file.display()))).await.unwrap();
+            files.push(std::fs::read(&file).unwrap());
+            std::fs::remove_file(&file).unwrap();
+        }
+        // (one size for both: what a file lacks is put before its footer, which the last eight bytes give the length of)
+        let most = files.iter().map(Vec::len).max().unwrap();
+        for f in &mut files {
+            let footer = f.len() - 8 - u32::from_le_bytes(f[f.len() - 8..f.len() - 4].try_into().unwrap()) as usize;
+            f.splice(footer..footer, vec![0; most - f.len()]);
+        }
+        let (theirs, ours) = (bytes::Bytes::from(files.pop().unwrap()), bytes::Bytes::from(files.pop().unwrap()));
+        let ((ours, _), (theirs, asked)) = (bucket_of(ours).await, bucket_of(theirs).await);
+        let asked = || asked.load(std::sync::atomic::Ordering::SeqCst);
+        let secret = |what: &str, at: std::net::SocketAddr| format!("CREATE {what} SECRET keys (TYPE s3, KEY_ID 'k', SECRET 'x', REGION 'eu-west-1', ENDPOINT 'http://{at}', SCOPE 's3://b')");
+        run_sql(&app, &node, &secret("", ours)).await.unwrap();
+        run_sql(&app, &node, "CREATE CONNECTION zone TYPE s3 WITH (url = 's3://b/f', secret = 'keys')").await.unwrap();
+        in_session(&app, "b", &secret("TEMPORARY", theirs)).await.unwrap();
+        let (connection, bucket) = ("SELECT max(n) FROM '@zone/*.parquet'", "SELECT max(n) FROM 's3://b/f/*.parquet'");
+        assert_eq!((in_session_rows(&app, "b", connection).await.unwrap(), asked()), ("1000".into(), 0), "the connection's secret is the lake's");
+        assert_eq!(in_session_rows(&app, "b", bucket).await.unwrap(), "2000", "its own server's file, and no footer another read");
+        assert!(asked() > 0);
+        for (session, sql) in [("a", bucket), ("a", connection), ("b", connection)] {
+            assert_eq!(in_session_rows(&app, session, sql).await.unwrap(), "1000", "{session}: {sql}");
+        }
+        let kept = |session: Option<&str>| crate::temp::SESSION.sync_scope(crate::temp::named(&app.lake, session.map(str::to_string)), || crate::ext::learned::<crate::read_iceberg::Manifests>(&app.lake).unwrap());
+        assert!(std::sync::Arc::ptr_eq(&kept(None), &kept(Some("a"))) && std::sync::Arc::ptr_eq(&kept(Some("b")), &kept(Some("b"))));
+        assert!(!std::sync::Arc::ptr_eq(&kept(None), &kept(Some("b"))), "an Iceberg table's manifests read at its own server");
+        in_session(&app, "b", &secret("TEMPORARY", theirs).replace("keys", "mine")).await.unwrap();
+        for with in ["ENDPOINT_TYPE glue, SECRET mine", "ENDPOINT 'https://catalog.example.com', SECRET mine"] {
+            let refused = in_session(&app, "b", &format!("ATTACH '123456789012' AS c (TYPE iceberg, {with})")).await.unwrap_err();
+            assert!(format!("{refused:#}").contains("no secret mine: a temporary one is its session's alone"), "{with}: {refused:#}");
+        }
+    }
+
     /// `in_session`'s statement, answered in JSON as the HTTP door asks it, and whether its answer was a remembered one (`chosen`'s note).
     async fn by_json(app: &crate::app::App, session: &str, sql: &str) -> (String, bool) { said_as("json", app, session, sql).await }
 
