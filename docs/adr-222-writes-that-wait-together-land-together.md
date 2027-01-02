@@ -34,7 +34,18 @@ Thirty-two clients got what one got, as each waited for the others' round trips 
 
 - One new module and one task-local (`SEAT`), asked for in one place on each way that takes the lock: a statement (`write::at_its_leader`), a change sent by another node (`peers::change`), rows
   sent by a door (`constraints::leader_with`) and a transaction's COMMIT (`txn::commit_here`).
-- Measured on 4 cores, the bucket answering after 20 ms, writes a second from 1, 8 and 32 clients: @@
+- Measured on 4 cores, the bucket answering after 20 ms, writes a second from 1, 8 and 32 clients, before and now:
+
+  | Write | before | now |
+  |---|---|---|
+  | `INSERT` with a `UNIQUE` | 34 / 38 / 48 | 32 / 122 / 461 |
+  | `INSERT` beside a `GROUP BY` view | 36 / 39 / 49 | 34 / 135 / 474 |
+  | `UPDATE` beside it | 24 / 32 / 41 | 22 / 106 / 398 |
+  | `INSERT` beside a view of a join | 35 / 39 / 48 | 27 / 131 / 435 |
+  | `UPDATE` beside it | 22 / 36 / 46 | 28 / 104 / 423 |
+
+  On a local disk, beside a view of a join of two tables of a million rows, eight clients: `INSERT` 325 a second to 940, `UPDATE` 190 to 655; one client as before.
+- Totals with no `GROUP BY` still run whole beside the writes. Kept from each change they cost one client a third of its writes on a local disk, with this or without, so they stay out.
 - The rows that a loading door sends to a table with a `UNIQUE` still go one batch at a time from each node (`constraints::TURN`), so a group is one batch there.
 - `docs/agents/invariants/writes-and-ddl.md` 692; `writes_that_wait_together_land_together`, `a_write_that_is_refused_takes_none_beside_it_along`,
   `a_write_that_goes_away_leaves_the_ones_beside_it`.
