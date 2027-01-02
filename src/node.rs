@@ -2020,14 +2020,14 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!((hot.outside_held().len(), sum().await.unwrap()), (1, "501500".to_string()));
-        // (a load reads through its own statement's store or none: another caller's may be in its place by then)
+        // (a load reads through its own statement's store or none, whatever the bucket is read with by then)
         let key = hot.outside_held()[0].0.clone();
         let word = key.split_once('@').unwrap().1.split_once(':').unwrap().0;
-        let opened = || crate::ext::opened_as(&app.lake, "s3://b/d/a.parquet", word);
-        assert!(word.len() == 16 && opened().is_ok(), "{key}");
+        let opened = |word: &str| crate::ext::opened_as(&app.lake, "s3://b/d/a.parquet", word);
+        let first = opened(word).unwrap_or_else(|e| panic!("{key}: {e}"));
         secret("lister").await.unwrap();
         assert!(sum().await.is_err(), "refused, as the bucket refuses it");
-        assert!(opened().is_err());
+        assert!(std::sync::Arc::ptr_eq(&first, &opened(word).unwrap()) && opened(&"0".repeat(16)).is_err());
         secret("reader").await.unwrap();
         assert_eq!((hot.outside_held().len(), sum().await.unwrap()), (1, "501500".to_string()), "held for the first one still");
     }
