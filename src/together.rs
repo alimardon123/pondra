@@ -102,6 +102,9 @@ pub(crate) fn by_itself() -> Result<()> { SEAT.try_with(|_| Err(Alone.into())).u
 /// one of few rows into `tables` (`beside`, with those of them it closes, `seat`), else by itself.
 pub(crate) async fn in_turn<T, F: Future<Output = Result<T>>>(lake: &Lake, lock: &LakeLock, beside: Option<(Vec<String>, Vec<String>)>, work: impl Fn() -> F) -> Result<T> {
     if let Some((tables, closes)) = beside {
+        if let Some(_one) = lock.free().await {
+            return work().await; // (nothing waits: it needs no company)
+        }
         if let Some(seat) = seat(lake, &tables, closes).await {
             if let Some(out) = seat.run(work()).await? {
                 return Ok(out);
@@ -132,7 +135,7 @@ async fn kin(lake: &Lake, tables: &[String]) -> Option<String> {
 
 /// A place beside the writes that wait for the lock of `lake`, once it is theirs, for a write of few rows into `tables`; `closes`:
 /// those it closes to the appends of others as it looks at them (`locks::close`), which are closed then. None: the write takes the
-/// lock by itself. Where nothing waits, it has the lock at once, with no other write beside it.
+/// lock by itself. Whoever asks has found the lock another's (`LakeLock::free`): with nobody there it needs no group.
 pub(crate) async fn seat(lake: &Lake, tables: &[String], closes: Vec<String>) -> Option<Seat> {
     if crate::machine::process().one_loop() || tables.is_empty() {
         return None;

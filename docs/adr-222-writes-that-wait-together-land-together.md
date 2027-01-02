@@ -28,7 +28,7 @@ Thirty-two clients got what one got, as each waited for the others' round trips 
    change at once; and all the others together.
 5. **By itself, as before:** a write of more than 1,000 rows; one that may take or change a row of a table that foreign keys name, as it looks for the rows that name it; one of a merge table; one that commits something else than rows under
    the lock (a table made, a rule changed); a write in a page, which has one thread. One that takes three times as long as the first of its group was to look is left behind, and runs by itself.
-6. **Nothing waits for company.** A write that finds the lock free has it at once, in a group of one.
+6. **Nothing waits for company.** A write that finds the lock free takes it and goes by itself, as it did (`LakeLock::free`).
 
 ## Consequences
 

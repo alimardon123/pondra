@@ -7415,8 +7415,9 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
             }
         }
         false => {
-            // (beside the writes that wait for the lock too, where its rows are few: `together`)
-            let seat = match c.few() && !takes_named(lake, &c).await.unwrap_or(true) {
+            // (beside the writes that wait for the lock too, where it isn't free and its rows are few: `together`)
+            let free = lock.free().await;
+            let seat = match free.is_none() && c.few() && !takes_named(lake, &c).await.unwrap_or(true) {
                 true => crate::together::seat(lake, &tables, tables.clone()).await,
                 false => None,
             };
@@ -7428,7 +7429,10 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
                 Ok(None) => {
                     locks.done = Done::default();
                     crate::landing::goes_on().await; // (nothing was written: a stop that waited for it stops it here)
-                    let _guard = lock.lock().await;
+                    let _guard = match free {
+                        Some(one) => one,
+                        None => lock.lock().await,
+                    };
                     match crate::locks::close(lake, &tables).await {
                         Ok(_gate) => crate::views::LOCKED.scope(true, write_changes(lake, seq, c, None, &mut locks.done)).await, // (its views' reworks: `views::derive`)
                         Err(e) => Err(e),
