@@ -21859,38 +21859,36 @@ mod tests {
         assert_eq!((own("b"), own("a")), (true, false), "gone with its secret");
     }
 
-    /// Two users read one bucket at once, each with the secret granted to them, and one statement reads two of its folders with two secrets.
+    /// Two users read one bucket at once, each with the secret granted to them, and one who may use both reads with both in one statement.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn callers_read_a_bucket_each_with_the_secret_they_were_granted() {
         let (app, _marks) = lake_app().await;
         let (at, node) = (bucket_of_keys(&app, 2).await, crate::auth::Principal::node());
-        let secret = |name: &str, f: &str, scope: &str| format!("CREATE SECRET {name} (TYPE s3, KEY_ID '{f}key', SECRET 'x', REGION 'eu-west-1', ENDPOINT 'http://{at}', SCOPE '{scope}')");
         let sum = |f: &str| format!("SELECT sum(n) FROM 's3://b/{f}/*.parquet'");
+        for (f, scope) in [("a", ", SCOPE 's3://b/a'"), ("b", "")] {
+            run_sql(&app, &node, &format!("CREATE SECRET of_{f} (TYPE s3, KEY_ID '{f}key', SECRET 'x', REGION 'eu-west-1', ENDPOINT 'http://{at}'{scope})")).await.unwrap();
+        }
         let mut users = vec![];
-        for (user, f) in [("ann", "a"), ("bob", "b"), ("cat", "c")] {
+        for (user, secrets) in [("ann", "a"), ("bob", "b"), ("cat", "ab")] {
             let password = format!("{user}-password-1");
-            for sql in [format!("CREATE USER {user} PASSWORD '{password}'"), secret(&format!("of_{user}"), f, "s3://b"), format!("GRANT USAGE ON SECRET of_{user} TO {user}")] {
-                run_sql(&app, &node, &sql).await.unwrap();
+            run_sql(&app, &node, &format!("CREATE USER {user} PASSWORD '{password}'")).await.unwrap();
+            for f in secrets.chars() {
+                run_sql(&app, &node, &format!("GRANT USAGE ON SECRET of_{f} TO {user}")).await.unwrap();
             }
             users.push(crate::signin::again(&app, &crate::auth::Credential::Password { user: user.into(), password }).await.unwrap());
         }
         let (a, b) = (sum("a"), sum("b"));
         let (a, b) = tokio::join!(run_sql(&app, &users[0], &a), run_sql(&app, &users[1], &b));
         assert_eq!((a.unwrap(), b.unwrap()), ("500500".into(), "500500".into()));
-        // (what a statement's listing found is read through the same store, whoever opened the bucket in between)
-        for _ in 0..3 {
-            let read = |who: usize, f: &str| { let (app, who, sql) = (app.clone(), users[who].clone(), sum(f)); async move { run_sql(&app, &who, &sql).await } };
-            let all = futures::future::join_all([read(0, "a"), read(1, "b"), read(2, "c"), read(0, "a"), read(1, "b"), read(2, "c")]).await;
-            assert!(all.iter().all(|r| r.as_ref().is_ok_and(|n| n == "500500")), "{all:?}");
+        // (what a statement listed is read through the same store, whoever opened the bucket in between)
+        for i in 0..5 {
+            let read = |who: usize, f: &str| { let (app, who, sql) = (&app, &users[who], format!("SELECT sum(n + {i}) FROM 's3://b/{f}/*.parquet'")); async move { run_sql(app, who, &sql).await } };
+            let all = futures::future::join_all([read(0, "a"), read(1, "b"), read(2, "a"), read(2, "b"), read(0, "a"), read(1, "b")]).await;
+            assert!(all.iter().all(|r| r.as_ref().is_ok_and(|n| *n == (500500 + 1000 * i).to_string())), "{all:?}");
         }
-        assert!(run_sql(&app, &users[0], &sum("b")).await.is_err(), "the other's folder, with its own key");
-        // one statement, two folders, a secret for each: the longest scope is a file's, and the rest of the bucket is the third's
-        for sql in [secret("one", "x", "s3://b/x"), secret("two", "y", "s3://b/y"), "GRANT USAGE ON SECRET one TO cat".into(), "GRANT USAGE ON SECRET two TO cat".into()] {
-            run_sql(&app, &node, &sql).await.unwrap();
-        }
-        let all = ["x", "y", "c"].map(|f| format!("({})", sum(f))).join(" + ");
-        assert_eq!(run_sql(&app, &users[2], &format!("SELECT {all}")).await.unwrap(), "1501500");
-        let joined = "SELECT count(*), sum(x.n + y.n) FROM 's3://b/x/*.parquet' x JOIN 's3://b/y/*.parquet' y ON x.n = y.n";
+        assert!(run_sql(&app, &users[1], &sum("a")).await.is_err(), "the other's folder, with their own key");
+        assert_eq!(run_sql(&app, &users[2], &format!("SELECT ({}) + ({})", sum("a"), sum("b"))).await.unwrap(), "1001000");
+        let joined = "SELECT count(*), sum(x.n + y.n) FROM 's3://b/a/*.parquet' x JOIN 's3://b/b/*.parquet' y ON x.n = y.n";
         assert_eq!(run_sql(&app, &users[2], joined).await.unwrap(), "1000 1001000");
     }
 
