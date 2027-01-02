@@ -868,6 +868,12 @@ impl SessionState {
         &self.runtime_env
     }
 
+    /// The same session over another runtime, with all else as it is: a
+    /// [`SessionStateBuilder`] would register each of its functions again.
+    pub fn set_runtime_env(&mut self, runtime_env: Arc<RuntimeEnv>) {
+        self.runtime_env = runtime_env;
+    }
+
     /// Return the execution properties
     pub fn execution_props(&self) -> &ExecutionProps {
         &self.execution_props
