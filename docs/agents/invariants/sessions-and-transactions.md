@@ -157,3 +157,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    those of the parts it undoes, whose writes are gone. One taken before the savepoint stays, asked for again since or not. A `DO
    NOTHING` waits for who holds the row it finds and keeps no lock on it (`txn::looked_past`). A request to let go of a part is one an
    older leader reads as asking for nothing, never as a release of all. `cargo test --lib a_transaction_keeps_no_lock_it_has_no_use_for`.
+696. **A store opened with a session's TEMPORARY SECRET is that session's alone** (`temp::Session.stores`, `ext::register`): its statements
+   read through it by a registry over the lake's (`ext::Stores::over`, set where a session is made, `engine::sessions`), and a place that
+   asks for a store itself asks `ext::opened`, never `lake.rt`. In the lake's runtime, where a bucket has one store, a statement would read
+   with the key of whoever came last. The stores go when one of the session's secrets is made, replaced or dropped. Its queries run on its
+   node alone (`temp::holds_secrets`), so no other node opens one for them. The lake's own secrets need none of this: a bucket has one.
+   `cargo test --lib sessions_read_a_bucket_each_with_its_own_secret`.
