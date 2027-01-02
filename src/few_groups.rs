@@ -49,6 +49,7 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, InputOrderMode, PhysicalExpr, PlanProperties, ReplaceChildrenOptions,
     SendableRecordBatchStream,
 };
+use crate::batch_sums::{BatchSums, Gives};
 use crate::places::Places;
 use crate::shown::{Runs, ShownExec};
 use crate::texts::{self, views, Texts};
@@ -355,6 +356,7 @@ struct Run {
     table: Table,
     places: Option<Places>, // (before the table, while the keys lie close together)
     accs: Vec<Acc>,
+    sums: Option<BatchSums>,
     /// Each key column's texts, and its words where they are worked out (`Src::Words`).
     texts: Vec<Texts>,
     /// Whether longer texts are kept: where the tables' counts say that their groups are few for the rows that come. Where they are
@@ -420,9 +422,18 @@ impl Run {
             self.assigned(&keys, plain, rows);
         }
         let total = self.table.len();
-        for acc in &mut self.accs {
-            let (args, filter) = acc.given(batch)?;
-            acc.groups.update_batch(&args, &self.groups, filter.as_ref().map(|f| f.as_boolean()), total)?;
+        let given = self.sums.as_ref().map(|sums| sums.given(batch, &self.groups, total)).transpose()?.flatten();
+        let (met, mut gives) = given.unwrap_or_default();
+        gives.resize_with(self.accs.len(), || None);
+        for (acc, gives) in self.accs.iter_mut().zip(gives) {
+            match gives {
+                Some(Gives::State(state)) => acc.groups.merge_batch(&state, &met, total)?,
+                Some(Gives::Rows(x)) => acc.groups.update_batch(&[x], &self.groups, None, total)?,
+                None => {
+                    let (args, filter) = acc.given(batch)?;
+                    acc.groups.update_batch(&args, &self.groups, filter.as_ref().map(|f| f.as_boolean()), total)?;
+                }
+            }
         }
         Ok(true)
     }
@@ -646,6 +657,7 @@ impl Few {
             .zip(a.filter_expr())
             .map(|((e, args), filter)| Ok(Acc { args, filter: filter.clone(), groups: create_group_accumulator(e)? }))
             .collect::<Result<Vec<_>>>()?;
+        let sums = BatchSums::of(a.aggr_expr().iter().zip(&accs).map(|(e, acc)| (&**e, &acc.args[..], acc.filter.is_some())), &a.input().schema())?;
         let most = self.most;
         let input = a.input().clone();
         let worth = move || (counted(&StatisticsContext::new(), &input, Some(partition)).unwrap_or(0) / ROWS_A_GROUP).max(most);
@@ -656,6 +668,7 @@ impl Few {
             table: Table::new(),
             places: near,
             accs,
+            sums,
             texts: self.kinds.iter().map(|_| Texts::default()).collect(),
             named: self.named.clone(),
             worked: self.kinds.iter().map(|_| vec![]).collect(),
@@ -947,6 +960,10 @@ mod tests {
             ("SELECT s, n, b, sum(a) FROM t WHERE n = 2 GROUP BY 1, 2, 3 ORDER BY 1, 2, 3", 1), // (one value of `n` in every row: no order)
             ("SELECT s, count(DISTINCT a) FROM t GROUP BY s ORDER BY s", 2),
             ("SELECT n, count(*) FROM t GROUP BY n ORDER BY n", 1),
+            ("SELECT s, sum(m), avg(m), count(*), count(m), count(n), sum(m * a), avg(m * a), max(a), sum(m) FILTER (WHERE a > 100) FROM t GROUP BY s ORDER BY s", 1),
+            ("SELECT s, sum(nullif(m, 0.50)), avg(nullif(m, 0.50)), avg(m), count(*), count(1), count(NULL) FROM t GROUP BY s ORDER BY s", 1),
+            // (a group that has only NULLs, in a batch before those of a value in every row, stays NULL)
+            ("SELECT arrow_cast(CASE WHEN a % 500 < 100 THEN 'first' ELSE 'rest' END, 'Utf8View') k, count(*), sum(CASE WHEN a % 500 >= 100 THEN m END), avg(CASE WHEN a % 500 >= 100 THEN m END) FROM t GROUP BY 1 ORDER BY 1", 1),
             ("SELECT o, count(*) FROM t GROUP BY o ORDER BY o", 0),
             ("SELECT s, b, median(a) FROM t GROUP BY 1, 2 ORDER BY 1, 2", 0),
         ] {

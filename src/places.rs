@@ -204,18 +204,41 @@ fn ends<T: Whole>(values: &[T], nulls: Option<&NullBuffer>) -> Option<(i64, i64)
 struct Codes {
     texts: Vec<u128>,
     slots: Vec<u32>, // (open addressing, twice the texts or more)
+    letters: Vec<u32>, // (the number of a text of one letter by that)
 }
 
+/// The byte of a word that a text of one letter has it in: the others are its length, 1, and zeros (`texts::views`).
+const LETTER: u32 = 32;
+
 impl Codes {
-    fn size(&self) -> usize { self.texts.capacity() * 16 + self.slots.capacity() * 4 }
+    fn size(&self) -> usize { self.texts.capacity() * 16 + (self.slots.capacity() + self.letters.capacity()) * 4 }
 
     /// Each word's number; `None` where there are more than `most`.
     fn of(&mut self, words: &[u128], most: usize) -> Option<Vec<i32>> {
         if self.slots.is_empty() {
             self.slots = vec![EMPTY; 64];
+            self.letters = vec![EMPTY; 256];
         }
-        let codes = words.iter().map(|&w| self.code(w) as i32).collect();
+        let codes = match words.iter().fold(0, |all, w| all | (w ^ 1) & !(0xff << LETTER)) {
+            0 => self.of_letters(words),
+            _ => words.iter().map(|&w| self.code(w) as i32).collect(),
+        };
         (self.texts.len() <= most).then_some(codes)
+    }
+
+    /// The numbers of texts of one letter each, a flag's or a status's, by that: 0.7 ns a row where a hash and its slot take 3.7.
+    fn of_letters(&mut self, words: &[u128]) -> Vec<i32> {
+        let letter = |w: &u128| (w >> LETTER) as u8 as usize;
+        let mut codes: Vec<i32> = words.iter().map(|w| self.letters[letter(w)] as i32).collect();
+        if codes.contains(&(EMPTY as i32)) {
+            for (w, code) in words.iter().zip(&mut codes) {
+                if self.letters[letter(w)] == EMPTY {
+                    self.letters[letter(w)] = self.code(*w);
+                }
+                *code = self.letters[letter(w)] as i32;
+            }
+        }
+        codes
     }
 
     #[inline(always)]
@@ -296,15 +319,20 @@ mod tests {
         assert!(!places.groups(&far, &[None; 3], |_| unreachable!(), &mut vec![]));
     }
 
-    /// Every word has a number of its own, the same each time it comes; more than the most have none.
+    /// Every word has a number of its own, the same each time it comes, in a batch of texts of one letter too; more than the most
+    /// have none.
     #[test]
     fn a_word_has_a_number() {
         let mut codes = Codes::default();
         let mut numbers: HashMap<u128, i32> = HashMap::new();
         for batch in 1..5u128 {
             let words: Vec<u128> = (0..3_000).map(|n| (n * 7 % (400 * batch)) << (n % 3 * 45)).collect();
-            for (w, n) in words.iter().zip(codes.of(&words, 5_000).unwrap()) {
-                assert_eq!(*numbers.entry(*w).or_insert(n), n, "{w}");
+            let letters: Vec<u128> = (0..3_000).map(|n| 1 | (n * 7 % (50 * batch) + batch) << LETTER).collect();
+            let both: Vec<u128> = words.iter().zip(&letters).flat_map(|(w, l)| [*w, *l]).collect();
+            for words in [words, letters, both] {
+                for (w, n) in words.iter().zip(codes.of(&words, 5_000).unwrap()) {
+                    assert_eq!(*numbers.entry(*w).or_insert(n), n, "{w}");
+                }
             }
         }
         assert_eq!(numbers.values().collect::<std::collections::HashSet<_>>().len(), numbers.len());

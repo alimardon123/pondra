@@ -237,6 +237,7 @@ mod shown;
 mod in_turn;
 mod unread;
 mod few_groups;
+mod batch_sums; // (what a batch gives each group, added up once for all its aggregates)
 mod few_values; // (a `count(DISTINCT x)` of few values in one grouping, not two)
 mod places; // (a row's group by where its keys' values lie)
 mod texts; // (a key column's texts as words of 128 bits)
@@ -320,6 +321,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod rerun;
 #[cfg(feature = "lake")] mod view_clauses;
 #[cfg(feature = "lake")] mod time_steps;
+#[cfg(feature = "lake")] mod together; // (writes that wait for the lake's lock, checked side by side and landed in one commit)
 #[cfg(feature = "lake")] mod top;
 #[cfg(feature = "lake")] mod rules_of_change; // (how each kind of plan node takes a change, and a view's way from its plan: step 11, G1)
 #[cfg(feature = "lake")] mod by_difference; // (a GROUP BY view takes an UPDATE or a DELETE by its difference: ADR-208)
