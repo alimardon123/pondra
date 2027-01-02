@@ -806,7 +806,14 @@ pub(crate) async fn register(lake: &Lake, url: &str, scope: &crate::rights::Scop
         Some((n, s)) => format!("{n}:{}", s.sealed),
         None => crate::own_keys::made_with(scheme(url)),
     };
-    let stores = lake.state::<Stores>()?;
+    // (a store made with a session's own secret is that session's alone: in the lake's runtime it would be read through by whoever
+    // reads the bucket at the time, and theirs by it)
+    let (lakes, own) = (lake.state::<Stores>()?, crate::temp::stores());
+    let temporary = secret.as_ref().is_some_and(|(_, s)| s.temporary);
+    let stores = if temporary { own.as_ref().with_context(|| format!("{url}: the secret it was to be read with was dropped meanwhile"))? } else { &lakes };
+    if let Some(own) = own.as_ref().filter(|_| !temporary) {
+        own.let_go(&root); // (its statement reads the bucket as the lake does from here)
+    }
     let word = word(&made_with);
     if stores.with(&root).as_ref() == Some(&made_with) {
         return Ok(word);
@@ -817,12 +824,17 @@ pub(crate) async fn register(lake: &Lake, url: &str, scope: &crate::rights::Scop
         crate::own_keys::look(&root, params.as_ref()).await;
     }
     let store = build(&url::Url::parse(&root)?, params.as_ref(), to)?;
-    stores.made(lake, root, made_with, store)?;
+    let store: Arc<dyn object_store_df::ObjectStore> = Arc::new(crate::cache::CachedStore::files(store)); // (a file's ranges kept by its version)
+    if !temporary {
+        lake.rt.register_object_store(&url::Url::parse(&root)?, store.clone());
+    }
+    stores.made(root, made_with, store);
     Ok(word)
 }
 
-/// What each of a lake's file stores was made with (`lake_state.rs`): a root's store (`register`), and a connection's
-/// (`connected`), registered in the lake's runtime, is made again when its secret or its definition changes.
+/// Each store of files by its root, with what it was made with: a bucket's (`register`), and a connection's (`connected`), made again
+/// when its secret or its definition changes. A lake's (`lake_state.rs`) are registered in its runtime; a session's are those it made
+/// with a TEMPORARY SECRET, which its own statements read through alone (`over`).
 #[derive(Default)]
 pub struct Stores(Mutex<HashMap<String, (String, Arc<dyn object_store_df::ObjectStore>)>>);
 
@@ -838,22 +850,56 @@ impl Stores {
     /// What the store at `root` was made with, if it was made.
     fn with(&self, root: &str) -> Option<String> { self.at(root).map(|(with, _)| with) }
 
-    fn at(&self, root: &str) -> Option<(String, Arc<dyn object_store_df::ObjectStore>)> { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(root).cloned() }
+    fn at(&self, root: &str) -> Option<(String, Arc<dyn object_store_df::ObjectStore>)> { self.held().get(root).cloned() }
 
-    /// The store at `root` is `store` from now on, made with `with`.
-    fn made(&self, lake: &Lake, root: String, with: String, store: Arc<dyn object_store::ObjectStore>) -> Result<()> {
-        let store: Arc<dyn object_store_df::ObjectStore> = Arc::new(crate::cache::CachedStore::files(store)); // (a file's ranges kept by its version)
-        lake.rt.register_object_store(&url::Url::parse(&root)?, store.clone());
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root, (with, store));
-        Ok(())
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, Arc<dyn object_store_df::ObjectStore>)>> { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+
+    /// The store at `root` is `store`, made with `with`.
+    fn made(&self, root: String, with: String, store: Arc<dyn object_store_df::ObjectStore>) { _ = self.held().insert(root, (with, store)); }
+
+    fn let_go(&self, root: &str) { _ = self.held().remove(root); }
+
+    /// `rt`, a lake's, for the statements of the session these are: a bucket one of these is of is read through it.
+    pub(crate) fn over(self: Arc<Self>, rt: &datafusion::execution::runtime_env::RuntimeEnv) -> Arc<datafusion::execution::runtime_env::RuntimeEnv> {
+        let stores = Over { own: self, lakes: rt.object_store_registry.clone() };
+        Arc::new(datafusion::execution::runtime_env::RuntimeEnv { object_store_registry: Arc::new(stores), ..rt.clone() })
+    }
+}
+
+/// A session's own stores before its lake's (`Stores::over`).
+struct Over {
+    own: Arc<Stores>,
+    lakes: Arc<dyn datafusion::execution::object_store::ObjectStoreRegistry>,
+}
+
+impl std::fmt::Debug for Over {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "a session's stores over {:?}", self.lakes) }
+}
+
+impl datafusion::execution::object_store::ObjectStoreRegistry for Over {
+    fn register_store(&self, url: &url::Url, store: Arc<dyn object_store_df::ObjectStore>) -> Option<Arc<dyn object_store_df::ObjectStore>> { self.lakes.register_store(url, store) }
+    fn deregister_store(&self, url: &url::Url) -> datafusion::common::Result<Arc<dyn object_store_df::ObjectStore>> { self.lakes.deregister_store(url) }
+    fn get_store(&self, url: &url::Url) -> datafusion::common::Result<Arc<dyn object_store_df::ObjectStore>> {
+        match root(url.as_str()).and_then(|r| self.own.at(&r)) {
+            Some((_, store)) => Ok(store),
+            None => self.lakes.get_store(url),
+        }
+    }
+}
+
+/// The store `url` is read through, for the statement running here: its session's own, or the lake's.
+pub(crate) fn opened(lake: &Lake, url: &ListingTableUrl) -> Result<Arc<dyn object_store_df::ObjectStore>> {
+    match crate::temp::stores() {
+        Some(own) => Ok(own.over(&lake.rt).object_store(url)?),
+        None => lake.object_store(url),
     }
 }
 
 /// What a store was made with, as the word it goes by where what its files hold is kept (`hot::key`, `seen_files.rs`): no secret's own text.
 fn word(made_with: &str) -> String { crate::users::sha256(made_with)[..16].to_string() }
 
-/// The store that `url` is read through, if it is still the one that goes by `opened` (`register`'s word). Each caller's statements
-/// put the store of their own secret in its place: what is read for one of them later than in its statement asks for it so.
+/// The store that `url` is read through, if it is still the one that goes by `opened` (`register`'s word): what is read for a statement
+/// later than in it asks for it so, as the secret may be another by then. None is found for what a session read with a secret of its own.
 pub(crate) fn opened_as(lake: &Lake, url: &str, opened: &str) -> Result<Arc<dyn object_store_df::ObjectStore>> {
     match root(url).map(|r| anyhow::Ok(lake.state::<Stores>()?.at(&r))).transpose()?.flatten() {
         Some((with, store)) if word(&with) == opened => Ok(store),
@@ -892,7 +938,9 @@ async fn connected(lake: &Lake, url: &str) -> Result<String> {
     let params = secret.as_ref().map(|(n, s)| open(n, s)).transpose()?;
     let at = d.options.get("url").and_then(|u| u.as_str()).with_context(|| format!("connection {name} has no url ({})", made()))?;
     let store = opener(at, params.as_ref())?;
-    stores.made(lake, root, made_with, store)?;
+    let store: Arc<dyn object_store_df::ObjectStore> = Arc::new(crate::cache::CachedStore::files(store));
+    lake.rt.register_object_store(&url::Url::parse(&root)?, store.clone());
+    stores.made(root, made_with, store);
     Ok(word)
 }
 
@@ -958,7 +1006,7 @@ pub async fn store_following(lake: &Lake, url: &str, scope: &crate::rights::Scop
     }
     register(lake, url, scope).await?;
     let u = ListingTableUrl::parse(crate::ext_names::address(url))?;
-    Ok((lake.rt.object_store(&u)?, u.prefix().clone()))
+    Ok((opened(lake, &u)?, u.prefix().clone()))
 }
 
 /// A node reads another engine's files through its lake's stores and its own session (`reach.rs`), for whoever asks: each

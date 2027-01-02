@@ -101,6 +101,7 @@ mod div;
 mod stamp_text;
 mod time_text;
 mod letter_case;
+mod rounds;
 mod radix;
 #[cfg(feature = "spark")]
 mod sparksql;
