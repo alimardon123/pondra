@@ -5229,7 +5229,7 @@ mod tests {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE k (id INT PRIMARY KEY, code TEXT UNIQUE)").await.unwrap();
-            run_sql(&app, &node, "CREATE MATERIALIZED VIEW total AS SELECT count(*) AS n, sum(id) AS s FROM k").await.unwrap();
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW total AS SELECT count(*) AS n, sum(id) AS s, id % 1 AS one FROM k GROUP BY one").await.unwrap();
             for round in 0..20u64 {
                 let one = app.lock.lock().await;
                 let tasks: Vec<_> = (0..8)
@@ -5256,7 +5256,7 @@ mod tests {
                 }
             }
             let _ = app.lock.lock().await; // (what an aborted one left is in, or never)
-            let want = run_sql(&app, &node, "SELECT count(*) AS n, sum(id) AS s FROM k").await.unwrap();
+            let want = run_sql(&app, &node, "SELECT count(*) AS n, sum(id) AS s, 0 AS one FROM k").await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT * FROM total").await.unwrap(), want);
             let n: i64 = want.split(' ').next().unwrap().parse().unwrap();
             assert!((130..=160).contains(&n), "six of eight at least each time: {n}");
