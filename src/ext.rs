@@ -2594,7 +2594,7 @@ mod tests {
         let said = format!("{:#}", anyhow::Error::from(e));
         assert!(said.contains(&format!("redirected to {here}:")), "names where it led: {said}");
         assert!(!said.contains("sealed"), "not its query: {said}");
-        assert!(lake.state::<crate::given::Stores>()?.with(&root).is_none(), "made for the read alone: SQL's stores untouched");
+        assert!(lake.state::<crate::given::Stores>()?.ways(&root) == 0, "made for the read alone: SQL's stores untouched");
         assert!(lake.rt.object_store(&ListingTableUrl::parse(&url)?).is_err(), "and never registered in the lake's runtime");
         let (followed, at) = store(&lake, &url, &everyone).await?;
         assert_eq!(followed.head(&at).await?.size, 2, "SQL's store of the same URL still follows it");
@@ -2615,7 +2615,7 @@ mod tests {
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             register(&lake, url, &crate::rights::Scope::everything()).await?;
             assert!(lake.rt.object_store(&ListingTableUrl::parse(url)?).is_ok(), "the store is in this lake's runtime");
-            assert_eq!(lake.state::<crate::given::Stores>()?.with("https://example.com").as_deref(), Some("the node's own"));
+            assert_eq!(lake.state::<crate::given::Stores>()?.ways("https://example.com"), 1);
             lakes.push((lake, dir));
         }
         for (lake, dir) in lakes {
