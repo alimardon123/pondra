@@ -1,25 +1,21 @@
-## What's new in 0.91.0 (since 0.90.6)
+## What's new in 0.92.0 (since 0.91.1)
 
-- **A statement an application sends again isn't planned again.** Its plan is kept by its form, whatever its values, whichever door or driver it came through: a page of an application's list takes about three quarters of the time it took. A lookup by key that a frame or a BI tool writes in steps (`WITH _1 AS (SELECT * FROM t WHERE id = 5) SELECT …`) is answered with no plan, in 0.15 ms where it took 3.8.
-- **A table with a primary key reads about as fast as a plain one, right after it is written.** Rows with newer versions are left out in the same scan. A sum over 4 million rows of which 1,000 were just replaced: 19 ms before, 6 now. The total of a kept view of a million groups: 36 ms before, 4 now. A table with no key is read 3 to 7 times faster after an `UPDATE` or a `DELETE`.
-- **Writes of an application.** An `UPDATE` in a table with a `UNIQUE` runs about 670 times a second from one client and 2,900 from eight, where it ran 120 times. Upserts, `UPDATE … FROM`, `DELETE … USING` and `MERGE` of up to a thousand rows are worked out by their keys, in about half the time. `INSERT … SELECT` of a few rows costs what `VALUES` does, and a big one's query uses every core.
-- **Job queues made for Postgres run.** `FOR UPDATE SKIP LOCKED`, locks over a join, and a locking subquery or `WITH` step inside an `UPDATE`: what Oban, River, Graphile Worker, pg-boss, Solid Queue, Delayed Job and Laravel's and Django's workers send.
-- **Indexes that build something.** `CREATE INDEX ON logs (trace_id)` writes a Bloom filter into each new file, so a value that isn't there is found out in 36 ms, not 129. `CREATE INDEX ON logs USING gin (message gin_trgm_ops)` writes the column's words, so `LIKE '%rare%'`, `ILIKE` and a plain `regexp_like` read only the pages that can match: 121 ms, not 648. Nothing runs beside the nodes for either.
-- **Loads.** `COPY INTO` of a folder of 200 small CSVs takes 0.16 s where it took 2.1. A table sent from Python (pandas, Polars, Arrow, DuckDB) is read where it lies, and frames come back in order.
-- **SQL that other tools write.** `CREATE TABLE (LIKE …)`, `WITH NO DATA`, `RETURNING` of the tables beside the one written, a `WITH` that reads the table it writes, `NOT VALID` checks, `TABLE t`, `FETCH FIRST … WITH TIES`, frames' `RENAME`, and job after job that Rails, Django, Prisma and dbt send. The Postgres port shows a `TIMESTAMPTZ` on its session's clock, as Postgres does.
-- **Python, JavaScript, PySpark and web pages say all that SQL says.** A method for each statement that manages a lake, every option of merge, update and delete, live tables, and `connect()` in a page with rows in, lookups and changes out.
-- **Teams.** `pondra ci init` gives each project users of its own, which reach only its schemas; production takes only what test passed; a clone keeps its base's protections; and what a project keeps can't be read at another door.
-- **Extensions** can require others, run jobs on a schedule and add clauses of their own to SQL.
-- **The docs are new**: a page for each job, and every answer shown in them is checked against the program.
-- **A cluster shares more.** A join or a `GROUP BY` by a text key runs where the rows lie, as one by a number does.
+- **Live views cost a write less.** A write beside a view over a join reads only the rows it joins, about half the work. Many writers beside a live view share one commit: 32 of them on a slow bucket write about 440 times a second, where it was 48. The changes of a grouped view can be followed.
+- **Unique indexes over an expression and with a `WHERE`**: `CREATE UNIQUE INDEX ON users (lower(email)) WHERE deleted_at IS NULL`, and `ON CONFLICT` names them.
+- **A transaction keeps its views, types, functions, comments and schemas to itself until `COMMIT`**, so a migration that fails halfway leaves nothing behind.
+- **Teams.** What CI does is two commands, `pondra ci pull-request` and `pondra ci release`, and a project with no server works whole on a laptop.
+- **Files.** The files of a folder may give a column different types.
+- **Faster.** TPC-H's first query over a table in memory takes 15% less time, and recursive queries take a half to an eighth of theirs.
+- **PySpark.** A Spark session opens the usual way, with only the import changed.
+- **Postgres's statements for what Pondra hasn't**, such as `CREATE TRIGGER`, say what to write instead.
 
 ### What you may have to change
 
 [The releases page](https://alimardon123.github.io/pondra/reference/releases/) lists it.
 
-## Coming from 0.33.0 or before
+## Coming from 0.90.6 or before
 
-Read [0.90.6's notes](https://github.com/alimardon123/pondra/releases/tag/v0.90.6) first: what is new since 0.33.0, and how to upgrade from it.
+Read [0.91.1's notes](https://github.com/alimardon123/pondra/releases/tag/v0.91.1) first. From 0.33.0 or before, read [0.90.6's](https://github.com/alimardon123/pondra/releases/tag/v0.90.6) before those: they say how to upgrade.
 
 ## Install
 
