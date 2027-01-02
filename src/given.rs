@@ -41,7 +41,7 @@ impl Stores {
     pub(crate) fn keep(&self, root: &str, word: String, store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let ways = all.entry(root.to_string()).or_default();
-        ways.retain(|(w, _)| *w != with); // (two callers' at once: the last)
+        ways.retain(|(w, _)| *w != word); // (two callers' at once: the last)
         if ways.len() == Self::WAYS {
             ways.pop_front();
         }
