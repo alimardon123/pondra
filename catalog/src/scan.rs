@@ -450,19 +450,6 @@ pub struct RangesOfRows {
     pub words: Vec<String>, // the columns whose word lists it carries (`DataFile::words`: `word_lists.rs` asks them)
 }
 
-/// `from..end` of a file cut where row groups of it start (`starts`, rising), each piece of `least` bytes or more but the last.
-pub fn at_groups(starts: &[u64], from: u64, end: u64, least: u64) -> Vec<(u64, u64)> {
-    let (mut from, mut pieces) = (from, vec![]);
-    for &at in starts.iter().filter(|at| **at < end) {
-        if at.saturating_sub(from) >= least {
-            pieces.push((from, at));
-            from = at;
-        }
-    }
-    pieces.push((from, end));
-    pieces
-}
-
 /// A member's splits of the files `read` lists (step 11.9: `table_formats::Split`), by each file's path: the byte ranges
 /// it reads of each, the rest of the file another member's. In a scan's session, given by `query::Pruned`, which refuses
 /// the plan when no `read` took them (`read`: another reader would read the files whole, each split on every member).

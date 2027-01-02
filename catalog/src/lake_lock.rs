@@ -127,13 +127,8 @@ impl LakeLock {
     pub fn lake(&self) -> Option<Arc<Lake>> { self.lake.upgrade() }
 
     /// The whole lock: once the commits in flight have landed, and what stopped statements owe the lake is done (`owe`).
-    pub async fn lock(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> { self.caught_up(self.whole.write().await).await }
-
-    /// The whole lock as `lock` gives it, where nobody has it or waits for it.
-    pub async fn free(&self) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> { Some(self.caught_up(self.try_lock().ok()?).await) }
-
-    /// `whole`, once the lake is as its holder must find it.
-    async fn caught_up<'a>(&self, whole: tokio::sync::RwLockWriteGuard<'a, ()>) -> tokio::sync::RwLockWriteGuard<'a, ()> {
+    pub async fn lock(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        let whole = self.whole.write().await;
         self.settled().await;
         self.paid().await;
         whole
@@ -168,7 +163,7 @@ impl LakeLock {
         lake.cat.settled().await;
     }
 
-    /// The lock, if nobody holds it now: a look, for the sequencer's own waits. Whoever goes on to write under it takes `lock`, or `free`.
+    /// The lock, if nobody holds it now: a look, for the sequencer's own waits. Whoever goes on to write under it takes `lock`.
     pub(crate) fn try_lock(&self) -> std::result::Result<tokio::sync::RwLockWriteGuard<'_, ()>, tokio::sync::TryLockError> { self.whole.try_write() }
 
     /// A transaction's turn to check its rows and queue its flush.

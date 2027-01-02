@@ -553,7 +553,8 @@ async fn txn(State(app): State<App>, body: Bytes) -> Result<Json<Value>, E> {
 /// An UPDATE, DELETE or MERGE a follower's SQL asked for (`change::run_sent`).
 async fn change(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Wire(b): Wire<crate::write::ChangeBody>) -> Result<Json<Value>, E> {
     let seq = app.seq.as_ref().ok_or_else(|| anyhow::anyhow!("not the leader"))?;
-    Ok(Json(crate::change::sent_in_turn(&app.lake, seq, &app.lock, b, &scope_of(who)).await?))
+    let _guard = app.lock.lock().await;
+    Ok(Json(crate::change::run_sent(&app.lake, seq, b, &scope_of(who)).await?))
 }
 
 /// A `CREATE`/`DROP` of a schema, view or table that a follower's SQL asked for (`ddl.rs`), and a

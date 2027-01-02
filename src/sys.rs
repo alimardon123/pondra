@@ -190,9 +190,6 @@ pub fn planned_front(front: &crate::front::Expanded, hide: bool) -> anyhow::Resu
 /// has one, and object stores take it as it is.)
 pub fn deleted(table: &str) -> String { format!("{table}$deleted") }
 
-/// The table whose old rows `table` holds, where it is such a one (`deleted`).
-pub(crate) fn deleted_of(table: &str) -> Option<&str> { table.strip_suffix("$deleted") }
-
 pub fn hidden(table: &str) -> bool { table.contains('$') }
 
 /// The name a `CREATE OR REPLACE TABLE` builds its new table under while the statement runs, until

@@ -278,8 +278,15 @@ pub fn by_offsets(meta: &TableMeta, target: u64) -> Vec<Split> {
             by_file_format(f, target, &mut out);
             continue;
         }
-        let cuts = crate::scan::at_groups(&f.split_offsets[1..], 0, f.bytes, target);
-        let one = cuts.len() == 1;
+        let (mut start, mut cuts) = (0, vec![]);
+        for &o in &f.split_offsets[1..] {
+            if o.saturating_sub(start) >= target {
+                cuts.push((start, o));
+                start = o;
+            }
+        }
+        let one = cuts.is_empty();
+        cuts.push((start, f.bytes));
         out.extend(cuts.into_iter().map(|r| Split { file: f.clone(), range: (!one).then_some(r) }));
     }
     out

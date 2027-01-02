@@ -5211,15 +5211,11 @@ async fn at_its_leader(app: &crate::app::App, stmt: Stmt, sql: &str, job: &str, 
     let lake = &app.lake;
     let (other, local) = crate::ddl::resolve(lake, &stmt.table()).await?;
     if let (None, Some(seq)) = (&other, &app.seq) {
-        let (beside, author) = (crate::change::beside(lake, &stmt, &by.scope).await, by.author());
+        let _guard = app.lock.lock().await;
         // (a MERGE's own parse, an upsert's among them, handed on: its SQL is its print, which the change would parse back to
         // it, printing it twice more. An UPDATE's or DELETE's SQL is written anew, `change_sql`: parsed there, as before)
-        let parsed = std::sync::Mutex::new(matches!(stmt, Stmt::Merge(_)).then_some(stmt));
-        let work = || {
-            let parsed = parsed.lock().unwrap_or_else(|e| e.into_inner()).take(); // (run again, it is parsed)
-            crate::change::FILES.scope(files, crate::change::run(lake, seq, sql, parsed, job, &by.scope, Some(&author)))
-        };
-        return crate::together::in_turn(lake, &app.lock, beside, work).await;
+        let parsed = matches!(stmt, Stmt::Merge(_)).then_some(stmt);
+        return crate::change::FILES.scope(files, crate::change::run(lake, seq, sql, parsed, job, &by.scope, Some(&by.author()))).await;
     }
     if let Some(o) = &other {
         unfiltered_there(&stmt, &crate::auth::catalog_name(&stmt.table()), true, true, &by.scope)?; // (its leader reads the rows it changes as the node does)
@@ -5708,7 +5704,7 @@ async fn handle_body(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::Lake
         }
         Request::Change(c) => {
             let _guard = lock.lock().await;
-            crate::change::run_sent(lake, seq, &c, &by.scope).await
+            crate::change::run_sent(lake, seq, c, &by.scope).await
         }
         Request::Txn(c) => crate::txn::commit_here(lake, seq, lock, c).await, // (it takes the lock)
         Request::Iceberg(c) => {

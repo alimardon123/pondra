@@ -483,14 +483,6 @@ pub struct Ack {
     pub block: u64, // a reservation's block of row ids
 }
 
-impl Ack {
-    /// Its rows are in, by this flush: nothing refused them, sent them back, or found them in already.
-    pub fn clean(&self) -> bool {
-        let Ack { duplicate, conflict, refused, gone, moved, stale, kept, met, behind, seg: _, row: _, ms: _, block: _ } = *self;
-        !(duplicate || conflict || refused || gone || moved || stale || kept || met || behind)
-    }
-}
-
 /// A reservation: a commit number of its own and its time (the `_version` and times of rows a
 /// writer stamps itself), and a block of row ids for them (`sys.rs`).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -566,12 +558,6 @@ pub struct Append {
 }
 
 impl Append {
-    /// The same rows, for another flush; whoever waits for this one's ack isn't told of it.
-    pub fn again(&self) -> Append {
-        let Append { table, src, batch, ack: _, placed, rules, also, followed } = self;
-        Append { table: table.clone(), src: src.clone(), batch: batch.clone(), ack: oneshot::channel().0, placed: *placed, rules: rules.clone(), also: also.clone(), followed: followed.clone() }
-    }
-
     /// What the views that follow its table derive from (`views::derive`): `followed`, else its rows.
     fn derived_from(&self) -> Vec<(String, RecordBatch)> {
         self.followed.clone().unwrap_or_else(|| vec![(self.table.clone(), self.batch.clone())])

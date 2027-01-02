@@ -560,17 +560,15 @@ impl OpenFile for Open {
     }
 }
 
-/// Where row group `g` starts, as a range of a file is asked which row groups are its own (`groups_within`, and DataFusion's reader).
-pub(crate) fn start(g: &datafusion::parquet::file::metadata::RowGroupMetaData) -> u64 {
-    let c = g.column(0);
-    c.dictionary_page_offset().unwrap_or_else(|| c.data_page_offset()).max(0) as u64
-}
-
 /// The row groups a scan of `ranges` of a file reads: those whose first page (its first column's dictionary page, or
 /// else its first data page) starts in one of them, as DataFusion's Parquet reader picks them for a file's byte range
 /// (`prune_by_range`), so a split read from memory (`hot.rs`) holds the rows its read from the file would.
 pub(crate) fn groups_within(meta: &ParquetMetaData, ranges: &[(u64, u64)]) -> Vec<usize> {
-    meta.row_groups().iter().enumerate().filter(|(_, g)| ranges.iter().any(|&(from, to)| (from..to).contains(&start(g)))).map(|(i, _)| i).collect()
+    let starts = |g: &datafusion::parquet::file::metadata::RowGroupMetaData| {
+        let c = g.column(0);
+        c.dictionary_page_offset().unwrap_or_else(|| c.data_page_offset()).max(0) as u64
+    };
+    meta.row_groups().iter().enumerate().filter(|(_, g)| ranges.iter().any(|&(from, to)| (from..to).contains(&starts(g)))).map(|(i, _)| i).collect()
 }
 
 /// About the bytes the columns `mask` takes decode to, from the file's footer: each column chunk's uncompressed bytes,
@@ -1208,9 +1206,6 @@ mod tests {
                 w.flush().unwrap();
             }
             let md = w.finish().unwrap();
-            // (another writer's footer may list them in any order: a range between two of them would be another's too)
-            let turned = ParquetMetaData::new(md.file_metadata().clone(), md.row_groups().iter().rev().cloned().collect());
-            assert_eq!(crate::manifest::starts(&turned, 32), crate::manifest::starts(&md, 32));
             (crate::manifest::split_offsets(&md), md.row_groups().iter().map(|g| g.column(0).byte_range().0).collect::<Vec<_>>())
         };
         assert_eq!(of(1).0, Vec::<u64>::new());

@@ -1,7 +1,0 @@
-+110_000
-
-Room above main again, under the owner's standing yes (12-07 21:41 UTC: a feature PR that fits the wasm gate may add
-+110 KB of brotli room). Measured at brotli 11 as web_check.mjs runs it: main's module is 71,329,662 wasm bytes and
-12,199,489 B brotli (CI run 53226560069), 3,083 under the ceiling of 12,202,572. Writes that wait for the lake's lock
-land in one commit (#2323) are 71,393,656 wasm bytes, inside the wasm gate's 71,591,806, and 12,208,547 B brotli (CI run
-53232588863), 5,975 over it. +110,000 puts the ceiling 104,025 B above that module.

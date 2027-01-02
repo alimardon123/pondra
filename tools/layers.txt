@@ -221,7 +221,6 @@ measure_query engine
 measure_views engine
 finish engine
 few_groups engine
-batch_sums engine
 few_values engine
 places engine
 texts engine
@@ -267,7 +266,6 @@ shown engine
 index engine
 intervals engine
 time_text engine
-together engine
 stamp_text engine
 json_rows engine
 keys_below engine

@@ -2814,7 +2814,6 @@ async fn marked(lake: &Lake, views: &[String]) -> Result<()> {
             continue;
         }
         if puts.is_empty() {
-            crate::together::by_itself()?;
             crate::format::require(lake, crate::format::RESETS, "a change of rows that a GROUP BY view with a min or max, or without count(*), follows").await?;
         }
         m.resets = true;

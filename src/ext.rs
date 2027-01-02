@@ -799,7 +799,13 @@ pub(crate) async fn register(lake: &Lake, url: &str, scope: &crate::rights::Scop
 /// when its secret or its definition changes. A lake's (`lake_state.rs`) are registered in its runtime; a session's are those it made
 /// with a TEMPORARY SECRET, which its own statements read through alone (`over`).
 #[derive(Default)]
-pub struct Stores(Mutex<HashMap<String, (String, Arc<dyn object_store_df::ObjectStore>)>>);
+pub struct Stores {
+    made: Mutex<HashMap<String, (String, Arc<dyn object_store_df::ObjectStore>)>>,
+    /// What the session's statements keep of files by their paths, apart from the lake's: a secret's ENDPOINT may be any server, which
+    /// says what it likes of a path that others read too (`learned`), its Parquet footers and statistics among it.
+    learned: crate::lake_state::States,
+    footers: std::sync::OnceLock<Arc<datafusion::execution::cache::cache_manager::CacheManager>>,
+}
 
 impl crate::lake_state::LakeState for Stores {
     const NAME: &'static str = "file_stores";
@@ -815,17 +821,25 @@ impl Stores {
 
     fn at(&self, root: &str) -> Option<(String, Arc<dyn object_store_df::ObjectStore>)> { self.held().get(root).cloned() }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, Arc<dyn object_store_df::ObjectStore>)>> { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, Arc<dyn object_store_df::ObjectStore>)>> { self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
 
     /// The store at `root` is `store`, made with `with`.
     fn made(&self, root: String, with: String, store: Arc<dyn object_store_df::ObjectStore>) { _ = self.held().insert(root, (with, store)); }
 
     fn let_go(&self, root: &str) { _ = self.held().remove(root); }
 
-    /// `rt`, a lake's, for the statements of the session these are: a bucket one of these is of is read through it.
+    /// `rt`, a lake's, for the statements of the session these are: a bucket one of these is of is read through it, and what a file's
+    /// footer says is kept for the session alone (`learned`).
     pub(crate) fn over(self: Arc<Self>, rt: &datafusion::execution::runtime_env::RuntimeEnv) -> Arc<datafusion::execution::runtime_env::RuntimeEnv> {
+        use datafusion::execution::cache::cache_manager::{CacheManager, CacheManagerConfig, DEFAULT_FILE_STATISTICS_MEMORY_LIMIT, DEFAULT_METADATA_CACHE_LIMIT};
+        let made = || {
+            // (a quarter of the lake's, as sessions may be many; no listing is kept, as in the lake's own: `Lake::open`)
+            let caches = CacheManagerConfig::default().with_list_files_cache_limit(0).with_metadata_cache_limit(DEFAULT_METADATA_CACHE_LIMIT / 4);
+            CacheManager::try_new(&caches.with_file_statistics_cache_limit(DEFAULT_FILE_STATISTICS_MEMORY_LIMIT / 4)).expect("caches made of their sizes")
+        };
+        let cache_manager = self.footers.get_or_init(made).clone();
         let stores = Over { own: self, lakes: rt.object_store_registry.clone() };
-        Arc::new(datafusion::execution::runtime_env::RuntimeEnv { object_store_registry: Arc::new(stores), ..rt.clone() })
+        Arc::new(datafusion::execution::runtime_env::RuntimeEnv { object_store_registry: Arc::new(stores), cache_manager, ..rt.clone() })
     }
 }
 
@@ -858,6 +872,15 @@ pub(crate) fn opened(lake: &Lake, url: &ListingTableUrl) -> Result<Arc<dyn objec
     }
 }
 
+/// What is kept of files outside the lake by their paths, a `P` (an Iceberg table's manifests, a Delta table's log), for the statement
+/// running here: the lake's, or its session's own while it holds a temporary secret, whose server may answer anything for a path.
+pub(crate) fn learned<P: crate::lake_state::LakeState>(lake: &Lake) -> Result<Arc<P>> {
+    match crate::temp::stores() {
+        Some(own) => own.learned.get(lake.ledger()),
+        None => lake.state(),
+    }
+}
+
 /// The store a connection's files are read and written through, `cn://drop`, made from its definition: its type's store for
 /// its url, signed with the secret it names, whose settings never leave the node (the caller needs no USAGE on it: the
 /// connection lends it, after READ or WRITE, `through`). Made again when the definition or the secret changes.
@@ -875,7 +898,7 @@ async fn connected(lake: &Lake, url: &str) -> Result<()> {
         holds => format!("connection {name} holds {}, not files: '@{name}/…' reads files", holds.word()),
     }))?;
     let secret = match d.options.get("secret").and_then(|s| s.as_str()) {
-        Some(s) => Some(list(lake).await?.into_iter().find(|(n, _)| n == s).ok_or_else(|| crate::codes::coded("42704", format!("connection {name} signs in with secret {s}, which isn't there (CREATE SECRET {s} (…))")))?),
+        Some(s) => Some(lakes_secret(lake, s).await?.ok_or_else(|| crate::codes::coded("42704", format!("connection {name} signs in with secret {s}, which isn't there (CREATE SECRET {s} (…))")))?),
         None => None,
     };
     let made_with = format!("{}:{}", serde_json::to_string(&d)?, secret.as_ref().map_or("", |(_, s)| s.sealed.as_str()));
@@ -971,7 +994,7 @@ impl crate::reach::Reach for Asking<'_> {
     }
     fn session(&self) -> datafusion::prelude::SessionContext { Lake::session(self.lake) }
     fn named(&self, urls: &[&str]) -> impl std::future::Future<Output = Result<()>> + Send { check_urls(self.lake, urls, self.scope) }
-    fn state<P: crate::lake_state::LakeState>(&self) -> Option<Arc<P>> { Lake::state::<P>(self.lake).ok() }
+    fn state<P: crate::lake_state::LakeState>(&self) -> Option<Arc<P>> { learned::<P>(self.lake).ok() }
 }
 
 impl crate::keep_load::Source for Asking<'_> {
@@ -1279,7 +1302,7 @@ async fn attach_as(lake: &Lake, name: &str, url: &str, kind: &str, options: BTre
     // An AWS catalog's secret covers its buckets, not its endpoint, so it isn't checked against it.
     if let Some(secret) = options.get("secret").filter(|_| !options.contains_key("endpoint_type")) {
         let at = options.get("endpoint").unwrap_or(&url.to_string()).clone();
-        let found = list(lake).await?.into_iter().find(|(n, _)| n == secret).ok_or_else(|| crate::codes::coded("42704", format!("no secret {secret}")))?;
+        let found = lakes_secret(lake, secret).await?.ok_or_else(|| no_secret(secret))?;
         ensure!(covering(&[found.clone()], &at, scope).is_some(), crate::codes::coded("22023", format!("secret {secret}'s SCOPE doesn't cover {at} (CREATE OR REPLACE SECRET {secret} (…, SCOPE '{at}'))")));
     }
     let a = Attached { kind: kind.into(), url: url.trim_end_matches('/').into(), options, connection: connection.map(str::to_string), waiting: false };
@@ -2025,6 +2048,18 @@ pub async fn list(lake: &Lake) -> Result<Vec<(String, Secret)>> {
         }
     }
     Ok(all)
+}
+
+/// The lake's own secret `name`, never a session's temporary one of that name: what a connection, an attached catalog or an identity
+/// provider names, as everyone reads through those, at the server and with the keys an admin gave (invariant 696).
+pub(crate) async fn lakes_secret(lake: &Lake, name: &str) -> Result<Option<(String, Secret)>> {
+    Ok(lake.cat.get::<Secret>(&secret_key(name)).await?.map(|s| (name.to_string(), s)))
+}
+
+/// `lakes_secret` found none called `name`, for whoever named it: a temporary secret of their session's is said not to be enough.
+pub(crate) fn no_secret(name: &str) -> anyhow::Error {
+    let beside = if crate::temp::secrets().iter().any(|(n, _)| n == name) { ": a temporary one is its session's alone, and this is everyone's (CREATE SECRET)" } else { "" };
+    crate::codes::coded("42704", format!("no secret {name}{beside}"))
 }
 
 /// May `scope` (the request being served's) use this secret? Its own temporary one, or one a user is granted

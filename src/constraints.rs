@@ -1684,16 +1684,8 @@ async fn leader_with(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: S
         let lock = lock_of(&lake).ok_or_else(|| anyhow::anyhow!("{table}: the node is still starting, catching up with its leader: try again"))?;
         let rows = batch.num_rows() + also.iter().map(|(_, b)| b.num_rows()).sum::<usize>();
         seq.paced(&lake, rows as u64).await;
-        let beside = match rows <= crate::together::FEW {
-            true => lake.cat.meta(&crate::store::table_key(&table)).await?.map(|m| (vec![table.clone()], if closes(&m) { vec![table.clone()] } else { vec![] })),
-            false => None,
-        };
-        let found = std::sync::Mutex::new(found);
-        crate::together::in_turn(&lake, &lock, beside, || {
-            let found = found.lock().unwrap_or_else(|e| e.into_inner()).take(); // (run again, they are looked up)
-            // (its views' reworks: `views::derive`)
-            crate::views::LOCKED.scope(true, append(&lake, &seq, &table, src.clone(), batch.clone(), also.clone(), &by, found))
-        }).await
+        let _one = lock.lock().await;
+        crate::views::LOCKED.scope(true, append(&lake, &seq, &table, src, batch, also, &by, found)).await // (its views' reworks: `views::derive`)
     });
     let task = node.tasks.spawn_node(crate::spawns::Vital::Own, crate::panics::door(&node, work));
     match task.await {
@@ -1790,9 +1782,6 @@ fn set_looked_at(parts: &mut [crate::log::Part], at: u64) {
     }
 }
 
-/// Does a checked append close its table to the changes in flight as it looks at it (`append`)?
-fn closes(meta: &TableMeta) -> bool { meta.enforced() && !meta.key.is_empty() }
-
 /// The leader's part of a checked append, under the lock. A batch its producer already committed is a
 /// duplicate (the sequencer's own test: `log::commit`), answered before any check; a `prev` that
 /// doesn't match is a conflict, as the sequencer answers it. Otherwise the rows are checked against
@@ -1831,7 +1820,7 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
     }
     // (the changes in flight of rows whose UNIQUEs they leave as they are land before this looks: one that lands after it would bring
     // back a value this takes away, ADR-187)
-    let _gate = match closes(&meta) && !crate::together::closed(table)? {
+    let _gate = match meta.enforced() && !meta.key.is_empty() {
         true => Some(crate::locks::close(lake, &[table.to_string()]).await?),
         false => None,
     };
