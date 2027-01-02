@@ -1720,7 +1720,7 @@ fn as_keys(meta: &TableMeta, keys: &[ArrayRef]) -> Result<Vec<ArrayRef>> {
 }
 
 /// Each key column's type, as `typed` parses it.
-fn key_types(meta: &TableMeta) -> Result<Vec<DataType>> {
+pub(crate) fn key_types(meta: &TableMeta) -> Result<Vec<DataType>> {
     let types: HashMap<&str, &str> = meta.columns().collect();
     meta.key.iter().map(|c| -> Result<DataType> { Ok(types[c.as_str()].parse()?) }).collect()
 }

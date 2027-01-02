@@ -166,3 +166,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`in_the_way`). A record it writes is the one it was checked on, else 40001 before anything is carried out (`Drafted::was`), and it
    writes no other kind's there (`alone`). The transaction's hidden tables aren't found by it.
    `cargo test --lib a_transactions_other_ddl_is_its_own_until_commit what_a_transaction_drafts drafted_ddl_meets`.
+696. **A store opened with a session's TEMPORARY SECRET is that session's alone** (`temp::Session.stores`, `ext::register`): its statements
+   read through it by a registry over the lake's (`ext::Stores::over`, set where a session is made, `engine::sessions`), and a place that
+   asks for a store itself asks `ext::opened`, never `lake.rt`. In the lake's runtime, where a bucket has one store, a statement would read
+   with the key of whoever came last. The stores go when one of the session's secrets is made, replaced or dropped. Its queries run on its
+   node alone (`temp::holds_secrets`), so no other node opens one for them. The lake's own secrets need none of this: a bucket has one.
+   `cargo test --lib sessions_read_a_bucket_each_with_its_own_secret`.

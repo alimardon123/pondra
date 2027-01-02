@@ -230,6 +230,7 @@ nans engine
 few engine
 file_parts engine
 fresh engine
+looked_up engine
 kept_plans engine
 friendly engine
 front engine
@@ -438,6 +439,7 @@ outer_totals engine
 users engine
 vars engine
 versions engine
+view_changes engine
 views engine
 view_clauses engine
 with_writes engine

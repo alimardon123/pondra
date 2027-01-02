@@ -475,6 +475,7 @@ fn functions(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
 
 fn own(mut ctx: SessionContext) -> SessionContext {
     datafusion_functions_json::register_all(&mut ctx).expect("JSON functions register"); // json_get(…), ->, ->>
+    ctx.register_udf(crate::pg_json::json_contains()); // json_contains(doc, key…), worked out where it is written
     ctx.register_udf(JSON_TEXT.as_ref().clone()); // pondra_json_text(x): a union (json_get's answer) as its text
     crate::asof::register(&ctx); // (ASOF JOIN's marker)
     crate::window_exclude::register(&ctx); // (a window frame's EXCLUDE: its marker, pondra_excluding)
@@ -1311,6 +1312,10 @@ fn sessions(lake: &crate::store::Lake, partitions: usize, over: Option<&dyn Fn(c
     if let Some(over) = over {
         let pool = over(state.runtime_env().memory_pool.clone());
         state = pooled(state, pool);
+    }
+    if let Some(own) = crate::temp::stores() {
+        let rt = own.over(state.runtime_env()); // (a session that reads files with a secret of its own)
+        state = SessionStateBuilder::new_from_existing(state).with_runtime_env(rt).build();
     }
     let catalog = datafusion::execution::SessionStateDefaults::default_catalog(state.config(), state.table_factories(), state.runtime_env());
     let ctx = with_catalog(state, Arc::new(catalog));

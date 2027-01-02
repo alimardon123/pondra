@@ -84,35 +84,39 @@ pub async fn print(lake: &Lake, r: &Sources, seen: u64, temps: u64) -> anyhow::R
     Ok(Printed { print: h.finish(), seen: now })
 }
 
-/// Refuses what has no rows to follow (`read`, `steps`, `some`): a table another format keeps, whose commits aren't in this
-/// lake's log, and a GROUP BY view.
-async fn followable(lake: &Lake, table: &str) -> anyhow::Result<()> {
+/// Refuses what has nothing to follow (`read`, `steps`, `some`): a table another format keeps, whose commits aren't in this
+/// lake's log; the new rows of a GROUP BY view, which has none; and its changes where its answer can't tell them (`view_changes`).
+async fn followable(lake: &Lake, table: &str, kind: Kind) -> anyhow::Result<()> {
     let Some(meta) = lake.cat.meta(&crate::store::table_key(table)).await? else { return Ok(()) };
     if let Some(f) = meta.kept_by() {
         return Err(crate::store::TableMeta::kept_elsewhere(table, f, "it can't be followed: its rows aren't in Pondra's log"));
     }
-    refuse_grouped(lake, table, &meta).await
+    match kind {
+        Kind::Rows => refuse_grouped(lake, table, &meta).await,
+        Kind::Changes if grouped(lake, table, &meta).await? => crate::view_changes::shown(table, &meta).map(|_| ()),
+        Kind::Changes => Ok(()),
+    }
 }
 
 /// Whether `table` (`meta`) keeps a GROUP BY view's partial groups, by the view's own name: its groups change as rows arrive, so
-/// there are no new rows of it to follow. A table beside a view (`v$held`, `v_final`) has no View record under its name, so
+/// there are no new rows of it to follow, only changes (`view_changes`). A table beside a view (`v$held`, `v_final`) has no View record under its name, so
 /// it is followed.
 pub(crate) async fn grouped(lake: &Lake, table: &str, meta: &crate::store::TableMeta) -> anyhow::Result<bool> {
     Ok((!meta.merge.is_empty() || meta.finish.is_some()) && lake.cat.get::<crate::views::View>(&crate::views::view_key(table)).await?.is_some())
 }
 
-/// Refuses a GROUP BY view (`grouped`) where new rows or changes are read.
+/// Refuses a GROUP BY view (`grouped`) where new rows are read.
 pub(crate) async fn refuse_grouped(lake: &Lake, table: &str, meta: &crate::store::TableMeta) -> anyhow::Result<()> {
     if grouped(lake, table, meta).await? {
-        return Err(crate::codes::coded("0A000", format!("{table} is a GROUP BY view: its groups change as rows arrive, so there are no new rows of it to follow: `/live?sql=SELECT …` sends its answer again as it changes")));
+        return Err(crate::codes::coded("0A000", format!("{table} is a GROUP BY view: its groups change as rows arrive, so there are no new rows of it to follow: follow its changes (`changes({table})` in SQL, `changes=true` on /watch), or `/live?sql=SELECT …` sends its answer again as it changes")));
     }
     Ok(())
 }
 
 /// What `/watch` of `table` may follow, checked before its stream starts: a table that is there (a hidden name, `t$deleted`,
-/// by its base table: its companion may not be made yet), not a plain view (`/live` answers it), and not a GROUP BY view's
-/// partial rows. A name that isn't there is 42P01, which the door answers as 404.
-pub(crate) async fn watchable(lake: &Lake, table: &str) -> anyhow::Result<()> {
+/// by its base table: its companion may not be made yet), not a plain view (`/live` answers it), and of a GROUP BY view only
+/// its changes. A name that isn't there is 42P01, which the door answers as 404.
+pub(crate) async fn watchable(lake: &Lake, table: &str, kind: Kind) -> anyhow::Result<()> {
     let base = table.split('$').next().unwrap_or(table);
     if lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(base)).await?.is_none() {
         if lake.cat.get_raw(&crate::ddl::query_key(base)).await?.is_some() {
@@ -120,19 +124,19 @@ pub(crate) async fn watchable(lake: &Lake, table: &str) -> anyhow::Result<()> {
         }
         return Err(crate::codes::coded("42P01", format!("no table {table}")));
     }
-    followable(lake, table).await
+    followable(lake, table, kind).await
 }
 
 /// The rows of `table` committed after `after`, up to and with `upto`, as `kind` reads them.
 pub async fn read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind) -> anyhow::Result<Vec<RecordBatch>> {
-    followable(lake, table).await?;
+    followable(lake, table, kind).await?;
     let rows = match kind {
         Kind::Rows => crate::query::tail(lake, table, after, Some(upto), false).await?,
-        Kind::Changes => crate::change::feed(lake, table, after, Some(upto)).await?,
+        Kind::Changes => crate::change_feed::changes(lake, table, after, Some(upto), None).await?,
     };
     // (each column of a type whose storage isn't text marked as it, so an answer shows its text: an INET's address)
     match lake.cat.meta(&crate::store::table_key(table)).await? {
-        Some(m) => rows.into_iter().map(|b| m.marked(b)).collect(),
+        Some(m) => rows.into_iter().map(|b| m.marked(b)).collect(), // (a view's changes are marked as they are made)
         None => Ok(rows),
     }
 }
@@ -270,8 +274,12 @@ async fn shared_read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind
 /// Where the step after `after` ends, the lake's newest commit being `now`: there when the follower is `NEAR` it, else at
 /// the commit where this table's rows since `after` reach `STEP_ROWS` (`Segment::rows_of`; at least one commit's), the
 /// segments listed `LISTED` commits at a time, so a follower far behind neither reads nor lists its whole backlog at once.
+/// A live view of totals gives each group once however far behind (`view_changes`), so its step takes it to the head.
 async fn step_end(lake: &Lake, table: &str, after: u64, now: u64) -> anyhow::Result<u64> {
     if now - after <= NEAR { return Ok(now); }
+    if let Some(meta) = lake.cat.meta(&crate::store::table_key(table)).await? {
+        if grouped(lake, table, &meta).await? { return Ok(now); }
+    }
     let (mut from, mut rows) = (after, 0u64);
     while from < now {
         let to = now.min(from + LISTED);
@@ -294,7 +302,7 @@ pub fn steps(lake: Arc<Lake>, table: String, after: u64, kind: Kind) -> impl Str
     futures::stream::unfold(Some((lake, hwm, after, table, Held::default())), move |state| async move {
         // (`_took`: the step this follower took last, held for the followers still to take it until it takes its next)
         let (lake, mut hwm, mut after, table, _took) = state?;
-        if let Err(e) = followable(&lake, &table).await {
+        if let Err(e) = followable(&lake, &table, kind).await {
             return Some((Err(e), None));
         }
         loop {
@@ -326,7 +334,7 @@ pub fn rows(lake: Arc<Lake>, table: String, after: u64, kind: Kind) -> impl Stre
 /// rows are in hand (all of a step's are kept), and the position past them: a call that answers once and is asked again
 /// from its position (MCP's `changes`).
 pub async fn some(lake: &Lake, table: &str, after: Option<u64>, kind: Kind, about: usize) -> anyhow::Result<(Vec<RecordBatch>, u64)> {
-    followable(lake, table).await?;
+    followable(lake, table, kind).await?;
     let now = lake.visible();
     let (mut at, mut step, mut got) = (after.unwrap_or(now).min(now), 16, vec![]);
     while at < now && got.iter().map(RecordBatch::num_rows).sum::<usize>() < about {
@@ -375,18 +383,18 @@ pub struct WatchParams {
 
 /// New rows of `name` as NDJSON, pushed the moment they commit (a view's rows included); with `changes`, its changes: UPDATE's
 /// and DELETE's too, with the rows' system columns. Refused before any line is made, as the caller is told: no one signed in, no
-/// privilege on the table (`may`), a name that isn't there, a view or a GROUP BY view's partial rows (`watchable`). The lines go on
+/// privilege on the table (`may`), a name that isn't there, a view or a GROUP BY view's new rows (`watchable`). The lines go on
 /// until the caller's sign-in ends (`until`), or the node's door closes (`Drain::endless`); a page drops them, or ends them, the same way.
 pub async fn watch(app: &crate::app::App, name: &str, p: WatchParams, who: Option<crate::auth::Principal>, header: Option<String>) -> anyhow::Result<impl Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static> {
     let may_follow = who.as_ref().map_or_else(|| Err(crate::codes::coded("42501", format!("permission denied: no one signed in to follow {name}"))), |w| may(w, name));
     may_follow?;
-    // (before the stream starts, so a name that isn't there, a view, or a GROUP BY view's partial rows answers its code, not 200)
-    watchable(&app.lake, name).await?;
+    let kind = if p.changes { Kind::Changes } else { Kind::Rows };
+    // (before the stream starts, so a name that isn't there, a view, or a GROUP BY view's new rows answers its code, not 200)
+    watchable(&app.lake, name, kind).await?;
     // (as `rights::follow_until` checks the caller again: one of the nodes' own, and its `Authorization`)
     let operator = who.as_ref().is_some_and(|w| w.operator);
     let revoked = until(app.clone(), who, operator, header, name);
     let after = p.after.unwrap_or_else(|| app.lake.visible());
-    let kind = if p.changes { Kind::Changes } else { Kind::Rows };
     let marks = p.marks;
     let node = app.lake.node.clone(); // (its door closing ends the watch: `Drain::endless`)
     let lake = app.lake.clone();
@@ -497,9 +505,9 @@ mod tests {
         let lake = Lake::open(&format!("memory://follow-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.expect("a lake in memory");
         crate::write::create_table(&lake, "t", r#"{"columns": [["a", "Int64"]]}"#).await.expect("a table");
         let code = |r: anyhow::Result<()>| crate::codes::of(&r.expect_err("refused"));
-        assert_eq!(code(watchable(&lake, "nope").await), "42P01");
-        assert_eq!(code(watchable(&lake, "nope$deleted").await), "42P01");
-        assert!(watchable(&lake, "t").await.is_ok());
-        assert!(watchable(&lake, "t$deleted").await.is_ok(), "its companion may not be made yet");
+        assert_eq!(code(watchable(&lake, "nope", Kind::Rows).await), "42P01");
+        assert_eq!(code(watchable(&lake, "nope$deleted", Kind::Rows).await), "42P01");
+        assert!(watchable(&lake, "t", Kind::Rows).await.is_ok());
+        assert!(watchable(&lake, "t$deleted", Kind::Rows).await.is_ok(), "its companion may not be made yet");
     }
 }

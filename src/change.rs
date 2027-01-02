@@ -2289,19 +2289,23 @@ pub async fn feed(lake: &Lake, table: &str, after: u64, upto: Option<u64>) -> Re
 /// `feed` and `change_feed::shape` both read it.
 pub(crate) fn feed_schema(meta: &TableMeta) -> Result<SchemaRef> {
     let out = meta.to_logical(&RecordBatch::new_empty(sys::with_sys(meta).schema()?))?.schema();
+    Ok(with_feeds_own(meta, out.fields().to_vec()))
+}
+
+/// `fields`, a feed's of `meta`'s rows, and the feed's own two after them (`feeds_own`).
+pub(crate) fn with_feeds_own(meta: &TableMeta, mut fields: Vec<Arc<Field>>) -> SchemaRef {
     let (kind, by) = feeds_own(meta);
-    let mut fields = out.fields().to_vec();
     if kind {
         fields.push(Arc::new(Field::new(CHANGE_TYPE, DataType::Utf8, false)));
     }
     if by {
         fields.push(Arc::new(crate::query::changed_by_field(crate::text::CHANGED_BY)));
     }
-    Ok(Arc::new(Schema::new(fields)))
+    Arc::new(Schema::new(fields))
 }
 
 /// The feed's change type column's name.
-const CHANGE_TYPE: &str = "_change_type";
+pub(crate) const CHANGE_TYPE: &str = "_change_type";
 
 /// Which of the feed's own two columns, `_change_type` and `_changed_by`, it adds to `meta`'s: a table's own column of
 /// that name shadows the feed's, as ADR-080 says (two of one name is a schema DataFusion refuses, and a reader can't

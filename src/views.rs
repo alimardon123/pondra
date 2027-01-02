@@ -756,6 +756,34 @@ pub(crate) async fn written_in(lake: &Lake, sql: &str, scope: &crate::rights::Sc
 
 /// `written_in`, with the plain views written in, by their names in the catalog (each once, in order).
 async fn writing_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<(String, Vec<String>)> {
+    let (text, read) = reads_in(lake, sql, scope).await?;
+    Ok((first_said(lake, &text, scope).await.unwrap_or(text), read))
+}
+
+/// `sql` with the DISTINCT ON it is, or reads through columns alone, said as the window it means (`top::placed`): None without one, or where the
+/// planner doesn't read both alike (`top::same_first`), and the view then keeps it as it is.
+async fn first_said(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Option<String> {
+    if !crate::text::contains_ci(sql, "distinct") {
+        return None;
+    }
+    let mut q = crate::expander::parse_query(sql).ok()?;
+    let on = crate::top::distinct_on(&mut q)?;
+    let (was, new) = (crate::text::print(on), crate::top::placed(on)?);
+    let ctx = session_for(lake, &was, "", None, scope).await.ok()?;
+    let plan = |sql: String| {
+        let ctx = ctx.clone();
+        async move { Some(crate::engine::sql(&ctx, &crate::sys::planned(&sql).ok()?).await.ok()?.into_unoptimized_plan()) }
+    };
+    let (was, now) = (plan(was).await?, plan(crate::text::print(&new)).await?);
+    if !crate::top::same_first(&was, &now) {
+        return None;
+    }
+    *on = new;
+    Some(crate::text::print(&q))
+}
+
+/// `writing_in`'s first half: the CTEs and the plain views as subqueries.
+async fn reads_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<(String, Vec<String>)> {
     use datafusion::sql::sqlparser::ast::{Query, Statement, TableAlias, TableFactor, VisitorMut};
     use std::collections::HashMap;
     use std::ops::ControlFlow;
@@ -1636,6 +1664,11 @@ pub(crate) async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionCont
     aux.register_table(crate::finish::PARTIAL, std::sync::Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), vec![vec![]])?))?;
     let mut sql = split.finish(&schema, &[]);
     let answers = aux.sql(&sql).await.with_context(|| format!("the view's answers from its partial rows: {sql}"))?;
+    // (a day or a text of a TIMESTAMPTZ, `max(at)::DATE`, would be worked out as the view is read, in each reader's time zone: a view's rows are
+    // the node's, so its query runs again whole or by key)
+    if crate::zones::clocked(answers.logical_plan(), &aux.state())? {
+        return Ok(None);
+    }
     let got = crate::query::run_schema(&aux, answers.logical_plan())?;
     let want = crate::query::run_schema(ctx, plan)?;
     let casts: Vec<Option<String>> = got.fields().iter().zip(want.fields()).map(|(g, w)| (g.data_type() != w.data_type()).then(|| w.data_type().to_string())).collect();
@@ -3232,7 +3265,7 @@ pub(crate) fn own_work(lake: &Lake) -> (u64, crate::rights::Scope) { (lake.visib
 /// the version it has (a version is never guessed from the source's: a row worked out again has its own).
 async fn rework_rows(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], joined: Vec<(String, Vec<RecordBatch>, Vec<RecordBatch>)>) -> Result<(RecordBatch, RecordBatch)> {
     use crate::text::{CREATED, ROW_ID};
-    use datafusion::arrow::array::{AsArray, Int64Array};
+    use datafusion::arrow::array::AsArray;
     use datafusion::arrow::datatypes::Int64Type;
     let (at, node) = own_work(lake);
     let (touched, rows) = match joined.is_empty() {
@@ -3263,11 +3296,7 @@ async fn rework_rows(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old:
         return Ok((now, RecordBatch::new_empty(was_schema)));
     }
     // (the rows it holds of those source rows, with their system columns: `_version` as `_old_version`)
-    let ctx = crate::query::session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(target)), "", Some(at), &node).await?;
-    let held = ctx.table(crate::query::table_ref(target)).await?;
-    let s = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![datafusion::arrow::datatypes::Field::new("__id", datafusion::arrow::datatypes::DataType::Int64, false)]));
-    let of = ctx.read_batch(RecordBatch::try_new(s, vec![Arc::new(Int64Array::from(ids))])?)?;
-    let held = held.join(of, datafusion::logical_expr::JoinType::LeftSemi, &[ROW_ID], &["__id"], None)?.collect().await?;
+    let held = crate::query::rows_by_id(lake, target, ids, at, &node).await?;
     let was = held.iter().map(|b| crate::query::conform(&crate::change::as_deleted(b)?, &was_schema)).collect::<Result<Vec<_>>>()?;
     Ok((now, datafusion::arrow::compute::concat_batches(&was_schema, &was)?))
 }
