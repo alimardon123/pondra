@@ -9342,6 +9342,52 @@ mod tests {
         .await
     }
 
+    /// First rows of a table that keeps no past (a GROUP BY view's) are worked out in one go however far behind they are, and so are those
+    /// of rows that join one: a step (`rerun::step`) read it as of a commit its files had passed, and each run failed for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_rows_of_a_table_that_keeps_no_past_take_no_steps() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE orders (buyer BIGINT, amount BIGINT)").await;
+            run("CREATE TABLE bid (buyer BIGINT, price BIGINT)").await;
+            run("CREATE MATERIALIZED VIEW gold AS SELECT buyer, sum(amount) AS total FROM orders GROUP BY buyer").await;
+            run("INSERT INTO orders SELECT n, n FROM generate_series(1, 600) g(n)").await;
+            run("INSERT INTO bid VALUES (1, 0)").await;
+            let views = [
+                ("beside", "SELECT b.price, g.total FROM bid b JOIN gold g ON b.buyer = g.buyer ORDER BY b.price DESC LIMIT 10"),
+                ("best", "SELECT buyer, total FROM gold ORDER BY total DESC LIMIT 10"),
+                ("each", "SELECT buyer, total FROM (SELECT *, row_number() OVER (PARTITION BY buyer ORDER BY total DESC) AS r FROM gold) WHERE r = 1"),
+            ];
+            crate::jobs::start(&app, true, false, crate::jobs::Paces { quiet: std::time::Duration::from_secs(3600), round: None, every: None });
+            for (name, sql) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+                crate::rerun::refresh_here(&app.lake, name).await.unwrap();
+                let v: crate::views::View = app.lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert_eq!(v.rerun.as_ref().unwrap().top, Some(true), "{name}");
+                run(&format!("ALTER MATERIALIZED VIEW {name} SUSPEND")).await;
+            }
+            for (table, behind) in [("bid", &views[..1]), ("orders", &views[1..])] {
+                let done = app.lake.visible();
+                for i in 0..3 {
+                    run(&format!("INSERT INTO {table} SELECT n, n * 1000 + {i} FROM generate_series(1, 600) g(n)")).await;
+                }
+                run("CHECKPOINT").await;
+                let gold: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("gold")).await.unwrap().unwrap();
+                assert!(gold.rows_at > done && !crate::past::as_of(&gold, done), "gold's files passed each step, and it keeps no past");
+                for (name, sql) in behind {
+                    crate::rerun::refresh_here(&app.lake, name).await.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+                    let all = async |of: &str| run(&format!("SELECT string_agg(x::VARCHAR, ',' ORDER BY x::VARCHAR) FROM ({of}) x")).await;
+                    assert_eq!(all(&format!("SELECT * FROM {name}")).await, all(sql).await, "{name}");
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// What makes a view due without a commit wakes the views' look (`rerun::LOOK`; 12-22: a REFRESH waited for the runner's
     /// next look, up to a second, over a run of 18 ms): with an hour of quiet between looks, a REFRESH runs at once, one asked
     /// while a run goes at its end, a view that follows a task once the task has ended, a view let go by RESUME, a view just
@@ -18861,6 +18907,22 @@ mod tests {
             }
             run("ALTER TABLE late TTL seen + INTERVAL '1 hour'").await;
             assert!(view("nth").await.rerun.unwrap().full.unwrap().timed, "a TTL's rows go as time passes");
+            // (one beside a column added: a view that reads `*` keeps the columns it has, in the same entry)
+            run("CREATE TABLE more (id BIGINT PRIMARY KEY, seen TIMESTAMP)").await;
+            run("CREATE MATERIALIZED VIEW star AS SELECT *, row_number() OVER (ORDER BY id) AS nth FROM more").await;
+            run("CREATE OR ALTER TABLE more (id BIGINT PRIMARY KEY, seen TIMESTAMP, extra BIGINT) TTL seen + INTERVAL '1 hour'").await;
+            assert!(view("star").await.rerun.unwrap().full.unwrap().timed);
+            run("INSERT INTO more VALUES (5, now()::TIMESTAMP, 7)").await;
+            let mut got = String::new();
+            for _ in 0..400 {
+                app.run_tasks().await.unwrap();
+                got = rows("SELECT id, nth FROM star").await;
+                if got.contains("| 5 ") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(got.contains("| 5 ") && !rows("SELECT * FROM star").await.contains("extra"), "{got}");
         }
         .await
     }
@@ -19993,6 +20055,26 @@ mod tests {
                 assert_eq!(blooms_in(&lake, &f.path).await, ["id"]);
                 assert!(f.deletes_added.iter().all(|(at, ..)| *at > 0), "no mark left of its coming out of a manifest");
             }
+
+            // (a big table whose replaced files are kept for a day: no round waits for them to go, and it ends)
+            let (a, retain_ms) = (app.clone(), 86_400_000);
+            let app = crate::app::App::new(crate::app::Parts {
+                lake: a.lake.clone(), members: a.members.clone(), log: a.log.clone(), seq: a.seq.clone(), lock: a.lock.clone(), retain_ms,
+                results: a.results.clone(), replica: a.replica.clone(), auth: a.auth.clone(), tables: a.tables.clone(), log_pass: a.log_pass.clone(),
+                merging: a.merging.clone(), folding: a.folding.clone(), turns: a.turns.clone(),
+            });
+            let mut meta = entry_of(&lake, "t").await;
+            let (now, one) = (crate::log::now_ms(), crate::store::DataFile { gone: meta.at, stats: Default::default(), sketch: Default::default(), nulls: None, ..files[0].clone() }); // (as `replaced` keeps one)
+            for i in 0..4200 {
+                let path = format!("t/let-go-{i}.parquet");
+                meta.garbage.push((path.clone(), now));
+                meta.replaced.push(crate::store::DataFile { path, ..one.clone() });
+            }
+            lake.cat.commit(vec![(crate::store::table_key("t"), crate::store::json(&meta))], &[]).await.unwrap();
+            run("CREATE INDEX t_c ON t (c)".into()).await;
+            let out = tokio::time::timeout(std::time::Duration::from_secs(300), app.reindex("t", false)).await.expect("it waits for no file kept longer");
+            assert_eq!(out.unwrap()["rewritten"], 180);
+            assert!(entry_of(&lake, "t").await.replaced.len() >= 4380, "each is named until it goes");
         }
         .await
     }
@@ -21635,6 +21717,115 @@ mod tests {
         let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
         let run = async move { Ok::<_, anyhow::Error>(texts(crate::statement::run_rows(app, req, crate::statement::How::NONE, who).await?.rows).join("\n")) };
         crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map_err(|e| e.context(sql.to_string()))
+    }
+
+    /// An S3 bucket at the address given back, which holds a file of 1 to 1000 in each folder of one letter, read and listed with that
+    /// folder's own key alone (`<letter>key`). Each of its first `meet` listings waits for as many: statements at once stay so.
+    async fn bucket_of_keys(app: &crate::app::App, meet: usize) -> std::net::SocketAddr {
+        use axum::http::{header, StatusCode};
+        use axum::response::IntoResponse;
+        let node = crate::auth::Principal::node();
+        let file = std::env::temp_dir().join(format!("pondra-own-secret-{}.parquet", uuid::Uuid::new_v4().simple()));
+        crate::ext::scope(true, run_sql(app, &node, &format!("COPY (SELECT i AS n FROM generate_series(1, 1000) g(i)) TO '{}'", file.display()))).await.unwrap();
+        let bytes = bytes::Bytes::from(std::fs::read(&file).unwrap());
+        std::fs::remove_file(&file).unwrap();
+        let (both, turn) = (std::sync::Arc::new(tokio::sync::Barrier::new(meet)), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let bucket = move |req: axum::extract::Request| {
+            let (bytes, both, turn) = (bytes.clone(), both.clone(), turn.clone());
+            let said = |name: header::HeaderName| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+            let (signed, range, path) = (said(header::AUTHORIZATION), said(header::RANGE), req.uri().path().to_string());
+            let lists = req.uri().query().filter(|q| q.contains("list-type=2")).map(str::to_string);
+            async move {
+                let folder = match &lists {
+                    Some(q) => q.split("prefix=").nth(1).unwrap_or_default()[..1].to_string(),
+                    None => path.trim_start_matches("/b/")[..1].to_string(),
+                };
+                if !signed.contains(&format!("Credential={folder}key/")) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                if lists.is_some() {
+                    if turn.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < meet {
+                        both.wait().await;
+                    }
+                    let file = format!("<Key>{folder}/1.parquet</Key><LastModified>2024-01-01T00:00:00.000Z</LastModified><ETag>&quot;one&quot;</ETag><Size>{}</Size>", bytes.len());
+                    return ([(header::CONTENT_TYPE, "application/xml")], format!("<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated><KeyCount>1</KeyCount><Contents>{file}</Contents></ListBucketResult>")).into_response();
+                }
+                if !path.ends_with("/1.parquet") {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let n = bytes.len();
+                let (from, to) = match range.trim_start_matches("bytes=").split_once('-') {
+                    Some(("", last)) => (n - last.parse::<usize>().unwrap().min(n), n),
+                    Some((from, to)) => (from.parse().unwrap(), to.parse::<usize>().map_or(n, |to| (to + 1).min(n))),
+                    None => (0, n),
+                };
+                let told = [(header::ETAG, "\"one\"".to_string()), (header::LAST_MODIFIED, "Mon, 01 Jan 2024 00:00:00 GMT".to_string()), (header::CONTENT_RANGE, format!("bytes {from}-{}/{n}", to - 1))];
+                (StatusCode::PARTIAL_CONTENT, told, bytes.slice(from..to)).into_response()
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, axum::Router::new().fallback(bucket)).await.unwrap() });
+        at
+    }
+
+    /// Two sessions that read one bucket at once, each with a TEMPORARY SECRET of its own, each ask it with their own key (invariant
+    /// 696): the bucket opens `a/` to one and `b/` to the other, and answers neither's listing before both have asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_read_a_bucket_each_with_its_own_secret() {
+        let (app, _marks) = lake_app().await;
+        let at = bucket_of_keys(&app, 2).await;
+        let secret = |f: &str| format!("CREATE OR REPLACE TEMPORARY SECRET mine (TYPE s3, KEY_ID '{f}key', SECRET 'x', REGION 'eu-west-1', ENDPOINT 'http://{at}', SCOPE 's3://b')");
+        let sum = |f: &str| format!("SELECT sum(n) FROM 's3://b/{f}/*.parquet'");
+        for f in ["a", "b"] {
+            in_session(&app, f, &secret(f)).await.unwrap();
+        }
+        let (a, b) = (sum("a"), sum("b"));
+        let (a, b) = tokio::join!(in_session_rows(&app, "a", &a), in_session_rows(&app, "b", &b));
+        assert_eq!((a.unwrap(), b.unwrap()), ("500500".into(), "500500".into()));
+        assert!(in_session_rows(&app, "a", &sum("b")).await.is_err(), "the other's folder, with its own key");
+        // (one that changes its secret reads with the new one)
+        in_session(&app, "a", &secret("b")).await.unwrap();
+        assert_eq!(in_session_rows(&app, "a", &sum("b")).await.unwrap(), "500500");
+        assert!(in_session_rows(&app, "a", &sum("a")).await.is_err());
+        in_session(&app, "a", "DROP TEMPORARY SECRET mine").await.unwrap();
+        let at = datafusion::datasource::listing::ListingTableUrl::parse("s3://b/b/1.parquet").unwrap();
+        assert!(app.lake.object_store(&at).is_err(), "never in the lake's runtime, where another's statement would find it");
+        let own = |session: &'static str| crate::temp::SESSION.sync_scope(crate::temp::named(&app.lake, Some(session.into())), || crate::temp::stores().is_some());
+        assert_eq!((own("b"), own("a")), (true, false), "gone with its secret");
+    }
+
+    /// Two users read one bucket at once, each with the secret granted to them, and one who may use both reads with both in one statement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn callers_read_a_bucket_each_with_the_secret_they_were_granted() {
+        let (app, _marks) = lake_app().await;
+        let (at, node) = (bucket_of_keys(&app, 2).await, crate::auth::Principal::node());
+        let sum = |f: &str| format!("SELECT sum(n) FROM 's3://b/{f}/*.parquet'");
+        for (f, scope) in [("a", ", SCOPE 's3://b/a'"), ("b", "")] {
+            run_sql(&app, &node, &format!("CREATE SECRET of_{f} (TYPE s3, KEY_ID '{f}key', SECRET 'x', REGION 'eu-west-1', ENDPOINT 'http://{at}'{scope})")).await.unwrap();
+        }
+        let mut users = vec![];
+        for (user, secrets) in [("ann", "a"), ("bob", "b"), ("cat", "ab")] {
+            let password = format!("{user}-password-1");
+            run_sql(&app, &node, &format!("CREATE USER {user} PASSWORD '{password}'")).await.unwrap();
+            for f in secrets.chars() {
+                run_sql(&app, &node, &format!("GRANT USAGE ON SECRET of_{f} TO {user}")).await.unwrap();
+            }
+            users.push(crate::signin::again(&app, &crate::auth::Credential::Password { user: user.into(), password }).await.unwrap());
+        }
+        let (a, b) = (sum("a"), sum("b"));
+        let (a, b) = tokio::join!(run_sql(&app, &users[0], &a), run_sql(&app, &users[1], &b));
+        assert_eq!((a.unwrap(), b.unwrap()), ("500500".into(), "500500".into()));
+        // (what a statement listed is read through the same store, whoever opened the bucket in between)
+        for i in 0..5 {
+            let read = |who: usize, f: &str| { let (app, who, sql) = (&app, &users[who], format!("SELECT sum(n + {i}) FROM 's3://b/{f}/*.parquet'")); async move { run_sql(app, who, &sql).await } };
+            let all = futures::future::join_all([read(0, "a"), read(1, "b"), read(2, "a"), read(2, "b"), read(0, "a"), read(1, "b")]).await;
+            assert!(all.iter().all(|r| r.as_ref().is_ok_and(|n| *n == (500500 + 1000 * i).to_string())), "{all:?}");
+        }
+        assert!(run_sql(&app, &users[1], &sum("a")).await.is_err(), "the other's folder, with their own key");
+        assert_eq!(run_sql(&app, &users[2], &format!("SELECT ({}) + ({})", sum("a"), sum("b"))).await.unwrap(), "1001000");
+        let joined = "SELECT count(*), sum(x.n + y.n) FROM 's3://b/a/*.parquet' x JOIN 's3://b/b/*.parquet' y ON x.n = y.n";
+        assert_eq!(run_sql(&app, &users[2], joined).await.unwrap(), "1000 1001000");
     }
 
     /// `in_session`'s statement, answered in JSON as the HTTP door asks it, and whether its answer was a remembered one (`chosen`'s note).

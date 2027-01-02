@@ -45,11 +45,12 @@ tokio::task_local! {
     static KEPT_FOLDER: String;
 }
 
-/// A statement's listing (`LISTED`).
+/// A statement's listing (`LISTED`), and the stores it reads files through (`given.rs`).
 #[derive(Default)]
 struct Statement {
     tables: HashMap<String, TableMeta>,
     types: HashMap<String, Vec<(String, datafusion::arrow::datatypes::DataType)>>,
+    stores: Arc<crate::given::Given>,
 }
 
 /// Run a statement (or a node's share of one) as its caller: `owner` or not, listing each table
@@ -684,8 +685,7 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
     }
     let ctx = lake.session();
     crate::ext_names::formats_into(lake, &ctx, &spec.format).await?; // (a format an installed extension adds: its part, step 15-6)
-    let state = ctx.state();
-    file_format(spec, &state)?; // (a format or an option no file is read by is refused before anything is registered)
+    file_format(spec, &ctx.state())?; // (a format or an option no file is read by is refused before anything is registered)
     // Columns declared (`columns => {'id': 'BIGINT', …}`, CREATE EXTERNAL TABLE's): the table's.
     let declared = match spec.options.get("columns") {
         Some(c) => Some(crate::write::declared(c).await?),
@@ -700,6 +700,8 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
     for u in &spec.urls {
         register(lake, u, scope).await?;
     }
+    through_given(lake, &ctx);
+    let state = ctx.state();
     let undeclared = declared.is_none();
     let (columns, files, settled) = crate::ext_names::files_table(&state, spec, declared, &hive_types, types_of(spec).await?.as_deref(), &lake_places(lake), |u| undeclared.then(|| crate::codes::coded("42P01", format!("no file matches {}", shown(lake, u))))).await?; // (declared: none yet is an empty table)
     Ok({ let mut entry = TableMeta::with_columns(columns); entry.files = files; entry.ext = Some(settled); entry }) // (what the files show: the rows are read with it)
@@ -741,7 +743,7 @@ pub async fn read(lake: &Lake, ctx: &datafusion::prelude::SessionContext, files:
 // ---------------------------------------------------------------- where they are
 
 /// A URL's store root: scheme and bucket (or container, or host).
-fn root(url: &str) -> Option<String> {
+pub(crate) fn root(url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
     Some(format!("{}://{}", u.scheme(), &u[url::Position::BeforeUsername..url::Position::AfterPort]))
 }
@@ -770,43 +772,57 @@ pub(crate) async fn register(lake: &Lake, url: &str, scope: &crate::rights::Scop
         Some((n, s)) => format!("{n}:{}", s.sealed),
         None => crate::own_keys::made_with(scheme(url)),
     };
-    let stores = lake.state::<Stores>()?;
-    if stores.with(&root).as_ref() == Some(&made_with) {
-        return Ok(());
+    // (what a session's own secret opens is that session's, and goes with the secret)
+    let (temporary, own) = (secret.as_ref().is_some_and(|(_, s)| s.temporary), crate::temp::stores());
+    let stores = match temporary {
+        true => own.with_context(|| format!("{url}: the secret it was to be read with was dropped meanwhile"))?,
+        false => lake.state::<crate::given::Stores>()?,
+    };
+    let store = match stores.of(&root, &made_with) {
+        Some(store) => store,
+        None => stores.keep(&root, made_with, opened_with(&root, secret.as_ref()).await?),
+    };
+    if !temporary {
+        lake.rt.register_object_store(&url::Url::parse(&root)?, store.clone()); // (for what reads in no statement)
     }
-    let params = secret.as_ref().map(|(n, s)| open(n, s)).transpose()?;
-    let to = if secret.as_ref().is_some_and(|(_, s)| s.temporary && !s.trusted) { For::Public } else { For::Files };
-    if params.is_some() {
-        crate::own_keys::look(&root, params.as_ref()).await;
-    }
-    let store = build(&url::Url::parse(&root)?, params.as_ref(), to)?;
-    lake.rt.register_object_store(&url::Url::parse(&root)?, Arc::new(crate::cache::CachedStore::files(store))); // (a file's ranges kept by its version)
-    stores.made(root, made_with);
+    let covers = secret.as_ref().and_then(|(_, s)| url::Url::parse(s.scope.as_deref()?).ok()).map(|u| object_store_df::path::Path::from_url_path(u.path())).transpose()?.unwrap_or_default();
+    give(&root, covers, store);
     Ok(())
 }
 
-/// What each of a lake's file stores was made with (`lake_state.rs`): a root's store (`register`), and a connection's
-/// (`connected`), registered in the lake's runtime, is made again when its secret or its definition changes.
-#[derive(Default)]
-pub struct Stores(Mutex<HashMap<String, String>>);
+/// The store of `root`, a bucket or a web address, opened with `secret`, or with the node's own keys.
+async fn opened_with(root: &str, secret: Option<&(String, Secret)>) -> Result<Arc<dyn object_store_df::ObjectStore>> {
+    let params = secret.map(|(n, s)| open(n, s)).transpose()?;
+    let to = if secret.is_some_and(|(_, s)| s.temporary && !s.trusted) { For::Public } else { For::Files };
+    if params.is_some() {
+        crate::own_keys::look(root, params.as_ref()).await;
+    }
+    let store = build(&url::Url::parse(root)?, params.as_ref(), to)?;
+    Ok(Arc::new(crate::cache::CachedStore::files(store))) // (a file's ranges kept by its version)
+}
 
-impl crate::lake_state::LakeState for Stores {
-    const NAME: &'static str = "file_stores";
-    const ABOUT: &'static str = "what each store of the lake's files was made with (its secret, or its connection), so it is made again when that changes";
-    fn make() -> Self {
-        Stores::default()
+/// The running statement reads `root`'s files under `covers` through `store` (`given.rs`).
+fn give(root: &str, covers: object_store_df::path::Path, store: Arc<dyn object_store_df::ObjectStore>) { _ = LISTED.try_with(|l| l.borrow().stores.give(root, covers, store)); }
+
+/// `rt`, a lake's, as the statement running here reads files: None when it reads none but the lake's.
+pub(crate) fn over(rt: &datafusion::execution::runtime_env::RuntimeEnv) -> Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>> { LISTED.try_with(|l| l.borrow().stores.clone()).ok()?.over(rt) }
+
+/// `ctx`, a session made before its statement was given its stores, reads through them from here on.
+pub(crate) fn through_given(lake: &Lake, ctx: &datafusion::prelude::SessionContext) {
+    let rt = ctx.runtime_env();
+    if !Arc::ptr_eq(&rt.object_store_registry, &lake.rt.object_store_registry) {
+        return; // (it does: made after the first was given)
+    }
+    if let Some(rt) = over(&rt) {
+        ctx.state_ref().write().set_runtime_env(rt);
     }
 }
 
-impl Stores {
-    /// What the store at `root` was made with, if it was made.
-    fn with(&self, root: &str) -> Option<String> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(root).cloned()
-    }
-
-    /// The store at `root` was made with `with`.
-    fn made(&self, root: String, with: String) {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root, with);
+/// The store `url` is read through, for the statement running here: the one it was given, or the lake's.
+pub(crate) fn opened(lake: &Lake, url: &ListingTableUrl) -> Result<Arc<dyn object_store_df::ObjectStore>> {
+    match over(&lake.rt) {
+        Some(rt) => Ok(rt.object_store(url)?),
+        None => lake.object_store(url),
     }
 }
 
@@ -832,15 +848,17 @@ async fn connected(lake: &Lake, url: &str) -> Result<()> {
     };
     let made_with = format!("{}:{}", serde_json::to_string(&d)?, secret.as_ref().map_or("", |(_, s)| s.sealed.as_str()));
     let root = format!("{}://{name}", crate::connections::SCHEME);
-    let stores = lake.state::<Stores>()?;
-    if stores.with(&root).as_ref() == Some(&made_with) {
-        return Ok(());
-    }
-    let params = secret.as_ref().map(|(n, s)| open(n, s)).transpose()?;
-    let at = d.options.get("url").and_then(|u| u.as_str()).with_context(|| format!("connection {name} has no url ({})", made()))?;
-    let store = opener(at, params.as_ref())?;
-    lake.rt.register_object_store(&url::Url::parse(&root)?, Arc::new(crate::cache::CachedStore::files(store)));
-    stores.made(root, made_with);
+    let stores = lake.state::<crate::given::Stores>()?;
+    let store = match stores.of(&root, &made_with) {
+        Some(store) => store,
+        None => {
+            let params = secret.as_ref().map(|(n, s)| open(n, s)).transpose()?;
+            let at = d.options.get("url").and_then(|u| u.as_str()).with_context(|| format!("connection {name} has no url ({})", made()))?;
+            stores.keep(&root, made_with, Arc::new(crate::cache::CachedStore::files(opener(at, params.as_ref())?)))
+        }
+    };
+    lake.rt.register_object_store(&url::Url::parse(&root)?, store.clone());
+    give(&root, Default::default(), store);
     Ok(())
 }
 
@@ -906,7 +924,7 @@ pub async fn store_following(lake: &Lake, url: &str, scope: &crate::rights::Scop
     }
     register(lake, url, scope).await?;
     let u = ListingTableUrl::parse(crate::ext_names::address(url))?;
-    Ok((lake.rt.object_store(&u)?, u.prefix().clone()))
+    Ok((opened(lake, &u)?, u.prefix().clone()))
 }
 
 /// A node reads another engine's files through its lake's stores and its own session (`reach.rs`), for whoever asks: each
@@ -2522,7 +2540,7 @@ mod tests {
         let said = format!("{:#}", anyhow::Error::from(e));
         assert!(said.contains(&format!("redirected to {here}:")), "names where it led: {said}");
         assert!(!said.contains("sealed"), "not its query: {said}");
-        assert!(lake.state::<Stores>()?.with(&root).is_none(), "made for the read alone: SQL's stores untouched");
+        assert!(lake.state::<crate::given::Stores>()?.with(&root).is_none(), "made for the read alone: SQL's stores untouched");
         assert!(lake.rt.object_store(&ListingTableUrl::parse(&url)?).is_err(), "and never registered in the lake's runtime");
         let (followed, at) = store(&lake, &url, &everyone).await?;
         assert_eq!(followed.head(&at).await?.size, 2, "SQL's store of the same URL still follows it");
@@ -2543,7 +2561,7 @@ mod tests {
             let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
             register(&lake, url, &crate::rights::Scope::everything()).await?;
             assert!(lake.rt.object_store(&ListingTableUrl::parse(url)?).is_ok(), "the store is in this lake's runtime");
-            assert_eq!(lake.state::<Stores>()?.with("https://example.com").as_deref(), Some("the node's own"));
+            assert_eq!(lake.state::<crate::given::Stores>()?.with("https://example.com").as_deref(), Some("the node's own"));
             lakes.push((lake, dir));
         }
         for (lake, dir) in lakes {

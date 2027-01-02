@@ -237,6 +237,7 @@ mod shown;
 mod in_turn;
 mod unread;
 mod few_groups;
+mod batch_sums; // (what a batch gives each group, added up once for all its aggregates)
 mod few_values; // (a `count(DISTINCT x)` of few values in one grouping, not two)
 mod places; // (a row's group by where its keys' values lie)
 mod texts; // (a key column's texts as words of 128 bits)
@@ -357,6 +358,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] pub use pondra_base::calls;
 #[cfg(feature = "lake")] pub use pondra_platform::dial;
 #[cfg(feature = "lake")] mod ext;
+#[cfg(feature = "lake")] mod given;
 #[cfg(feature = "lake")] use pondra_base::fetch;
 #[cfg(feature = "lake")] mod facts;
 #[cfg(feature = "lake")] mod feeds;

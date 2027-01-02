@@ -221,7 +221,7 @@ async fn undo(lake: &Lake, to: &str, tags: &[String]) -> Result<()> {
 /// The files under a folder (none if it isn't there).
 async fn listed(lake: &Lake, to: &str) -> Result<Vec<object_store_df::path::Path>> {
     let url = ListingTableUrl::parse(to)?;
-    let store = lake.rt.object_store(url.object_store())?;
+    let store = crate::ext::opened(lake, &url)?;
     match store.list(Some(url.prefix())).map_ok(|o| o.location).try_collect().await {
         Err(object_store_df::Error::NotFound { .. }) => Ok(vec![]),
         r => Ok(r?),
@@ -229,7 +229,7 @@ async fn listed(lake: &Lake, to: &str) -> Result<Vec<object_store_df::path::Path
 }
 
 async fn delete(lake: &Lake, to: &str, files: Vec<object_store_df::path::Path>) -> Result<()> {
-    let store = lake.rt.object_store(ListingTableUrl::parse(to)?.object_store())?;
+    let store = crate::ext::opened(lake, &ListingTableUrl::parse(to)?)?;
     store.delete_stream(futures::stream::iter(files.into_iter().map(Ok)).boxed()).try_collect::<Vec<_>>().await?;
     Ok(())
 }
@@ -253,11 +253,12 @@ fn own<T: datafusion::config::ConfigField>(mut o: T, format: &str, options: &BTr
 
 /// `df`, whose writes name each file they put with `tag` before the name DataFusion gives it (`{random}_{n}.{extension}`).
 fn named(df: DataFrame, tag: &str) -> Result<DataFrame> {
-    let (state, plan) = df.into_parts();
+    let (mut state, plan) = df.into_parts();
     let rt = state.runtime_env();
     let stores = Named { inner: rt.object_store_registry.clone(), tag: tag.into() };
     let rt = datafusion::execution::runtime_env::RuntimeEnv { object_store_registry: Arc::new(stores), ..rt.as_ref().clone() };
-    Ok(DataFrame::new(datafusion::execution::SessionStateBuilder::new_from_existing(state).with_runtime_env(Arc::new(rt)).build(), plan))
+    state.set_runtime_env(Arc::new(rt));
+    Ok(DataFrame::new(state, plan))
 }
 
 /// The stores of a statement whose files are put under names of its own, and each of its stores (`named`): reads go through
