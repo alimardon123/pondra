@@ -162,4 +162,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    asks for a store itself asks `ext::opened`, never `lake.rt`. In the lake's runtime, where a bucket has one store, a statement would read
    with the key of whoever came last. The stores go when one of the session's secrets is made, replaced or dropped. Its queries run on its
    node alone (`temp::holds_secrets`), so no other node opens one for them. The lake's own secrets need none of this: a bucket has one.
-   `cargo test --lib sessions_read_a_bucket_each_with_its_own_secret`.
+   Its ENDPOINT may be any server, which says what it likes of a path: so what is kept of outside files by their paths is that session's
+   alone too (`ext::learned`, and the footers `over` keeps), and what everyone reads through (a connection, an attached catalog, an identity
+   provider) finds the secret it names by `ext::lakes_secret`, never in `ext::list`, where a session's own come first.
+   `cargo test --lib sessions_read_a_bucket_each_with_its_own_secret a_sessions_secret_moves_nobody_elses_reads`.

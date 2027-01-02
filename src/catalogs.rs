@@ -332,9 +332,9 @@ fn region(warehouse: &str, keys: &BTreeMap<String, String>) -> Result<String> {
         .ok_or_else(|| crate::codes::coded("22023", "which AWS region? give the secret one (CREATE SECRET … (TYPE s3, …, REGION 'us-east-1'))"))
 }
 
-/// The settings of the TYPE s3 secret an AWS catalog was attached with, if this caller may use it.
+/// The settings of the TYPE s3 secret an AWS catalog was attached with, the lake's own, if this caller may use it.
 async fn aws_keys(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<BTreeMap<String, String>> {
-    let (n, s) = crate::ext::list(lake).await?.into_iter().find(|(n, _)| n == name).ok_or_else(|| crate::codes::coded("42704", format!("no secret {name}")))?;
+    let (n, s) = crate::ext::lakes_secret(lake, name).await?.ok_or_else(|| crate::ext::no_secret(name))?;
     ensure!(crate::ext::usable(&n, &s, scope), crate::codes::coded("42501", format!("secret {name} isn't yours to use (an admin grants it: GRANT USAGE ON SECRET {name} TO …)")));
     ensure!(matches!(s.kind.as_str(), "s3" | "r2"), crate::codes::coded("22023", format!("secret {name} is TYPE {}: an AWS catalog is reached with a TYPE s3 secret", s.kind)));
     crate::ext::reveal_secret(&n, &s)
