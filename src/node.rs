@@ -5121,6 +5121,8 @@ mod tests {
             run("CREATE TABLE users (id INT PRIMARY KEY, email TEXT UNIQUE, team TEXT, n INT)").await.unwrap();
             run("CREATE MATERIALIZED VIEW teams AS SELECT team, count(*) AS users, sum(n) AS n FROM users GROUP BY team").await.unwrap();
             run("INSERT INTO users VALUES (1, 'a@x', 'red', 1), (2, 'b@x', 'red', 1), (3, 'c@x', 'blue', 1)").await.unwrap();
+            // (the view's first row taken back is said in its table's entry, by a write alone under the lock: `views::marked`)
+            run("UPDATE users SET n = 1 WHERE id = 2").await.unwrap();
             let sqls = [
                 "INSERT INTO users VALUES (10, 'k@x', 'red', 10)",
                 "INSERT INTO users VALUES (11, 'l@x', 'blue', 10)",
