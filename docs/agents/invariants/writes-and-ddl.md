@@ -408,6 +408,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    CPU; ADR-156). One node's filling of a view does take them in one task, on purpose: it runs beside the node's readers.
 692. **Writes that wait for the lake's lock land in one commit, each as if it had held the lock alone** (`together.rs`, ADR-222). What looks at the lake under
    the whole lock and then writes rows alone goes through `together::in_turn` (or takes a `seat`): in a group its commit is handed over by `change::submit_with`,
-   and no two of a flush write one row, one value of a UNIQUE or one producer's mark (`Written::takes`: what a new rule of a table compares its rows by is
-   added there). What commits anything else under that lock asks `together::by_itself` first, before it writes anything: in a group it runs again, alone.
+   and no two of a flush write one row, one value of a UNIQUE or one producer's mark (`Written::takes`, by the values as
+   the table's own check compares them, a jsonb by its value: what a new rule of a table compares its rows by is added there). What commits anything else under that lock asks `together::by_itself` first, before it writes anything: in a group it runs again, alone.
    The group closes the tables its writes change (`together::closed` is asked before `locks::close`, which would wait for the group's own gate).

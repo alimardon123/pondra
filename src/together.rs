@@ -351,7 +351,7 @@ impl Written {
 }
 
 /// What append `a` writes: the keys of its rows, and the values they give each UNIQUE (its rows with a NULL there give none), each
-/// under a name of its own.
+/// under a name of its own. They are compared as they are written: a jsonb in a key or a UNIQUE is in one spelling by then (`typed::as_held`).
 async fn written(lake: &Lake, a: &Append) -> Result<Vec<(String, Vec<ArrayRef>, bool)>> {
     if let (Some(of), Some(ids)) = (crate::sys::deleted_of(&a.table), a.batch.column_by_name(crate::text::ROW_ID)) {
         return Ok(vec![(of.to_string(), vec![ids.clone()], false)]);
@@ -363,7 +363,7 @@ async fn written(lake: &Lake, a: &Append) -> Result<Vec<(String, Vec<ArrayRef>, 
         out.push((a.table.clone(), crate::rules::keys::spelled(&a.batch, &named.key)?, false));
     }
     for c in named.constraints.iter().filter(|c| c.is_checked_unique()) {
-        let values = crate::rules::keys::spelled(&a.batch, &c.columns)?;
+        let values = crate::rules::keys::spelled(&crate::over::rows(&named, &a.batch, &c.columns)?, &c.columns)?; // (what it works out from a row too)
         // (a keyed table's rows that say a key is gone give a UNIQUE no value; a table with no key may have a column of that name)
         let values = if named.key.is_empty() { values } else { kept(&a.batch, values)? };
         out.push((format!("{}\u{1}{}", a.table, c.name), values, true));

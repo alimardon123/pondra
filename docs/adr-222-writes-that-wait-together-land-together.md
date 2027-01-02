@@ -48,4 +48,4 @@ Thirty-two clients got what one got, as each waited for the others' round trips 
 - Totals with no `GROUP BY` still run whole beside the writes. Kept from each change they cost one client a third of its writes on a local disk, with this or without, so they stay out.
 - The rows that a loading door sends to a table with a `UNIQUE` still go one batch at a time from each node (`constraints::TURN`), so a group is one batch there.
 - `docs/agents/invariants/writes-and-ddl.md` 692; `writes_that_wait_together_land_together`, `a_write_that_is_refused_takes_none_beside_it_along`,
-  `a_write_that_goes_away_leaves_the_ones_beside_it`.
+  `a_write_that_goes_away_leaves_the_ones_beside_it`, `a_named_row_isnt_taken_beside_the_row_that_names_it`, `writes_beside_each_other_meet_as_the_tables_values_do`.

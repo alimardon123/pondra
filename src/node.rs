@@ -5153,6 +5153,36 @@ mod tests {
         .await
     }
 
+    /// Writes beside each other meet where the table says two values are one (invariant 692): a jsonb by its value, not its text, in a
+    /// key and in a UNIQUE, and what a UNIQUE works out from a row. Those that don't meet land in one commit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn writes_beside_each_other_meet_as_the_tables_values_do() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| run_sql(&app, &node, sql);
+            run("CREATE TABLE docs (id INT PRIMARY KEY, j JSONB UNIQUE)").await.unwrap();
+            run("CREATE TABLE named (j JSONB PRIMARY KEY, n INT UNIQUE)").await.unwrap();
+            run("CREATE TABLE people (id INT PRIMARY KEY, email TEXT)").await.unwrap();
+            run("CREATE UNIQUE INDEX ON people (lower(email))").await.unwrap();
+            run("INSERT INTO docs VALUES (1, '[1]'), (2, '[2]'), (3, '[3]'), (4, '[4]')").await.unwrap();
+            for (table, pair, more, landed) in [
+                ("docs", ["UPDATE docs SET j = '1' WHERE id = 1", "UPDATE docs SET j = '1.0' WHERE id = 2"], "UPDATE docs SET j = '{}' WHERE id = 3", "j::TEXT IN ('1', '1.0', '{}')"),
+                ("docs", ["UPDATE docs SET j = '7' WHERE id = 3", "INSERT INTO docs VALUES (4, '7.0') ON CONFLICT (id) DO UPDATE SET j = excluded.j"], "INSERT INTO docs VALUES (5, '8')", "j::TEXT IN ('7', '7.0', '8')"),
+                ("named", ["INSERT INTO named VALUES ('{\"a\": 1}', 1)", "INSERT INTO named VALUES ('{\"a\": 1.0}', 2)"], "INSERT INTO named VALUES ('{\"a\": 2}', 3)", "true"),
+                ("people", ["INSERT INTO people VALUES (1, 'A@x')", "INSERT INTO people VALUES (2, 'a@x')"], "INSERT INTO people VALUES (3, 'b@x')", "true"),
+            ] {
+                let said = sent_together(&app, &node, 3, &[pair[0], pair[1], more]).await;
+                let codes: Vec<&str> = said.iter().map(|o| o.as_ref().map_or_else(|e| crate::codes::of(e), |_| "in")).collect();
+                assert!(codes == ["in", "23505", "in"] || codes == ["23505", "in", "in"], "{pair:?}: {codes:?}");
+                let told = run_sql(&app, &node, &format!("SELECT count(*), count(DISTINCT _version) FROM {table} WHERE {landed}")).await.unwrap();
+                assert_eq!(told, "2 1", "{pair:?}: the two that don't meet are one commit's");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// A row that a view's check refuses, or a table made for another write's old rows, takes none of the writes beside it with it: each
     /// of those lands, and the one says why (invariant 692).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
