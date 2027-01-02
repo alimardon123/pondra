@@ -195,6 +195,7 @@ pub struct Session {
     views: HashMap<String, String>,
     routines: HashMap<String, crate::expander::Routine>, // CREATE TEMP MACRO | FUNCTION: SQL's, expanded where called (`routines` below)
     secrets: std::collections::BTreeMap<String, crate::ext::Secret>, // (CREATE TEMPORARY SECRET: in memory only)
+    stores: Arc<crate::ext::Stores>, // (the buckets read with one of those, opened since they last changed: `ext::register`)
     pub settings: Settings,                                         // SET name = value (`set.rs`: `Sessions::set` alone changes them)
     pub start: Settings,                                            // those it began with (a Postgres client's startup parameters): what RESET goes back to
     pub tuned: bool,                                                // one of them may be an installed extension's (`set::assign`)
@@ -230,7 +231,10 @@ impl Session {
             }
             Own::View(name, new) => swapped!(self.views, Own::View, name, new),
             Own::Routine(name, new) => swapped!(self.routines, Own::Routine, name, new),
-            Own::Secret(name, new) => swapped!(self.secrets, Own::Secret, name, new),
+            Own::Secret(name, new) => {
+                self.stores = Default::default(); // (no store outlives the secret it was opened with)
+                swapped!(self.secrets, Own::Secret, name, new)
+            }
         }
     }
 
@@ -529,6 +533,9 @@ pub fn secrets() -> Vec<(String, crate::ext::Secret)> {
     let all = n.at.all.lock().unwrap();
     all.get(&n.name).map(|x| x.secrets.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
 }
+
+/// The current session's own stores of files, while it has a temporary secret to have opened one with.
+pub(crate) fn stores() -> Option<Arc<crate::ext::Stores>> { mine(|x| (!x.secrets.is_empty()).then(|| x.stores.clone())) }
 
 /// Does the session hold temporary secrets? Its queries then run on its node alone: the other nodes
 /// don't have them, and would read its files with secrets of their own, or none (S6, S37).
