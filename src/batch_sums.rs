@@ -88,7 +88,8 @@ pub(crate) enum Gives {
 }
 
 impl BatchSums {
-    /// Those of a partial aggregate's `aggregates` over rows of `input`: each with its arguments and whether it has a FILTER (none is
+    /// Those of a partial aggregate's `aggregates` over rows of `input` (its input's own schema: DataFusion's `input_schema` lacks the
+    /// columns an asynchronous function's answers come in): each with its arguments and whether it has a FILTER (none is
     /// DISTINCT or ordered). None where nothing is saved.
     pub(crate) fn of<'a>(aggregates: impl Iterator<Item = (&'a AggregateFunctionExpr, &'a [Arc<dyn PhysicalExpr>], bool)>, input: &Schema) -> Result<Option<BatchSums>> {
         let mut all = BatchSums { columns: vec![], aggregates: vec![] };
@@ -184,6 +185,9 @@ fn by_group<T: ArrowNativeTypeOp>(groups: &[usize], total: usize, values: impl I
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::datatypes::Int64Type;
+    use datafusion::logical_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
+    use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
 
     /// Each group's rows and values come to what adding them one by one does, whatever is left of the last `LANES`; a sum may wrap on
     /// its way and still end right.
@@ -218,5 +222,38 @@ mod tests {
         assert_eq!(columns(&[sum(0)]), None);
         assert_eq!(columns(&[sum(0), sum(1)]), None);
         assert_eq!(columns(&[]), None);
+    }
+
+    /// A function that answers later, as a Python one does: twice a number.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct Twice(Signature);
+
+    impl ScalarUDFImpl for Twice {
+        fn name(&self) -> &str { "twice" }
+        fn signature(&self) -> &Signature { &self.0 }
+        fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Int64) }
+        fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> { datafusion::common::exec_err!("twice is asynchronous") }
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncScalarUDFImpl for Twice {
+        async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let numbers = args.args[0].to_array(args.number_rows)?;
+            Ok(ColumnarValue::Array(Arc::new(numbers.as_primitive::<Int64Type>().unary::<_, Int64Type>(|n| n * 2))))
+        }
+    }
+
+    /// An aggregate of what an asynchronous function answers reads a column that its plan's `input_schema` doesn't have.
+    #[tokio::test]
+    async fn what_a_later_answer_gives_is_added_up() {
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new().with_target_partitions(2), Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        ctx.register_udf(AsyncScalarUDF::new(Arc::new(Twice(Signature::exact(vec![DataType::Int64], Volatility::Immutable)))).into_scalar_udf());
+        ctx.sql("CREATE TABLE t AS SELECT v, v % 3 AS g FROM generate_series(1, 9000) x(v)").await.unwrap().collect().await.unwrap();
+        for (said, want) in [("sum(twice(v))", [27009000i64, 26997000, 27003000]), ("sum(twice(v)::DECIMAL(18, 0))::BIGINT", [27009000, 26997000, 27003000]), ("avg(twice(v)::DECIMAL(18, 0))::BIGINT", [9003, 8999, 9001])] {
+            let sql = format!("SELECT {said} AS s, count(*) AS n FROM t GROUP BY g ORDER BY g");
+            let rows = crate::engine::sql(&ctx, &sql).await.unwrap().collect().await.unwrap();
+            let sums: Vec<i64> = rows.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
+            assert_eq!(sums, want, "{said}");
+        }
     }
 }

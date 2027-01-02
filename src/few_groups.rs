@@ -657,7 +657,7 @@ impl Few {
             .zip(a.filter_expr())
             .map(|((e, args), filter)| Ok(Acc { args, filter: filter.clone(), groups: create_group_accumulator(e)? }))
             .collect::<Result<Vec<_>>>()?;
-        let sums = BatchSums::of(a.aggr_expr().iter().zip(&accs).map(|(e, acc)| (&**e, &acc.args[..], acc.filter.is_some())), &a.input_schema())?;
+        let sums = BatchSums::of(a.aggr_expr().iter().zip(&accs).map(|(e, acc)| (&**e, &acc.args[..], acc.filter.is_some())), &a.input().schema())?;
         let most = self.most;
         let input = a.input().clone();
         let worth = move || (counted(&StatisticsContext::new(), &input, Some(partition)).unwrap_or(0) / ROWS_A_GROUP).max(most);
