@@ -32,4 +32,12 @@ Three things beside it:
 
 ## Measured
 
-@@TABLE@@
+On four cores, beside the program without it, in turns, medians:
+
+| | before | now |
+|---|---|---|
+| TPC-H's query 1, SF1, in memory | 1 | 0.85 |
+| TPC-H's 22 queries, in memory | 1 | 0.99 |
+| ClickBench's 43, TPC-DS's 99 (SF1), in memory | 1 | 0.99, 1.00 |
+| `sum(x), sum(x + 1), avg(x)` by supplier, 6 million rows of a file | 36.4 ms | 32.1 ms |
+| two sums for each of 1.5 million orders | 65.8 ms | 62.6 ms |
